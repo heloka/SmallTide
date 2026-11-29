@@ -11,7 +11,7 @@ Inkling-2-Mini's routed experts (~14.7 GB across 3,072 native NVFP4 & MXFP8 expe
 - **Native precision on 16 GB GPUs — near-zero quality loss:** whether on a **16 GB NVIDIA RTX 5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB** or an **AMD RX 9070 XT / 9060 XT 16 GB**, SmallTide keeps the highest-value native NVFP4/MXFP8 experts resident in dedicated VRAM, promotes hot misses asynchronously from host RAM/NVMe, and rescues high-weight misses inline on the GPU (~96% top-1 agreement with the full exact model, without 3-bit GGUF degradation). On 24–96 GB cards (RTX 4090 / 3090 / 5090 / RTX PRO 6000 / R9700), all 3,072 experts fit 100% resident in VRAM.
 - **Anti-Loop Default Checkpoint (`Inkling-2-Mini-Unbound-noloop`):** `setup` now downloads [`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) by default — a weight-level anti-loop checkpoint on top of Unbound v3 (**0/50 loops** on our held-out stress suite with `SMALLTIDE_LOOP_DETECT=0`, **18× higher hard-prompt completion** vs stock base, and **`155/198` (`78.3%`) on GPQA Diamond**). You can switch to stock [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) anytime via `-Repo` / `--repo`.
 - **Built-in Vision (0 MB idle VRAM):** full multimodal [image input](#image-input) (PNG/JPEG, OpenAI & Anthropic formats) — the 636 MB vision tower streams layer-by-layer from disk on demand and frees everything immediately after encoding, so vision costs **zero permanent VRAM or RAM**.
-- **Lossless Speculative Decoding & Multi-Lane Batching:** accelerates both greedy and sampled generation with [DFlash 2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or built-in DSpark (**87–126 tok/s** on RX 9070 XT 16 GB, **156–303 tok/s** median / **326 tok/s** peak on RTX PRO 6000 Blackwell).
+- **Lossless Speculative Decoding & Multi-Lane Batching:** accelerates both greedy and sampled generation with [DFlash 2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or built-in DSpark (**87–126 tok/s** single-stream / up to **195 tok/s** aggregate on RX 9070 XT 16 GB; **156–303 tok/s** single-stream / **326 tok/s** peak and up to **528 tok/s** aggregate across concurrent lanes on RTX PRO 6000 Blackwell).
 - **Elastic 32K → 192K/256K Unified Paged KV:** starts compact at 32K in VRAM (0 lost expert slots on normal turns), grows dynamically up to **192K** by default on headless 16 GB GPUs (configurable up to Inkling-2-Mini's full native **256K**, or **128K** on 16 GB display GPUs), and offloads idle long-context lanes to pinned host RAM before shrinking back when the server goes idle.
 
 Pre-built releases embed the compiled GPU kernels directly inside a single `smalltide-cli` binary (`.cubin` for NVIDIA `sm_120,sm_89,sm_86,sm_80` or `.hsaco` for AMD `gfx1201,gfx1200`) and dynamically load only the system GPU driver (`nvcuda.dll` / `libcuda.so.1` on NVIDIA, `amdhip64_7.dll` / `libamdhip64.so` on AMD) — **no Rust toolchain, no CUDA Toolkit, no ROCm SDK, and no Python environment required** to install and serve.
@@ -31,6 +31,17 @@ Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 
 | `random` (8K-token random prompt, thinking off) | 8,265 / 1,024 | **136.6 tok/s** *(peak 140.6)* | 0.93 s |
 | `angry-birds` (one-shot HTML game, thinking off) | 76 / 8,192 | **290.5 tok/s** | 79 ms |
 | `mario` (one-shot HTML game, thinking off) | 66 / 7,397 *(stop)* | **266.6 tok/s** | 87 ms |
+
+**Multi-lane aggregate throughput (RTX PRO 6000 Blackwell, 512 tokens/req, `temp=0.6`, native BF16 dense + FP8 KV):**
+
+| Concurrent lanes (`c`) | Aggregate decode | Per-request decode |
+| ---: | ---: | ---: |
+| `c = 1` *(DFlash 2)* | **160.8 tok/s** | 160.8 tok/s |
+| `c = 2` | **239.1 tok/s** | 119.5 tok/s |
+| `c = 4` | **312.0 tok/s** | 78.0 tok/s |
+| `c = 8` | **440.1 tok/s** | 55.0 tok/s |
+| `c = 12` | **512.8 tok/s** | 42.7 tok/s |
+| `c = 16` | **527.7 tok/s** | 33.0 tok/s |
 
 *16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.cuda-16gb-headless.example` / `.env.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
 
