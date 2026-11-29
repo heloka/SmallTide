@@ -11,24 +11,28 @@ Inkling-2-Mini's routed experts (~14.7 GB across 3,072 native NVFP4 & MXFP8 expe
 - **Native precision on 16 GB GPUs — near-zero quality loss:** whether on a **16 GB NVIDIA RTX 5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB** or an **AMD RX 9070 XT / 9060 XT 16 GB**, SmallTide keeps the highest-value native NVFP4/MXFP8 experts resident in dedicated VRAM, promotes hot misses asynchronously from host RAM/NVMe, and rescues high-weight misses inline on the GPU (~96% top-1 agreement with the full exact model, without 3-bit GGUF degradation). On 24–96 GB cards (RTX 4090 / 3090 / 5090 / RTX PRO 6000 / R9700), all 3,072 experts fit 100% resident in VRAM.
 - **Anti-Loop Default Checkpoint (`Inkling-2-Mini-Unbound-noloop`):** `setup` now downloads [`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) by default — a weight-level anti-loop checkpoint on top of Unbound v3 (**0/50 loops** on our held-out stress suite with `SMALLTIDE_LOOP_DETECT=0`, **18× higher hard-prompt completion** vs stock base, and **`155/198` (`78.3%`) on GPQA Diamond**). You can switch to stock [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) anytime via `-Repo` / `--repo`.
 - **Built-in Vision (0 MB idle VRAM):** full multimodal [image input](#image-input) (PNG/JPEG, OpenAI & Anthropic formats) — the 636 MB vision tower streams layer-by-layer from disk on demand and frees everything immediately after encoding, so vision costs **zero permanent VRAM or RAM**.
-- **Lossless Speculative Decoding & Multi-Lane Batching:** accelerates both greedy and sampled generation with [DFlash 2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or built-in DSpark (**87–126 tok/s** on RX 9070 XT 16 GB, **210–275 tok/s** on RTX PRO 6000 Blackwell).
+- **Lossless Speculative Decoding & Multi-Lane Batching:** accelerates both greedy and sampled generation with [DFlash 2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or built-in DSpark (**87–126 tok/s** on RX 9070 XT 16 GB, **156–303 tok/s** median / **326 tok/s** peak on RTX PRO 6000 Blackwell).
 - **Elastic 32K → 192K/256K Unified Paged KV:** starts compact at 32K in VRAM (0 lost expert slots on normal turns), grows dynamically up to **192K** by default on headless 16 GB GPUs (configurable up to Inkling-2-Mini's full native **256K**, or **128K** on 16 GB display GPUs), and offloads idle long-context lanes to pinned host RAM before shrinking back when the server goes idle.
 
 Pre-built releases embed the compiled GPU kernels directly inside a single `smalltide-cli` binary (`.cubin` for NVIDIA `sm_120,sm_89,sm_86,sm_80` or `.hsaco` for AMD `gfx1201,gfx1200`) and dynamically load only the system GPU driver (`nvcuda.dll` / `libcuda.so.1` on NVIDIA, `amdhip64_7.dll` / `libamdhip64.so` on AMD) — **no Rust toolchain, no CUDA Toolkit, no ROCm SDK, and no Python environment required** to install and serve.
 
 ## Measured Performance
 
-### NVIDIA CUDA (RTX PRO 6000 Blackwell, Windows 11, native BF16 dense + FP8 KV + DFlash 2)
+### NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
 
-Measured with `bench/bench.py` (`SMALLTIDE_DENSE_FMT=bf16`, `SMALLTIDE_KV_FMT=fp8`, `SMALLTIDE_MOE_NATIVE=0`, 100% resident experts, 0% skipped routing weight, `22/22` reference parity verified at `20,496` context):
+Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.5, the settings of `.env.rtx-pro-6000.example` (`SMALLTIDE_DENSE_FMT=bf16`, `SMALLTIDE_KV_FMT=fp8`, `SMALLTIDE_MOE_NATIVE=0`, 100% resident experts, 0% skipped routing weight, `22/22` reference parity verified), running `Inkling-2-Mini-Unbound-noloop`:
 
-| Workload | Decode (DFlash 2) | Notes |
-| --- | ---: | --- |
-| `code --thinking` (reasoning on) | **275.2 tok/s** | Exact native BF16 dense + FP8 KV |
-| `code` (greedy, thinking off) | **210.3 tok/s** | 100% resident experts |
-| `edit` (refactor 1.4K-token file) | **211.0 tok/s** | 100% resident experts |
+| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
+| --- | ---: | ---: | ---: |
+| `prose` (essay, thinking off) | 58 / 1,024 | **155.9 tok/s** *(peak 158.3)* | 93 ms |
+| `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **176.1 tok/s** *(peak 196.2)* | 74 ms |
+| `edit` (refactor 1.4K-token file, thinking off) | 1,425 / 1,024 | **302.8 tok/s** *(peak 326.1)* | 199 ms |
+| `code --thinking` (reasoning on) | 76 / 1,024 | **266.1 tok/s** *(peak 267.7)* | 89 ms |
+| `random` (8K-token random prompt, thinking off) | 8,265 / 1,024 | **136.6 tok/s** *(peak 140.6)* | 0.93 s |
+| `angry-birds` (one-shot HTML game, thinking off) | 76 / 8,192 | **290.5 tok/s** | 79 ms |
+| `mario` (one-shot HTML game, thinking off) | 66 / 7,397 *(stop)* | **266.6 tok/s** | 87 ms |
 
-*16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert residency, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.cuda-16gb-headless.example` / `.env.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
+*16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.cuda-16gb-headless.example` / `.env.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
 
 ### AMD RDNA 4 (RX 9070 XT 16 GB, Windows 11)
 
@@ -89,7 +93,7 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 | **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.cuda-16gb-monitor` / `.env.cuda-16gb-headless` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA). |
 | **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.cuda-24gb` | ~98–100% resident experts, full FP8 KV, elastic 32K→192K. |
 | **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.rtx-5090` | 100% resident experts + exact native BF16 dense + FP8 KV. |
-| **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.rtx-pro-6000` | **Developed & measured on this card** (210–275 tok/s, 22/22 ref parity). |
+| **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.rtx-pro-6000` | **Developed & measured on this card** (156–303 tok/s median, 326 tok/s peak, 22/22 ref parity). |
 | **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.headless` / `.env.monitor` | **Developed & measured on this card** (87–126 tok/s, ~96% top-1). |
 | **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.monitor` / `.env.headless` | **Verified (community report on Windows 11):** 48–71 tok/s median, 97.3–98.3% hit rate. |
 | **Radeon RX 9070 / AI PRO R9700 (32 GB)** | HIP `gfx1201` | `.env.headless` | Same `gfx1201` kernels (R9700 fits 100% experts + BF16 dense). |
