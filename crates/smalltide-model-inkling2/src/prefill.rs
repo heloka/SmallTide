@@ -21,7 +21,12 @@ use smalltide_tide::cache::ExpertClass;
 const MAX_BLOCKS: usize = 8;
 const MOE_PAIRS_PER_ITEM: usize = 16;
 const MOE_PAIRS_PER_ITEM_M64: usize = 64;
-const DESC_BYTES: usize = 160 * 1024;
+/// MoE descriptor upload capacity: work items (4 words each: at most one per 64 pairs plus one
+/// partial item per expert) + `m * 8` pair words + an optional `[m][16]` route override.
+fn desc_bytes() -> usize {
+    let m = prefill_chunk();
+    ((m * 8 / MOE_PAIRS_PER_ITEM + 512) * 16 + m * (8 + 16) * 4).max(160 * 1024)
+}
 const DESC_RING: usize = 4;
 
 /// Rows-batched activation buffers (sized for `prefill_chunk()` rows).
@@ -94,7 +99,7 @@ impl PrefillScratch {
         let f = |n: usize| b.alloc_device(n * 4);
         let mut desc_host = Vec::with_capacity(DESC_RING);
         for _ in 0..DESC_RING {
-            desc_host.push((b.alloc_pinned(DESC_BYTES)?, b.create_event()?, false));
+            desc_host.push((b.alloc_pinned(desc_bytes())?, b.create_event()?, false));
         }
         // 256 bytes per ring position and KV head; the ring must be whole 16-key tiles.
         // Sized to match the unified paged KV local ring (`(window + m).div_ceil(PAGE_POS) + 1`).
@@ -105,13 +110,15 @@ impl PrefillScratch {
         // permanently burn 512 MiB of expert VRAM; prompts past 128K fall back to on-the-fly V decode.
         let v_tiles = std::env::var("SMALLTIDE_ATTN_VTILES").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|_| "all".into());
         let v_tiles_local = if v_tiles != "0" && ring % 16 == 0 {
-            Some(b.alloc_device(ring * cfg.num_key_value_heads * 256)?)
+            Some(b.alloc_device(ring * cfg.num_key_value_heads * b.attn_tile_bytes_per_key())?)
         } else {
             None
         };
-        let v_tiles_global_cap = global_ctx.min(131_072);
+        // `SMALLTIDE_ATTN_VTILES_MAX` raises the cap (positions) on cards with VRAM to spare.
+        let v_tiles_max = std::env::var("SMALLTIDE_ATTN_VTILES_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(131_072);
+        let v_tiles_global_cap = global_ctx.min(v_tiles_max);
         let v_tiles_global = if v_tiles != "0" && v_tiles != "local" && v_tiles_global_cap > 0 {
-            Some(b.alloc_device((v_tiles_global_cap + 16) * cfg.num_key_value_heads * 256)?)
+            Some(b.alloc_device((v_tiles_global_cap + 16) * cfg.num_key_value_heads * b.attn_tile_bytes_per_key())?)
         } else {
             None
         };
@@ -179,7 +186,7 @@ impl PrefillScratch {
             moe_mid: f(m * 8 * cfg.intermediate_size)?,
             moe_tmp,
             moe_out: f(m * h)?,
-            desc: b.alloc_device(DESC_BYTES)?,
+            desc: b.alloc_device(desc_bytes())?,
             attn_part_o,
             attn_part_m,
             attn_part_l,
@@ -310,9 +317,14 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let published = self.tide.poll_pending()?;
         self.tide.scheduler.telemetry.stage1_async_published += published as u64;
         self.route_log_inflight = false;
+        // Chunks of equal size: a short last chunk reads every expert it routes to for a few
+        // rows (5019 tokens as 4096 + 923 measured 12.4K tok/s, as one chunk 13.1K). Rounded up
+        // to 256 rows, which the kernels' tiles divide.
+        let align = 256usize;
+        let even_chunk = (tokens.len().div_ceil(tokens.len().div_ceil(prefill_chunk())).div_ceil(align) * align).min(prefill_chunk());
         let mut off = 0usize;
         while off < tokens.len() {
-            let m = (tokens.len() - off).min(prefill_chunk());
+            let m = (tokens.len() - off).min(even_chunk);
             let last = off + m == tokens.len();
             if off > 0 {
                 // Prompt-aware loading: swaps queued after the previous chunk that have landed
@@ -419,6 +431,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let mut nb = 0usize;
         let mut run = |eng: &mut Self, il: usize, ip: usize, nb: &mut usize, msgs: Option<DeviceBuf>| -> Result<()> {
             let routes = eng.prefill_layer(il, ip, mode, m, nb, msgs)?;
+            if eng.pending_checks.len() >= 4 {
+                eng.service_verify_rescue_checks(m, pos0)?;
+            }
             if capture {
                 // Drafter taps: entries of logical layers 5, 23, 41 = outputs of 4, 22, 40.
                 let slot = match il { 4 => Some(0usize), 22 => Some(1), 40 => Some(2), _ => None };
@@ -645,6 +660,35 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.backend.loop_control_apply(out, cur, msg, pf.ctrl_gain, pf.ctrl_forget, m * h, s)
     }
 
+    /// The physical layer of logical layer `il` (prelude, the looped core once per pass, coda).
+    fn physical_layer(&self, il: usize) -> Option<usize> {
+        let (start, end) = (self.cfg.loop_start_layer, self.cfg.loop_end_exclusive);
+        let core = (end - start) * self.cfg.loop_passes;
+        let ip = if il < start {
+            il
+        } else if il < start + core {
+            start + (il - start) % (end - start)
+        } else {
+            end + (il - start - core)
+        };
+        (ip < self.dense.layers.len()).then_some(ip)
+    }
+
+    /// Few-row passes (decode, draft-verify) wait on memory for each layer's projection weights:
+    /// after a layer's MoE, hint the backend at the next layer's (`prefetch_weights`).
+    fn prefetch_next_projections(&self, il: usize, s: Stream) -> Result<()> {
+        if !self.rows_decode {
+            return Ok(());
+        }
+        match self.physical_layer(il + 1) {
+            Some(ip) => {
+                let l = &self.dense.layers[ip];
+                self.backend.prefetch_weights(&[l.wq.data, l.wk.data, l.wv.data, l.wr.data, l.gate_attn.data], s)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// One logical layer for `m` rows; returns the routed expert ids `[m][8]`.
     fn prefill_layer(
         &mut self,
@@ -689,7 +733,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
         b.seg_mark("pf: mix,ctrl,norm", s);
         // Speculative verify: copy + mixes (+ norms) in one launch per side of the attention.
-        let fuse_mix = verify && self.rows_decode && std::env::var_os("SMALLTIDE_VERIFY_UNFUSED").is_none();
+        // Chunked prefill can use the fused mix kernel too (copy + mixes + norms in one pass over
+        // the rows instead of 4-6 kernels each reading and writing them): `SMALLTIDE_PREFILL_FUSE_MIX=1`.
+        let fuse_mix = (verify && self.rows_decode || (matches!(mode, RowsMode::Prefill { .. }) && self.prefill_fuse_mix))
+            && std::env::var_os("SMALLTIDE_VERIFY_UNFUSED").is_none();
         if !fuse_mix {
             b.vec_copy(pf.inp_sa, pf.cur, m * h, s)?;
         }
@@ -865,12 +912,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if prepped {
             let tau = (!is_local).then_some((cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32));
             if let Some(slices) = vbatch {
+                let mut prep_items = Vec::with_capacity(slices.len());
                 for sl in slices {
                     let ls = self.lane_layer_state(sl.lane, il);
                     let (off, w) = (sl.row_off, sl.width);
                     let hk = hist_vb(self, 0, sl);
                     let hv = hist_vb(self, 1, sl);
-                    b.attn_prep_rows(
+                    prep_items.push((
                         smalltide_core::backend::AttnPrepParams {
                             page_table: ls.page_table,
                             q: row_range(pf.q, off, w, q_dim),
@@ -904,12 +952,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         },
                         hk.zip(hv),
                         sl.pos0,
-                        is_local,
                         w,
-                        tau,
-                        s,
-                    )?;
+                    ));
                 }
+                b.attn_prep_rows_multi(&prep_items, is_local, tau, s)?;
             } else {
                 b.attn_prep_rows(
                     smalltide_core::backend::AttnPrepParams {
@@ -1047,11 +1093,15 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if !fused_proj {
             b.gemm_f32_rows(pf.sinks, nq, layer.attn_sink, m, nqh, h, s)?;
         }
-        if !prepped {
+        // A backend that computes the bias inside its attention kernel takes the factors
+        // (`pf.r`, clipped above, and the layer's projection) and no table.
+        let inline_rel = !prepped && lanes.is_none() && vbatch.is_none() && b.prefill_attn_inline_rel(m, verify, cfg.d_rel);
+        if !prepped && !inline_rel {
             b.rel_table(pf.rel_table, pf.r, layer.rel_logits_proj, m * nqh, cfg.rel_extent, s)?;
         }
         match (lanes, vbatch) {
             (None, Some(slices)) => {
+                let mut attn_items = Vec::with_capacity(slices.len());
                 for sl in slices {
                     let ls = self.lane_layer_state(sl.lane, il);
                     let (off, w) = (sl.row_off, sl.width);
@@ -1074,18 +1124,21 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         inv_sqrt_d: 1.0 / (hd as f32).sqrt(),
                         v_q4: ls.v_q4,
                         v_tiles: None,
+                        decode_rows: true,
+                        rel_factors: None,
+                        d_rel: cfg.d_rel,
                     };
-                    b.attn_prefill_fp8_split(
+                    attn_items.push((
                         row_range(pf.attn_out, off, w, q_dim),
-                        pf.attn_part_o, pf.attn_part_m, pf.attn_part_l,
                         row_range(pf.q, off, w, q_dim),
                         ls.k_cache, ls.k_scales, ls.v_cache, ls.v_scales,
                         Some(row_range(pf.rel_table, off, w, nqh * cfg.rel_extent)),
                         Some(row_range(pf.sinks, off, w, nqh)),
                         attn_params,
-                        s,
-                    )?;
+                        off,
+                    ));
                 }
+                b.attn_prefill_fp8_split_multi(pf.attn_part_o, pf.attn_part_m, pf.attn_part_l, &attn_items, s)?;
             }
             (None, None) => {
                 if !prepped {
@@ -1107,21 +1160,25 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     v_tiles: if m <= 64 {
                         None
                     } else if is_local {
-                        pf.v_tiles_local.filter(|b| st.max_seq % 16 == 0 && st.max_seq * nkv * 256 <= b.size_bytes)
+                        pf.v_tiles_local.filter(|tb| st.max_seq % 16 == 0 && st.max_seq * nkv * b.attn_tile_bytes_per_key() <= tb.size_bytes)
                     } else {
-                        pf.v_tiles_global.filter(|b| (pos0 + m + 16) * nkv * 256 <= b.size_bytes)
+                        pf.v_tiles_global.filter(|tb| (pos0 + m + 16) * nkv * b.attn_tile_bytes_per_key() <= tb.size_bytes)
                     },
+                    decode_rows: verify,
+                    rel_factors: inline_rel.then_some((pf.r, layer.rel_logits_proj)),
+                    d_rel: cfg.d_rel,
                 };
+                let rel_table = if inline_rel { None } else { Some(pf.rel_table) };
                 if m <= crate::engine::MAX_BATCH_ROWS {
                     b.attn_prefill_fp8_split(
                         pf.attn_out, pf.attn_part_o, pf.attn_part_m, pf.attn_part_l,
                         pf.q, st.k_cache, st.k_scales, st.v_cache, st.v_scales,
-                        Some(pf.rel_table), Some(pf.sinks), attn_params, s,
+                        rel_table, Some(pf.sinks), attn_params, s,
                     )?;
                 } else {
                     b.attn_prefill_fp8(
                         pf.attn_out, pf.q, st.k_cache, st.k_scales, st.v_cache, st.v_scales,
-                        Some(pf.rel_table), Some(pf.sinks), attn_params, s,
+                        rel_table, Some(pf.sinks), attn_params, s,
                     )?;
                 }
                 if let Some(li) = prefill_local_li {
@@ -1180,14 +1237,19 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.mm_rows(pf.o_raw, pf.attn_out, &layer.wo, m, s)?;
         match (lanes, vbatch) {
             (None, Some(slices)) => {
+                let mut sc_items = Vec::with_capacity(slices.len());
                 for sl in slices {
                     let ls = self.lane_layer_state(sl.lane, il);
                     let (off, w) = (sl.row_off, sl.width);
-                    b.sconv_k4_rows_hist(
-                        row_range(pf.sconv_tmp, off, w, h), ls.sconv_attn, row_range(pf.o_raw, off, w, h),
-                        layer.attn_sconv, None, h, 0, w, 0, hist_vb(self, 2, sl), s,
-                    )?;
+                    sc_items.push((
+                        row_range(pf.sconv_tmp, off, w, h),
+                        ls.sconv_attn,
+                        row_range(pf.o_raw, off, w, h),
+                        hist_vb(self, 2, sl),
+                        w,
+                    ));
                 }
+                b.sconv_k4_rows_multi(layer.attn_sconv, h, &sc_items, s)?;
             }
             (None, None) => b.sconv_k4_rows_hist(pf.sconv_tmp, st.sconv_attn, pf.o_raw, layer.attn_sconv, None, h, 0, m, 0, hist(2), s)?,
             (Some(rows), _) => {
@@ -1262,14 +1324,22 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         } else {
             pf.route
         };
-        b.router_topk8_rows(route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, m, 16, s)?;
+        let batched_grouped = lanes.is_some() && std::env::var_os("SMALLTIDE_BATCH_MOE_DEDUP").is_none();
+        let no_rescue_check = !self.verify_rescue_active
+            || self.tide.scheduler.is_layer_fully_resident_vram(PhysicalLayerId(ip as u16));
+        let fuse_router_moe = (verify || batched_grouped) && no_rescue_check && m <= 64;
+        if !fuse_router_moe {
+            b.router_topk8_rows(route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, m, 16, s)?;
+        }
 
         // 10. expert-grouped MoE (host plan from the routed ids)
         b.seg_mark("pf: moe route sync + host plan", s);
         if let Some(rows) = lanes {
             // The rows of a batched round are rescued like a verify block's (a no-op unless the
             // round armed it: `begin_rows_rescue`).
-            self.queue_verify_rescue_check(il, ip, route, m)?;
+            if !fuse_router_moe {
+                self.queue_verify_rescue_check(il, ip, route, m)?;
+            }
             // Batched decode MoE: device-side routing, experts deduplicated across rows;
             // per-row renormalized sum + MLP short conv + residual.
             let cfg = &self.cfg;
@@ -1292,9 +1362,16 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             };
             if std::env::var_os("SMALLTIDE_BATCH_MOE_DEDUP").is_some() {
                 b.moe_decode_rows(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pool, slot_table, route, m, params, s)?;
+            } else if fuse_router_moe {
+                let layer = &self.dense.layers[ip];
+                b.router_topk8_and_moe_rows_grouped(
+                    route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, 16,
+                    pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
+                )?;
             } else {
                 b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
             }
+            self.prefetch_next_projections(il, s)?;
             let layer = &self.dense.layers[ip];
             for (r, &(lane, _)) in rows.iter().enumerate() {
                 let ls = self.lane_layer_state(lane, il);
@@ -1314,7 +1391,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         let ids = if verify {
             // Inline GPU-side rescue check (zero-sync when layer is 100% resident or rescue disabled).
-            self.queue_verify_rescue_check(il, ip, route, m)?;
+            if !fuse_router_moe {
+                self.queue_verify_rescue_check(il, ip, route, m)?;
+            }
             // Device-side multi-row MoE (as in batched decode), weighted sum per row into moe_out;
             // the MLP short conv below then runs over the rows with history.
             let pf = self.pf.as_ref().unwrap();
@@ -1335,28 +1414,35 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 expert_stride_bytes: stride,
             };
             let b = self.backend.clone();
-            b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+            if fuse_router_moe {
+                let layer = &self.dense.layers[ip];
+                b.router_topk8_and_moe_rows_grouped(
+                    route, pf.router_logits, Some(layer.router_bias), self.cfg.route_scale, 16,
+                    pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
+                )?;
+            } else {
+                b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+            }
+            self.prefetch_next_projections(il, s)?;
             if std::env::var_os("SMALLTIDE_VERIFY_UNFUSED").is_none() {
                 // Fused epilogue: weighted sum + MLP conv (+history) + residual; done here.
                 let layer = &self.dense.layers[ip];
                 if let Some(slices) = vbatch {
+                    let mut mp_items = Vec::with_capacity(slices.len());
                     for sl in slices {
                         let ls = self.lane_layer_state(sl.lane, il);
                         let (off, w) = (sl.row_off, sl.width);
-                        b.moe_post_sconv_rows(
+                        mp_items.push((
                             row_range(pf.cur, off, w, h),
                             row_range(pf.ffn_inp, off, w, h),
                             pf.moe_tmp.slice(off * 8 * h * 4, w * 8 * h * 4),
-                            slot_table,
                             route.slice(off * 64, w * 64),
                             ls.sconv_mlp,
-                            layer.mlp_sconv,
                             hist_vb(self, 3, sl),
-                            h,
                             w,
-                            s,
-                        )?;
+                        ));
                     }
+                    b.moe_post_sconv_rows_multi(slot_table, layer.mlp_sconv, h, &mp_items, s)?;
                 } else {
                     let st = &self.layer_states[il];
                     b.moe_post_sconv_rows(pf.cur, pf.ffn_inp, pf.moe_tmp, slot_table, route, st.sconv_mlp, layer.mlp_sconv, hist(3), h, m, s)?;
@@ -1400,7 +1486,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.backend.sync_event(ev)?;
         }
         let bytes = words.len() * 4;
-        assert!(bytes <= DESC_BYTES, "MoE descriptor overflow");
+        assert!(bytes <= desc_bytes(), "MoE descriptor overflow");
         unsafe {
             let dst = self.backend.pinned_as_mut_slice(host)?;
             let src = std::slice::from_raw_parts(words.as_ptr() as *const u8, bytes);
@@ -1512,6 +1598,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         } else {
             (self.tide.vram_pool_nvfp4, self.tide.nvfp4_layout.aligned_slab_bytes, ExpertClass::Nvfp4)
         };
+        let weight_dtype = if is_mx { smalltide_core::DType::MXFP8 } else { smalltide_core::DType::NVFP4 };
         // Prefill stages a wave's missing experts in the first slots of the rescue ring, 8 at a
         // time whatever the ring's size (`SMALLTIDE_RESCUE_RING_*` is for decode).
         let ring = (self.tide.scheduler.cache.scratch_ring(cls).1 as usize).min(smalltide_tide::runtime::DEFAULT_SCRATCH_RING_SLOTS);
@@ -1565,7 +1652,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             }
             let mut work: Vec<u32> = Vec::new();
             let mut pairs: Vec<u32> = Vec::new();
-            let pairs_per_item = if std::env::var_os("SMALLTIDE_MOE_SCALAR").is_none()
+            let pairs_per_item = if let Some(n) = self.backend.moe_grouped_item_pairs(weight_dtype) {
+                n
+            } else if std::env::var_os("SMALLTIDE_MOE_SCALAR").is_none()
                 && std::env::var_os("SMALLTIDE_MOE_WMMA1").is_none()
                 && std::env::var_os("SMALLTIDE_MOE_M16").is_none()
             {
@@ -1605,6 +1694,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     intermediate_size: self.cfg.intermediate_size,
                     expert_stride_bytes: stride,
                     pairs_offset_bytes: pairs_off,
+                    weight_dtype,
                 },
                 false,
                 s,

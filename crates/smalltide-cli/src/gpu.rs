@@ -1,0 +1,283 @@
+//! Unified GPU backend enum dispatching between AMD HIP (`HipBackend`) and NVIDIA CUDA
+//! (`CudaBackend`) with zero dynamic-dispatch overhead on hot paths.
+//!
+//! Selection (`SMALLTIDE_BACKEND`):
+//! - `auto` (default): tries AMD HIP first if `SMALLTIDE_HIP_DEVICE` is set, NVIDIA CUDA first if
+//!   `SMALLTIDE_CUDA_DEVICE` is set, otherwise prefers whichever discrete GPU backend initializes
+//!   cleanly (HIP when compiled `.hsaco` is present and AMD card exists; CUDA for NVIDIA RTX 50xx).
+//! - `hip`  : force AMD HIP backend
+//! - `cuda` : force NVIDIA CUDA backend (RTX 5070 Ti / Blackwell `sm_120`)
+
+use smalltide_backend_cuda::CudaBackend;
+use smalltide_backend_hip::HipBackend;
+use smalltide_core::backend::{
+    AttnPrepParams, ComputeBackend, DeviceBuf, DeviceInfo, Event, FlashDecodeParams, FusedMixParams,
+    GemvSegment, Graph, GroupedMoeParams, MixRowsParams, MoeDispatchParams, PinnedBuf,
+    PrefillAttnParams, QueueKind, Stream,
+};
+use smalltide_core::{DType, Result, SmallTideError};
+
+pub enum GpuBackend {
+    Hip(HipBackend),
+    Cuda(CudaBackend),
+}
+
+impl GpuBackend {
+    pub fn new_auto() -> Result<Self> {
+        let pref = std::env::var("SMALLTIDE_BACKEND")
+            .unwrap_or_else(|_| "auto".into())
+            .trim()
+            .to_ascii_lowercase();
+        match pref.as_str() {
+            "hip" | "amd" | "rocm" => Ok(Self::Hip(HipBackend::new_auto()?)),
+            "cuda" | "nvidia" => Ok(Self::Cuda(CudaBackend::new_auto()?)),
+            "auto" | "" => {
+                if std::env::var_os("SMALLTIDE_CUDA_DEVICE").is_some() {
+                    return Ok(Self::Cuda(CudaBackend::new_auto()?));
+                }
+                if std::env::var_os("SMALLTIDE_HIP_DEVICE").is_some() {
+                    return Ok(Self::Hip(HipBackend::new_auto()?));
+                }
+                match HipBackend::new_auto() {
+                    Ok(h) => Ok(Self::Hip(h)),
+                    Err(hip_err) => match CudaBackend::new_auto() {
+                        Ok(c) => Ok(Self::Cuda(c)),
+                        Err(cuda_err) => Err(SmallTideError::Backend {
+                            backend: "gpu",
+                            message: format!(
+                                "no supported GPU initialized (HIP: {hip_err}; CUDA: {cuda_err})"
+                            ),
+                        }),
+                    },
+                }
+            }
+            other => Err(SmallTideError::Backend {
+                backend: "gpu",
+                message: format!("invalid SMALLTIDE_BACKEND={other:?} (expected auto, hip, or cuda)"),
+            }),
+        }
+    }
+
+    /// True on AMD HIP backends where Windows Adrenalin 26.5.1+ puts an idle headless card to sleep.
+    pub fn needs_idle_heartbeat(&self) -> bool {
+        matches!(self, Self::Hip(_))
+    }
+
+    /// Largest `SMALLTIDE_PREFILL_CHUNK` the backend's prefill kernels take.
+    pub fn max_prefill_chunk(&self) -> usize {
+        match self {
+            Self::Hip(_) => 1024,
+            Self::Cuda(_) => 8192,
+        }
+    }
+
+    /// CUDA auto-graph counters: (graph replays, kernels replayed, argument updates, kernels
+    /// launched eagerly, graphs built).
+    pub fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        match self {
+            Self::Hip(_) => None,
+            Self::Cuda(b) => Some(b.auto_graph_stats()),
+        }
+    }
+
+    pub fn launch_epoch(&self) -> u64 {
+        match self {
+            Self::Hip(b) => b.launch_epoch(),
+            Self::Cuda(b) => b.launch_epoch(),
+        }
+    }
+
+    pub fn resident_vram_info(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Hip(b) => b.resident_vram_info(),
+            Self::Cuda(b) => b.resident_vram_info(),
+        }
+    }
+
+    pub fn set_touch_on_alloc(&self, v: bool) {
+        match self {
+            Self::Hip(b) => b.set_touch_on_alloc(v),
+            Self::Cuda(b) => b.set_touch_on_alloc(v),
+        }
+    }
+
+    pub fn set_segment_timing(&self, on: bool) -> Result<()> {
+        match self {
+            Self::Hip(b) => b.set_segment_timing(on),
+            Self::Cuda(b) => b.set_segment_timing(on),
+        }
+    }
+
+    pub fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            Self::Hip(b) => b.take_segment_times(),
+            Self::Cuda(b) => b.take_segment_times(),
+        }
+    }
+
+    pub fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        match self {
+            Self::Hip(b) => b.set_kernel_timing(on),
+            Self::Cuda(b) => b.set_kernel_timing(on),
+        }
+    }
+
+    pub fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            Self::Hip(b) => b.take_kernel_times(),
+            Self::Cuda(b) => b.take_kernel_times(),
+        }
+    }
+
+    pub fn take_host_stats(&self) -> smalltide_backend_hip::backend::HostStats {
+        match self {
+            Self::Hip(b) => b.take_host_stats(),
+            Self::Cuda(b) => {
+                let (launches, launch_ms, syncs, sync_wait_ms) = b.take_host_stats();
+                smalltide_backend_hip::backend::HostStats {
+                    launches,
+                    launch_ms,
+                    syncs,
+                    sync_wait_ms,
+                }
+            }
+        }
+    }
+}
+
+macro_rules! fwd {
+    ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+        match $self {
+            GpuBackend::Hip(b) => b.$method($($arg),*),
+            GpuBackend::Cuda(b) => b.$method($($arg),*),
+        }
+    };
+}
+
+impl ComputeBackend for GpuBackend {
+    fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
+    fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }
+    fn free_device(&self, buf: DeviceBuf) -> Result<()> { fwd!(self, free_device(buf)) }
+    fn alloc_pinned(&self, size_bytes: usize) -> Result<PinnedBuf> { fwd!(self, alloc_pinned(size_bytes)) }
+    fn vmm_granularity(&self) -> Option<usize> { fwd!(self, vmm_granularity()) }
+    fn vmm_reserve(&self, size: usize) -> Result<DeviceBuf> { fwd!(self, vmm_reserve(size)) }
+    fn vmm_create(&self, size: usize) -> Result<u64> { fwd!(self, vmm_create(size)) }
+    fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> { fwd!(self, vmm_map(va, offset, handle)) }
+    fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> { fwd!(self, vmm_unmap(va, offset, size)) }
+    fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> { fwd!(self, stream_wait_value_ge(stream, flag, value)) }
+    fn alloc_host_signal(&self, size_bytes: usize) -> Result<(DeviceBuf, PinnedBuf)> { fwd!(self, alloc_host_signal(size_bytes)) }
+    fn rescue_write_route(&self, dst: DeviceBuf, src: DeviceBuf, n_words: usize, sentinel_idx: usize, ticket: u32, stream: Stream) -> Result<()> { fwd!(self, rescue_write_route(dst, src, n_words, sentinel_idx, ticket, stream)) }
+    fn rescue_apply_patch(&self, slot_table: DeviceBuf, patch_hdr: DeviceBuf, full_table: DeviceBuf, total_entries: usize, probe: Option<DeviceBuf>, layer_id: usize, ticket: u32, stream: Stream) -> Result<()> { fwd!(self, rescue_apply_patch(slot_table, patch_hdr, full_table, total_entries, probe, layer_id, ticket, stream)) }
+    fn rescue_wait_and_patch(&self, slot_table: DeviceBuf, flag: DeviceBuf, ticket: u32, patch_hdr: DeviceBuf, full_table: DeviceBuf, total_entries: usize, probe: Option<DeviceBuf>, layer_id: usize, stream: Stream) -> Result<()> { fwd!(self, rescue_wait_and_patch(slot_table, flag, ticket, patch_hdr, full_table, total_entries, probe, layer_id, stream)) }
+    fn alloc_host_mapped(&self, size_bytes: usize) -> Result<(DeviceBuf, PinnedBuf)> { fwd!(self, alloc_host_mapped(size_bytes)) }
+    fn free_pinned(&self, buf: PinnedBuf) -> Result<()> { fwd!(self, free_pinned(buf)) }
+    unsafe fn pinned_as_mut_slice(&self, buf: PinnedBuf) -> Result<&mut [u8]> { fwd!(self, pinned_as_mut_slice(buf)) }
+    fn create_stream(&self, kind: QueueKind) -> Result<Stream> { fwd!(self, create_stream(kind)) }
+    fn destroy_stream(&self, stream: Stream) -> Result<()> { fwd!(self, destroy_stream(stream)) }
+    fn create_event(&self) -> Result<Event> { fwd!(self, create_event()) }
+    fn destroy_event(&self, event: Event) -> Result<()> { fwd!(self, destroy_event(event)) }
+    fn record_event(&self, event: Event, stream: Stream) -> Result<()> { fwd!(self, record_event(event, stream)) }
+    fn stream_wait_event(&self, stream: Stream, event: Event) -> Result<()> { fwd!(self, stream_wait_event(stream, event)) }
+    fn sync_event(&self, event: Event) -> Result<()> { fwd!(self, sync_event(event)) }
+    fn query_event(&self, event: Event) -> Result<bool> { fwd!(self, query_event(event)) }
+    fn sync_stream(&self, stream: Stream) -> Result<()> { fwd!(self, sync_stream(stream)) }
+    fn seg_mark(&self, label: &'static str, stream: Stream) { fwd!(self, seg_mark(label, stream)) }
+    fn memcpy_d2h_async(&self, dst: PinnedBuf, dst_offset: usize, src: DeviceBuf, src_offset: usize, len: usize, stream: Stream) -> Result<()> { fwd!(self, memcpy_d2h_async(dst, dst_offset, src, src_offset, len, stream)) }
+    fn memcpy_d2d_async(&self, dst: DeviceBuf, dst_offset: usize, src: DeviceBuf, src_offset: usize, len: usize, stream: Stream) -> Result<()> { fwd!(self, memcpy_d2d_async(dst, dst_offset, src, src_offset, len, stream)) }
+    fn memcpy_h2d_async(&self, dst: DeviceBuf, dst_offset: usize, src: PinnedBuf, src_offset: usize, len: usize, stream: Stream) -> Result<()> { fwd!(self, memcpy_h2d_async(dst, dst_offset, src, src_offset, len, stream)) }
+    fn memcpy_d2h_sync(&self, dst: &mut [u8], src: DeviceBuf, src_offset: usize, stream: Stream) -> Result<()> { fwd!(self, memcpy_d2h_sync(dst, src, src_offset, stream)) }
+    fn begin_graph_capture(&self, stream: Stream) -> Result<()> { fwd!(self, begin_graph_capture(stream)) }
+    fn end_graph_capture(&self, stream: Stream) -> Result<Graph> { fwd!(self, end_graph_capture(stream)) }
+    fn launch_graph(&self, graph: Graph, stream: Stream) -> Result<()> { fwd!(self, launch_graph(graph, stream)) }
+    fn destroy_graph(&self, graph: Graph) -> Result<()> { fwd!(self, destroy_graph(graph)) }
+    fn rms_norm(&self, out: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, rms_norm(out, x, weight, rows, hidden, eps, stream)) }
+    fn matmul(&self, out: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, weight_dtype: DType, m: usize, n: usize, k: usize, stream: Stream) -> Result<()> { fwd!(self, matmul(out, x, weight, weight_dtype, m, n, k, stream)) }
+    fn gemv_fp8(&self, out: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemv_fp8(out, x, w_fp8, row_scales, n_rows, k_cols, stream)) }
+    fn gemv_f32(&self, out: DeviceBuf, x: DeviceBuf, w_f32: DeviceBuf, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemv_f32(out, x, w_f32, n_rows, k_cols, stream)) }
+    fn moe_swiglu_indirect(&self, out: DeviceBuf, x: DeviceBuf, expert_pool: DeviceBuf, slot_table: DeviceBuf, topk_ids: DeviceBuf, topk_weights: DeviceBuf, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, moe_swiglu_indirect(out, x, expert_pool, slot_table, topk_ids, topk_weights, params, stream)) }
+    fn moe_swiglu_indirect_with_scratch(&self, out: DeviceBuf, mid_scratch: DeviceBuf, x: DeviceBuf, expert_pool: DeviceBuf, slot_table: DeviceBuf, topk_ids: DeviceBuf, topk_weights: DeviceBuf, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, moe_swiglu_indirect_with_scratch(out, mid_scratch, x, expert_pool, slot_table, topk_ids, topk_weights, params, stream)) }
+    fn router_topk8(&self, topk_ids: DeviceBuf, topk_weights: DeviceBuf, x: DeviceBuf, gate_w: DeviceBuf, gate_b: Option<DeviceBuf>, hidden_size: usize, route_scale: f32, stream: Stream) -> Result<()> { fwd!(self, router_topk8(topk_ids, topk_weights, x, gate_w, gate_b, hidden_size, route_scale, stream)) }
+    fn sconv_k4_decode(&self, out: DeviceBuf, state: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, dyn_taps: Option<DeviceBuf>, dim: usize, head_dim: usize, stream: Stream) -> Result<()> { fwd!(self, sconv_k4_decode(out, state, x, weight, dyn_taps, dim, head_dim, stream)) }
+    fn head_l2_clip(&self, x: DeviceBuf, scale: Option<DeviceBuf>, n_heads: usize, head_dim: usize, threshold: f32, stream: Stream) -> Result<()> { fwd!(self, head_l2_clip(x, scale, n_heads, head_dim, threshold, stream)) }
+    fn value_norm_no_gamma(&self, v: DeviceBuf, n_kv_heads: usize, head_dim: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, value_norm_no_gamma(v, n_kv_heads, head_dim, eps, stream)) }
+    fn rel_table(&self, table: DeviceBuf, r: DeviceBuf, rel_proj: DeviceBuf, n_heads: usize, rel_extent: usize, stream: Stream) -> Result<()> { fwd!(self, rel_table(table, r, rel_proj, n_heads, rel_extent, stream)) }
+    fn kv_store_fp8_decode(&self, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, k_in: DeviceBuf, v_in: DeviceBuf, n_kv_heads: usize, max_seq: usize, head_dim: usize, slot_pos: usize, stream: Stream) -> Result<()> { fwd!(self, kv_store_fp8_decode(k_cache, k_scales, v_cache, v_scales, k_in, v_in, n_kv_heads, max_seq, head_dim, slot_pos, stream)) }
+    fn flash_decode_fp8(&self, out: DeviceBuf, partial_out: DeviceBuf, partial_m: DeviceBuf, partial_l: DeviceBuf, q: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, rel_table: Option<DeviceBuf>, sink_logit: Option<DeviceBuf>, params: FlashDecodeParams, stream: Stream) -> Result<()> { fwd!(self, flash_decode_fp8(out, partial_out, partial_m, partial_l, q, k_cache, k_scales, v_cache, v_scales, rel_table, sink_logit, params, stream)) }
+    fn gate_attn_sigmoid_mul(&self, out: DeviceBuf, attn: DeviceBuf, gate: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, gate_attn_sigmoid_mul(out, attn, gate, n, stream)) }
+    fn attn_res_mix(&self, out: DeviceBuf, blocks: Option<DeviceBuf>, cur: DeviceBuf, queries: DeviceBuf, num_blocks: usize, num_queries: usize, hidden: usize, eps: f32, normalize_values: bool, stream: Stream) -> Result<()> { fwd!(self, attn_res_mix(out, blocks, cur, queries, num_blocks, num_queries, hidden, eps, normalize_values, stream)) }
+    fn loop_control_prep(&self, out: DeviceBuf, cur: DeviceBuf, msg: DeviceBuf, hidden: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, loop_control_prep(out, cur, msg, hidden, eps, stream)) }
+    fn loop_control_apply(&self, out: DeviceBuf, cur: DeviceBuf, msg: DeviceBuf, gain_raw: DeviceBuf, forget_raw: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, loop_control_apply(out, cur, msg, gain_raw, forget_raw, n, stream)) }
+    fn vec_add(&self, out: DeviceBuf, a: DeviceBuf, b: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, vec_add(out, a, b, n, stream)) }
+    fn vec_scale(&self, x: DeviceBuf, alpha: f32, n: usize, stream: Stream) -> Result<()> { fwd!(self, vec_scale(x, alpha, n, stream)) }
+    fn vec_copy(&self, dst: DeviceBuf, src: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, vec_copy(dst, src, n, stream)) }
+    fn zero_f32(&self, dst: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, zero_f32(dst, n, stream)) }
+    fn final_logit_softcap(&self, logits: DeviceBuf, vocab_size: usize, cap: f32, stream: Stream) -> Result<()> { fwd!(self, final_logit_softcap(logits, vocab_size, cap, stream)) }
+    fn argmax_partial_f32(&self, out_vals: DeviceBuf, out_idx: DeviceBuf, x: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, argmax_partial_f32(out_vals, out_idx, x, n, stream)) }
+    fn gemm_fp8_rows_decode(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)) }
+    fn gemm_fp8_rows(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)) }
+    fn gemv_bf16(&self, out: DeviceBuf, x: DeviceBuf, w_bf16: DeviceBuf, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemv_bf16(out, x, w_bf16, n_rows, k_cols, stream)) }
+    fn gemm_bf16_rows(&self, y: DeviceBuf, x: DeviceBuf, w_bf16: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemm_bf16_rows(y, x, w_bf16, rows, n_rows, k_cols, stream)) }
+    fn gemm_f32_rows(&self, y: DeviceBuf, x: DeviceBuf, w: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemm_f32_rows(y, x, w, rows, n_rows, k_cols, stream)) }
+    fn attn_res_mix_rows(&self, out: DeviceBuf, blocks: Option<DeviceBuf>, cur: DeviceBuf, queries: DeviceBuf, num_blocks: usize, num_queries: usize, hidden: usize, eps: f32, rows: usize, stream: Stream) -> Result<()> { fwd!(self, attn_res_mix_rows(out, blocks, cur, queries, num_blocks, num_queries, hidden, eps, rows, stream)) }
+    fn head_l2_clip_rows(&self, x: DeviceBuf, scale: Option<DeviceBuf>, total_heads: usize, head_dim: usize, heads_per_row: usize, threshold: f32, tau: Option<(usize, f32, f32)>, stream: Stream) -> Result<()> { fwd!(self, head_l2_clip_rows(x, scale, total_heads, head_dim, heads_per_row, threshold, tau, stream)) }
+    fn sconv_k4_rows_hist(&self, out: DeviceBuf, state: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, dyn_taps: Option<DeviceBuf>, dim: usize, head_dim: usize, rows: usize, dyn_stride: usize, hist: Option<DeviceBuf>, stream: Stream) -> Result<()> { fwd!(self, sconv_k4_rows_hist(out, state, x, weight, dyn_taps, dim, head_dim, rows, dyn_stride, hist, stream)) }
+    fn sconv_rewind(&self, entries: DeviceBuf, n: usize, max_dim: usize, keep: usize, stream: Stream) -> Result<()> { fwd!(self, sconv_rewind(entries, n, max_dim, keep, stream)) }
+    fn moe_rows_grouped(&self, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, xscratch: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, rows: usize, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, moe_rows_grouped(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, params, stream)) }
+    fn router_topk8_and_moe_rows_grouped(&self, route: DeviceBuf, logits: DeviceBuf, bias: Option<DeviceBuf>, route_scale: f32, row_stride_words: usize, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, xscratch: DeviceBuf, slot_table: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, rows: usize, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, router_topk8_and_moe_rows_grouped(route, logits, bias, route_scale, row_stride_words, mid, tmp, x, xscratch, slot_table, pool, desc, rows, params, stream)) }
+    fn moe_post_rows(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf, rows: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, moe_post_rows(out, tmp, slot_table, route, rows, hidden, stream)) }
+    fn moe_post_sconv_rows(&self, cur: DeviceBuf, ffn_inp: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf, state: DeviceBuf, weight: DeviceBuf, hist: Option<DeviceBuf>, hidden: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, moe_post_sconv_rows(cur, ffn_inp, tmp, slot_table, route, state, weight, hist, hidden, rows, stream)) }
+    fn mix_rows(&self, p: MixRowsParams, stream: Stream) -> Result<()> { fwd!(self, mix_rows(p, stream)) }
+    fn ctrl_prep_multi(&self, items: &[(DeviceBuf, DeviceBuf, DeviceBuf)], hidden: usize, eps: f32, rows: usize, stream: Stream) -> Result<()> { fwd!(self, ctrl_prep_multi(items, hidden, eps, rows, stream)) }
+    fn ctrl_apply_norm_multi(&self, items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<(DeviceBuf, DeviceBuf)>)], hidden: usize, eps: f32, rows: usize, stream: Stream) -> Result<()> { fwd!(self, ctrl_apply_norm_multi(items, hidden, eps, rows, stream)) }
+    fn f32_to_f16(&self, out: DeviceBuf, x: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, f32_to_f16(out, x, n, stream)) }
+    fn vit_gemm_bf16(&self, y: DeviceBuf, x: DeviceBuf, w: DeviceBuf, m: usize, n: usize, k: usize, stream: Stream) -> Result<()> { fwd!(self, vit_gemm_bf16(y, x, w, m, n, k, stream)) }
+    fn vit_epilogue(&self, out: DeviceBuf, y: DeviceBuf, bias: Option<DeviceBuf>, gamma: Option<DeviceBuf>, residual: Option<DeviceBuf>, m: usize, n: usize, gelu: bool, stream: Stream) -> Result<()> { fwd!(self, vit_epilogue(out, y, bias, gamma, residual, m, n, gelu, stream)) }
+    fn vit_ln(&self, out: DeviceBuf, x: DeviceBuf, w: DeviceBuf, b: DeviceBuf, rows: usize, n: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, vit_ln(out, x, w, b, rows, n, eps, stream)) }
+    fn vit_rope(&self, qkv: DeviceBuf, rows: usize, heads: usize, cs: DeviceBuf, sn: DeviceBuf, stream: Stream) -> Result<()> { fwd!(self, vit_rope(qkv, rows, heads, cs, sn, stream)) }
+    fn vit_attn(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> { fwd!(self, vit_attn(out, qkv, rows, heads, stream)) }
+    fn dspark_mix_rms(&self, out: DeviceBuf, taps: DeviceBuf, tap_stride: usize, alpha: [f32; 4], w: DeviceBuf, rows: usize, d: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_mix_rms(out, taps, tap_stride, alpha, w, rows, d, eps, stream)) }
+    fn dspark_head_norm_rope(&self, x: DeviceBuf, w: DeviceBuf, nh: usize, rows: usize, pos0: usize, theta: f32, eps: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_head_norm_rope(x, w, nh, rows, pos0, theta, eps, stream)) }
+    fn dspark_ctx_store(&self, kc: DeviceBuf, vc: DeviceBuf, k: DeviceBuf, v: DeviceBuf, pos0: usize, rows: usize, ring: usize, dim: usize, stream: Stream) -> Result<()> { fwd!(self, dspark_ctx_store(kc, vc, k, v, pos0, rows, ring, dim, stream)) }
+    fn dspark_attn(&self, out: DeviceBuf, q: DeviceBuf, kb: DeviceBuf, vb: DeviceBuf, kc: DeviceBuf, vc: DeviceBuf, rows: usize, p: usize, lo: usize, ring: usize, nh: usize, nkv: usize, nblk: usize, scale: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_attn(out, q, kb, vb, kc, vc, rows, p, lo, ring, nh, nkv, nblk, scale, stream)) }
+    fn silu_mul(&self, out: DeviceBuf, g: DeviceBuf, u: DeviceBuf, n: usize, stream: Stream) -> Result<()> { fwd!(self, silu_mul(out, g, u, n, stream)) }
+    fn dspark_markov_step(&self, z: DeviceBuf, raw: DeviceBuf, state: DeviceBuf, latent: DeviceBuf, w1: DeviceBuf, drafts: DeviceBuf, step: usize, anchor: u32, h: DeviceBuf, frnn: DeviceBuf, rnn_w: DeviceBuf, rnn_b: DeviceBuf, base: DeviceBuf, fold_b: DeviceBuf, fold16: DeviceBuf, pmax: DeviceBuf, pidx: DeviceBuf, r: usize, d: usize, v: usize, cap: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_markov_step(z, raw, state, latent, w1, drafts, step, anchor, h, frnn, rnn_w, rnn_b, base, fold_b, fold16, pmax, pidx, r, d, v, cap, stream)) }
+    fn dspark_quant_fold_fp8(&self, dst: DeviceBuf, scales: DeviceBuf, src: DeviceBuf, r: usize, v: usize, v_pad: usize, stream: Stream) -> Result<()> { fwd!(self, dspark_quant_fold_fp8(dst, scales, src, r, v, v_pad, stream)) }
+    fn dspark_markov_step_fast(&self, state: DeviceBuf, latent: DeviceBuf, w1: DeviceBuf, drafts: DeviceBuf, margins: DeviceBuf, step: usize, anchor: u32, w_dyn: DeviceBuf, frnn_proj: DeviceBuf, hb_proj: DeviceBuf, rnn_b: DeviceBuf, base: DeviceBuf, fold_b: DeviceBuf, fold_fp8: DeviceBuf, fold_scales: DeviceBuf, pmax: DeviceBuf, pidx: DeviceBuf, pmax2: DeviceBuf, r: usize, v: usize, v_pad: usize, stream: Stream) -> Result<()> { fwd!(self, dspark_markov_step_fast(state, latent, w1, drafts, margins, step, anchor, w_dyn, frnn_proj, hb_proj, rnn_b, base, fold_b, fold_fp8, fold_scales, pmax, pidx, pmax2, r, v, v_pad, stream)) }
+    fn argmax_rows_fast(&self, out: DeviceBuf, scratch: DeviceBuf, x: DeviceBuf, rows: usize, n: usize, stream: Stream) -> Result<()> { fwd!(self, argmax_rows_fast(out, scratch, x, rows, n, stream)) }
+    fn attn_prefill_fp8_split(&self, out: DeviceBuf, part_o: DeviceBuf, part_m: DeviceBuf, part_l: DeviceBuf, q: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, rel_table: Option<DeviceBuf>, sinks: Option<DeviceBuf>, params: PrefillAttnParams, stream: Stream) -> Result<()> { fwd!(self, attn_prefill_fp8_split(out, part_o, part_m, part_l, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, params, stream)) }
+    fn dspark_ctx_store_fp8(&self, kc: DeviceBuf, ks: DeviceBuf, vc: DeviceBuf, vs: DeviceBuf, k: DeviceBuf, v: DeviceBuf, pos0: usize, rows: usize, ring: usize, nkv: usize, v_q4: bool, page_table: Option<DeviceBuf>, stream: Stream) -> Result<()> { fwd!(self, dspark_ctx_store_fp8(kc, ks, vc, vs, k, v, pos0, rows, ring, nkv, v_q4, page_table, stream)) }
+    fn dspark_attn_fp8(&self, out: DeviceBuf, part_o: DeviceBuf, part_m: DeviceBuf, part_l: DeviceBuf, q: DeviceBuf, kb: DeviceBuf, vb: DeviceBuf, kc: DeviceBuf, ks: DeviceBuf, vc: DeviceBuf, vs: DeviceBuf, rows: usize, p: usize, lo: usize, ring: usize, nh: usize, nkv: usize, nblk: usize, scale: f32, v_q4: bool, page_table: Option<DeviceBuf>, stream: Stream) -> Result<()> { fwd!(self, dspark_attn_fp8(out, part_o, part_m, part_l, q, kb, vb, kc, ks, vc, vs, rows, p, lo, ring, nh, nkv, nblk, scale, v_q4, page_table, stream)) }
+    fn dspark_embed_prep(&self, res: DeviceBuf, xn: DeviceBuf, anchor_in: DeviceBuf, embed_norm: DeviceBuf, mask_embed: DeviceBuf, in_ln: DeviceBuf, d: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_embed_prep(res, xn, anchor_in, embed_norm, mask_embed, in_ln, d, eps, stream)) }
+    fn add_rmsnorm_rows(&self, res: DeviceBuf, xn: DeviceBuf, tmp: DeviceBuf, w: DeviceBuf, rows: usize, d: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, add_rmsnorm_rows(res, xn, tmp, w, rows, d, eps, stream)) }
+    fn dspark_qk_norm_rope(&self, q: DeviceBuf, k: DeviceBuf, qw: DeviceBuf, kw: DeviceBuf, hq: usize, hk: usize, rows: usize, pos0: usize, theta: f32, eps: f32, stream: Stream) -> Result<()> { fwd!(self, dspark_qk_norm_rope(q, k, qw, kw, hq, hk, rows, pos0, theta, eps, stream)) }
+    fn dflash2_attn_fp8(&self, out: DeviceBuf, part_o: DeviceBuf, part_m: DeviceBuf, part_l: DeviceBuf, q: DeviceBuf, kb: DeviceBuf, vb: DeviceBuf, kc: DeviceBuf, ks: DeviceBuf, vc: DeviceBuf, vs: DeviceBuf, rows: usize, p: usize, window: usize, ring: usize, nh: usize, nkv: usize, nblk: usize, scale: f32, v_q4: bool, page_table: Option<DeviceBuf>, stream: Stream) -> Result<()> { fwd!(self, dflash2_attn_fp8(out, part_o, part_m, part_l, q, kb, vb, kc, ks, vc, vs, rows, p, window, ring, nh, nkv, nblk, scale, v_q4, page_table, stream)) }
+    fn dflash2_conv_prepare(&self, out: DeviceBuf, x: DeviceBuf, coeff: DeviceBuf, base: DeviceBuf, rows: usize, d: usize, group_size: usize, stream: Stream) -> Result<()> { fwd!(self, dflash2_conv_prepare(out, x, coeff, base, rows, d, group_size, stream)) }
+    fn dflash2_conv_finish_add_rmsnorm(&self, res: DeviceBuf, xn: DeviceBuf, tmp: DeviceBuf, coeff: DeviceBuf, base: DeviceBuf, w: DeviceBuf, rows: usize, d: usize, group_size: usize, eps: f32, stream: Stream) -> Result<()> { fwd!(self, dflash2_conv_finish_add_rmsnorm(res, xn, tmp, coeff, base, w, rows, d, group_size, eps, stream)) }
+    fn topk16_rows(&self, out_val: DeviceBuf, out_idx: DeviceBuf, part_val: DeviceBuf, part_idx: DeviceBuf, x: DeviceBuf, rows: usize, n: usize, stream: Stream) -> Result<()> { fwd!(self, topk16_rows(out_val, out_idx, part_val, part_idx, x, rows, n, stream)) }
+    fn device_address(&self, buf: DeviceBuf) -> Result<u64> { fwd!(self, device_address(buf)) }
+    fn argmax_rows(&self, out: DeviceBuf, x: DeviceBuf, rows: usize, n: usize, stream: Stream) -> Result<()> { fwd!(self, argmax_rows(out, x, rows, n, stream)) }
+    fn sconv_k4_rows(&self, out: DeviceBuf, state: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, dyn_taps: Option<DeviceBuf>, dim: usize, head_dim: usize, rows: usize, dyn_stride: usize, stream: Stream) -> Result<()> { fwd!(self, sconv_k4_rows(out, state, x, weight, dyn_taps, dim, head_dim, rows, dyn_stride, stream)) }
+    fn kv_store_fp8_rows(&self, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, k_in: DeviceBuf, v_in: DeviceBuf, n_kv_heads: usize, max_seq: usize, head_dim: usize, pos0: usize, rows: usize, is_local: bool, page_table: Option<DeviceBuf>, v_q4: bool, stream: Stream) -> Result<()> { fwd!(self, kv_store_fp8_rows(k_cache, k_scales, v_cache, v_scales, k_in, v_in, n_kv_heads, max_seq, head_dim, pos0, rows, is_local, page_table, v_q4, stream)) }
+    fn attn_prefill_fp8(&self, out: DeviceBuf, q: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, rel_table: Option<DeviceBuf>, sinks: Option<DeviceBuf>, params: PrefillAttnParams, stream: Stream) -> Result<()> { fwd!(self, attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, params, stream)) }
+    fn router_topk8_rows(&self, route: DeviceBuf, logits: DeviceBuf, bias: Option<DeviceBuf>, route_scale: f32, rows: usize, row_stride_words: usize, stream: Stream) -> Result<()> { fwd!(self, router_topk8_rows(route, logits, bias, route_scale, rows, row_stride_words, stream)) }
+    fn loop_control_prep_rows(&self, out: DeviceBuf, cur: DeviceBuf, msg: DeviceBuf, hidden: usize, eps: f32, rows: usize, stream: Stream) -> Result<()> { fwd!(self, loop_control_prep_rows(out, cur, msg, hidden, eps, rows, stream)) }
+    fn moe_grouped(&self, out: DeviceBuf, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, route: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, params: GroupedMoeParams, reduce: bool, stream: Stream) -> Result<()> { fwd!(self, moe_grouped(out, mid, tmp, x, route, pool, desc, params, reduce, stream)) }
+    fn moe_grouped_item_pairs(&self, weight_dtype: DType) -> Option<usize> { fwd!(self, moe_grouped_item_pairs(weight_dtype)) }
+    fn attn_tile_bytes_per_key(&self) -> usize { fwd!(self, attn_tile_bytes_per_key()) }
+    fn prefetch_weights(&self, bufs: &[DeviceBuf], stream: Stream) -> Result<()> { fwd!(self, prefetch_weights(bufs, stream)) }
+    fn prefill_attn_inline_rel(&self, rows: usize, decode_rows: bool, d_rel: usize) -> bool { fwd!(self, prefill_attn_inline_rel(rows, decode_rows, d_rel)) }
+    fn moe_decode_experts(&self, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, pool: DeviceBuf, slot_table: DeviceBuf, topk_ids: DeviceBuf, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, moe_decode_experts(mid, tmp, x, pool, slot_table, topk_ids, params, stream)) }
+    fn moe_decode_rows(&self, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, pool: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf, rows: usize, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, moe_decode_rows(mid, tmp, x, pool, slot_table, route, rows, params, stream)) }
+    fn moe_decode_post(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, topk_ids: DeviceBuf, topk_weights: DeviceBuf, top_k: usize, sconv: Option<(DeviceBuf, DeviceBuf, DeviceBuf)>, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, moe_decode_post(out, tmp, slot_table, topk_ids, topk_weights, top_k, sconv, hidden, stream)) }
+    fn attn_prep_decode(&self, p: AttnPrepParams, stream: Stream) -> Result<()> { fwd!(self, attn_prep_decode(p, stream)) }
+    fn attn_prep_rows(&self, p: AttnPrepParams, hist: Option<(DeviceBuf, DeviceBuf)>, pos0: usize, is_local: bool, rows: usize, tau: Option<(f32, f32)>, stream: Stream) -> Result<()> { fwd!(self, attn_prep_rows(p, hist, pos0, is_local, rows, tau, stream)) }
+    fn attn_prep_rows_multi(&self, items: &[(AttnPrepParams, Option<(DeviceBuf, DeviceBuf)>, usize, usize)], is_local: bool, tau: Option<(f32, f32)>, stream: Stream) -> Result<()> { fwd!(self, attn_prep_rows_multi(items, is_local, tau, stream)) }
+    fn attn_prefill_fp8_split_multi(&self, part_o: DeviceBuf, part_m: DeviceBuf, part_l: DeviceBuf, items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, Option<DeviceBuf>, PrefillAttnParams, usize)], stream: Stream) -> Result<()> { fwd!(self, attn_prefill_fp8_split_multi(part_o, part_m, part_l, items, stream)) }
+    fn sconv_k4_rows_multi(&self, weight: DeviceBuf, dim: usize, items: &[(DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, usize)], stream: Stream) -> Result<()> { fwd!(self, sconv_k4_rows_multi(weight, dim, items, stream)) }
+    fn moe_post_sconv_rows_multi(&self, slot_table: DeviceBuf, weight: DeviceBuf, hidden: usize, items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, usize)], stream: Stream) -> Result<()> { fwd!(self, moe_post_sconv_rows_multi(slot_table, weight, hidden, items, stream)) }
+    fn fused_mix_decode(&self, p: FusedMixParams, stream: Stream) -> Result<()> { fwd!(self, fused_mix_decode(p, stream)) }
+    fn gemv_multi_rows(&self, segs: &[GemvSegment], rows: usize, stream: Stream) -> Result<()> { fwd!(self, gemv_multi_rows(segs, rows, stream)) }
+    fn gemv_multi(&self, segs: &[GemvSegment], stream: Stream) -> Result<()> { fwd!(self, gemv_multi(segs, stream)) }
+    fn moe_reduce_rows(&self, out: DeviceBuf, tmp: DeviceBuf, hidden: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, moe_reduce_rows(out, tmp, hidden, rows, stream)) }
+    fn logits_filter_rows(&self, out_idx: DeviceBuf, out_val: DeviceBuf, counts: DeviceBuf, row_max: DeviceBuf, scratch: DeviceBuf, x: DeviceBuf, rows: usize, n: usize, margin: f32, cap: usize, stream: Stream) -> Result<()> { fwd!(self, logits_filter_rows(out_idx, out_val, counts, row_max, scratch, x, rows, n, margin, cap, stream)) }
+}

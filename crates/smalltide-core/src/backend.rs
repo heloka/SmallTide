@@ -117,10 +117,20 @@ pub struct PrefillAttnParams {
     pub inv_sqrt_d: f32,
     /// True when V cache is packed Q4_asym32 instead of FP8.
     pub v_q4: bool,
-    /// Scratch for the pre-decoded f16 V tiles of a many-row (prefill) pass: 256 bytes per key
-    /// and KV head, indexed by ring slot / 16 (local) or position / 16 (global). `None`: the
-    /// attention kernel decodes V itself (the same values).
+    /// Scratch for the pre-decoded key tiles of a many-row (prefill) pass:
+    /// `attn_tile_bytes_per_key` bytes per key and KV head, indexed by ring slot / 16 (local)
+    /// or position / 16 (global). `None`: the attention kernel decodes the keys itself (the
+    /// same values).
     pub v_tiles: Option<DeviceBuf>,
+    /// Rows of a decode / draft-verify pass. They need not round like a chunked prefill of the
+    /// same tokens (they never did: such a pass also uses its own projection and MoE kernels),
+    /// so the backend may pick the kernel that is fastest for a few rows.
+    pub decode_rows: bool,
+    /// The relative bias in its factors: the rows' clipped coefficients `[row][head][d_rel]` and
+    /// the layer's `rel_proj` `[rel_extent][d_rel]`. A backend that said so with
+    /// `prefill_attn_inline_rel` computes the bias from these and gets no `rel_table`.
+    pub rel_factors: Option<(DeviceBuf, DeviceBuf)>,
+    pub d_rel: usize,
 }
 
 /// Expert-grouped MoE launch for prefill (see `moe_grouped`).
@@ -133,6 +143,8 @@ pub struct GroupedMoeParams {
     pub expert_stride_bytes: usize,
     /// Byte offset of the pair list inside the descriptor buffer.
     pub pairs_offset_bytes: usize,
+    /// Format of the layer's expert slabs (`NVFP4` or `MXFP8`).
+    pub weight_dtype: DType,
 }
 
 /// One output segment of `ComputeBackend::gemv_multi`: `y = W . x` with FP8 E4M3 row-scaled
@@ -734,6 +746,31 @@ pub trait ComputeBackend: Send + Sync {
         slot_table: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, rows: usize, params: MoeDispatchParams,
         stream: Stream) -> Result<()>;
 
+    /// Fused `router_topk8_rows` + `moe_rows_grouped` for fully-resident layers (no host rescue
+    /// check between routing and MoE): defaults to calling the two separately.
+    #[allow(clippy::too_many_arguments)]
+    fn router_topk8_and_moe_rows_grouped(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        bias: Option<DeviceBuf>,
+        route_scale: f32,
+        row_stride_words: usize,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.router_topk8_rows(route, logits, bias, route_scale, rows, row_stride_words, stream)?;
+        self.moe_rows_grouped(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, params, stream)
+    }
+
     /// `out[r] = sum_k w_rk * renorm_r * tmp[r*8+k]` for `rows` rows (no conv / residual).
     fn moe_post_rows(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf,
         rows: usize, hidden: usize, stream: Stream) -> Result<()>;
@@ -966,6 +1003,33 @@ pub trait ComputeBackend: Send + Sync {
     fn moe_grouped(&self, out: DeviceBuf, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, route: DeviceBuf,
         pool: DeviceBuf, desc: DeviceBuf, params: GroupedMoeParams, reduce: bool, stream: Stream) -> Result<()>;
 
+    /// Whether `attn_prefill_fp8` / `attn_prefill_fp8_split` compute the relative bias of such
+    /// a pass from `PrefillAttnParams::rel_factors`. The caller then skips `rel_table` (a table
+    /// of rows x heads x rel_extent values per pass) and passes no table.
+    fn prefill_attn_inline_rel(&self, _rows: usize, _decode_rows: bool, _d_rel: usize) -> bool {
+        false
+    }
+
+    /// A hint that `bufs` (weights) are about to be read by kernels launched after a few more
+    /// on this stream. A backend may start reading them beside the kernels in between; the
+    /// default does nothing.
+    fn prefetch_weights(&self, _bufs: &[DeviceBuf], _stream: Stream) -> Result<()> {
+        Ok(())
+    }
+
+    /// Bytes per key and KV head of the prefill attention's tile scratch
+    /// (`PrefillAttnParams::v_tiles`).
+    fn attn_tile_bytes_per_key(&self) -> usize {
+        256
+    }
+
+    /// Pairs per work item `moe_grouped` wants for experts of `weight_dtype` (`None`: the
+    /// engine's default). A backend whose kernel multiplies more rows per pass of an expert's
+    /// weights asks for larger items.
+    fn moe_grouped_item_pairs(&self, _weight_dtype: DType) -> Option<usize> {
+        None
+    }
+
     /// Decode MoE (v2): `mid[k][I]` then unweighted per-expert outputs `tmp[k][H]` for the
     /// routed experts (skipped experts write 0).
     #[allow(clippy::too_many_arguments)]
@@ -996,6 +1060,73 @@ pub trait ComputeBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn attn_prep_rows(&self, p: AttnPrepParams, hist: Option<(DeviceBuf, DeviceBuf)>, pos0: usize, is_local: bool,
         rows: usize, tau: Option<(f32, f32)>, stream: Stream) -> Result<()>;
+
+    /// Multi-lane batched `attn_prep_rows` for concurrent speculative verify slices (`slices` share
+    /// layer weights/shapes, each item is `(params, hist, pos0, rows)`). Defaults to calling
+    /// `attn_prep_rows` sequentially.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prep_rows_multi(
+        &self,
+        items: &[(AttnPrepParams, Option<(DeviceBuf, DeviceBuf)>, usize, usize)],
+        is_local: bool,
+        tau: Option<(f32, f32)>,
+        stream: Stream,
+    ) -> Result<()> {
+        for &(p, hist, pos0, rows) in items {
+            self.attn_prep_rows(p, hist, pos0, is_local, rows, tau, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-lane batched `attn_prefill_fp8_split`: each item is `(out, q, k_cache, k_scales,
+    /// v_cache, v_scales, rel_table, sinks, params, row_off)`. Defaults to sequential calls.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_fp8_split_multi(
+        &self,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, Option<DeviceBuf>, PrefillAttnParams, usize)],
+        stream: Stream,
+    ) -> Result<()> {
+        for &(out, q, kc, ks, vc, vs, rt, sk, pp, _) in items {
+            self.attn_prefill_fp8_split(out, part_o, part_m, part_l, q, kc, ks, vc, vs, rt, sk, pp, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-lane batched static-weight `sconv_k4_rows_hist` (no dyn taps): each item is
+    /// `(out, state, x, hist, rows)`. Defaults to sequential calls.
+    #[allow(clippy::too_many_arguments)]
+    fn sconv_k4_rows_multi(
+        &self,
+        weight: DeviceBuf,
+        dim: usize,
+        items: &[(DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, usize)],
+        stream: Stream,
+    ) -> Result<()> {
+        for &(out, state, x, hist, rows) in items {
+            self.sconv_k4_rows_hist(out, state, x, weight, None, dim, 0, rows, 0, hist, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Multi-lane batched `moe_post_sconv_rows`: each item is `(cur, ffn_inp, tmp, route, state,
+    /// hist, rows)`. Defaults to sequential calls.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_post_sconv_rows_multi(
+        &self,
+        slot_table: DeviceBuf,
+        weight: DeviceBuf,
+        hidden: usize,
+        items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, usize)],
+        stream: Stream,
+    ) -> Result<()> {
+        for &(cur, ffn_inp, tmp, route, state, hist, rows) in items {
+            self.moe_post_sconv_rows(cur, ffn_inp, tmp, slot_table, route, state, weight, hist, hidden, rows, stream)?;
+        }
+        Ok(())
+    }
 
     /// One-workgroup decode fusion of: attention-output short conv + residual / block boundary,
     /// copy of the residual, attention-residual mix with up to 3 queries, per-query RMSNorm.

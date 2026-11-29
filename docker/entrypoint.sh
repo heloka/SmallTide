@@ -52,7 +52,7 @@ setting() {
 model_dir() {
     local dir
     dir="$(setting SMALLTIDE_MODEL_DIR)"
-    dir="${dir:-models/Inkling-2-Mini}"
+    dir="${dir:-models/Inkling-2-Mini-Unbound-noloop}"
     if [[ "$dir" == /* ]]; then printf '%s\n' "$dir"; else printf '%s\n' "$DATA/$dir"; fi
 }
 

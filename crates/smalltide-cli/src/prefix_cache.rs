@@ -249,16 +249,46 @@ impl<S> PrefixCache<S> {
     /// Returns a payload to fill for a new snapshot of `pos` tokens (recycled, or `None` if the
     /// caller must allocate), evicting least-recently-used snapshots to stay within the budgets.
     /// Call `drain_pool()` afterwards to free any additional evicted payloads.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_payload(&mut self, pos: usize) -> Option<S> {
+        for (_, _, payload) in self.evict_for(pos) {
+            self.pool.push(payload);
+        }
+        self.pool.pop()
+    }
+
+    /// Evicts least-recently-used snapshots to make room for a new snapshot of `pos` tokens and
+    /// returns the evicted `(tokens, kind, payload)` tuples so callers can optionally spill them
+    /// to disk before recycling or freeing their buffers.
+    pub fn evict_for(&mut self, pos: usize) -> Vec<(Vec<u32>, SnapKind, S)> {
+        let mut evicted = Vec::new();
         while !self.snaps.is_empty()
             && (self.snaps.len() >= self.max_snaps || self.snapshot_tokens() + pos > self.max_tokens)
         {
             let i = self.eviction_victim();
             let s = self.snaps.remove(i);
             self.stats.evictions += 1;
-            self.pool.push(s.payload);
+            evicted.push((s.tokens, s.kind, s.payload));
         }
-        self.pool.pop()
+        evicted
+    }
+
+    /// Inserts a snapshot with explicit `tokens` (e.g. restored from disk) and returns its index.
+    pub fn insert_tokens_as(&mut self, tokens: Vec<u32>, payload: S, kind: SnapKind) -> usize {
+        self.tick += 1;
+        let rank = |k: SnapKind| match k {
+            SnapKind::Turn => 0,
+            SnapKind::Anchor => 1,
+            SnapKind::Shared => 2,
+        };
+        if let Some(i) = self.snaps.iter().position(|s| s.tokens == tokens) {
+            let kind = if rank(self.snaps[i].kind) > rank(kind) { self.snaps[i].kind } else { kind };
+            let old = std::mem::replace(&mut self.snaps[i], Snap { tokens, tick: self.tick, kind, payload, demand: None });
+            self.pool.push(old.payload);
+            return i;
+        }
+        self.snaps.push(Snap { tokens, tick: self.tick, kind, payload, demand: None });
+        self.snaps.len() - 1
     }
 
     /// Drains any excess evicted or replaced payloads sitting in the recycle pool so the caller

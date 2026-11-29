@@ -37,3 +37,12 @@ __pycache__/
 # Benchmark outputs & generated one-shot artifacts
 results/
 dist/
+experiments/
+.env.rtx-pro-6000
+.env.rtx6000
+.env.rtx6000-noloop
+.env.cons
+.env.rtx-5090
+.env.cuda-24gb
+.env.cuda-16gb-headless
+.env.cuda-16gb-monitor

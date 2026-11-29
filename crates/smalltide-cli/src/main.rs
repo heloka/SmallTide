@@ -1,9 +1,12 @@
 mod chat_format;
 mod expert_map;
+mod gpu;
 mod image;
 mod prefix_cache;
+mod prefix_disk;
 mod server;
 mod settings;
+mod spec_cost;
 
 use smalltide_backend_cpu as cpu;
 use smalltide_backend_hip::{HipBackend, HipRuntime};
@@ -96,9 +99,9 @@ fn main() {
         Some("bench-nvme") => run_bench_nvme(),
         Some("load-test") => {
             #[cfg(windows)]
-            let default_dir = r"models\Inkling-2-Mini";
+            let default_dir = r"models\Inkling-2-Mini-Unbound-noloop";
             #[cfg(not(windows))]
-            let default_dir = "models/Inkling-2-Mini";
+            let default_dir = "models/Inkling-2-Mini-Unbound-noloop";
             let dir = args
                 .get(2)
                 .map(String::as_str)
@@ -190,46 +193,118 @@ fn main() {
 }
 
 fn run_probe() {
-    let hip = HipRuntime::load().expect("load HIP runtime");
-    let dev = hip.select_device().expect("select HIP device");
-    let info = hip.probe_device(dev).expect("probe HIP device");
-    println!("Loaded HIP DLL : {}", info.loaded_dll);
-    println!("HIP Runtime    : {}", info.runtime_version);
-    println!("HIP Driver     : {}", info.driver_version);
-    println!("Device Count   : {}", info.device_count);
-    println!("Device[{dev}]      : {}", info.device_name);
-    println!("Device arch    : {}", info.device_arch.as_deref().unwrap_or("not reported by the runtime"));
-    if info.hsaco_bytes == 0 {
-        // No kernels for this card (or a build without hipcc): say why and fail the probe.
-        let why = hip.kernels_for_device(dev).err().map(|e| e.to_string()).unwrap_or_default();
-        println!("Embedded HSACO : 0 bytes");
-        eprintln!("error: {why}");
-        std::process::exit(1);
-    }
-    println!("Kernel arch    : {}", info.kernel_arch);
-    println!("Embedded HSACO : {} bytes", info.hsaco_bytes);
-    match hip.check_kernels(dev) {
-        Ok(()) => println!("Kernel check   : module loaded, test kernel ran on the card"),
-        Err(e) => {
-            println!("Kernel check   : FAILED");
-            eprintln!("error: the {} kernels do not run on this card: {e}", info.kernel_arch);
-            std::process::exit(1);
+    let pref = std::env::var("SMALLTIDE_BACKEND")
+        .unwrap_or_else(|_| "auto".into())
+        .trim()
+        .to_ascii_lowercase();
+    let want_cuda = matches!(pref.as_str(), "cuda" | "nvidia");
+    let want_hip = matches!(pref.as_str(), "hip" | "amd" | "rocm");
+    let mut probed_any = false;
+    let mut any_usable = false;
+    if !want_cuda {
+        if let Ok(hip) = HipRuntime::load() {
+            if let Ok(dev) = hip.select_device() {
+                if let Ok(info) = hip.probe_device(dev) {
+                    probed_any = true;
+                    println!("=== AMD HIP Backend ===");
+                    println!("Loaded HIP DLL : {}", info.loaded_dll);
+                    println!("HIP Runtime    : {}", info.runtime_version);
+                    println!("HIP Driver     : {}", info.driver_version);
+                    println!("Device Count   : {}", info.device_count);
+                    println!("Device[{dev}]      : {}", info.device_name);
+                    println!("Device arch    : {}", info.device_arch.as_deref().unwrap_or("not reported by the runtime"));
+                    if info.hsaco_bytes == 0 {
+                        let why = hip.kernels_for_device(dev).err().map(|e| e.to_string()).unwrap_or_default();
+                        println!("Embedded HSACO : 0 bytes");
+                        println!("HIP status     : skipped ({why})");
+                    } else {
+                        println!("Kernel arch    : {}", info.kernel_arch);
+                        println!("Embedded HSACO : {} bytes", info.hsaco_bytes);
+                        match hip.check_kernels(dev) {
+                            Ok(()) => {
+                                println!("Kernel check   : module loaded, test kernel ran on the card");
+                                any_usable = true;
+                                println!(
+                                    "VRAM           : {:.2} GiB free / {:.2} GiB total",
+                                    info.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                    info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                );
+                                for (label, bytes) in [
+                                    ("NVFP4 expert (4.27 MiB)", 4_478_976usize),
+                                    ("MXFP8 expert (7.83 MiB)", 8_211_456usize),
+                                ] {
+                                    if let Ok(res) = hip.bench_h2d_dma(bytes, 100) {
+                                        println!(
+                                            "DMA H2D [{}]: {:.3} ms/expert ({:.2} GB/s)",
+                                            label, res.avg_ms, res.bandwidth_gb_s
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                println!("Kernel check   : FAILED ({e})");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    println!(
-        "VRAM           : {:.2} GiB free / {:.2} GiB total",
-        info.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-    );
-    for (label, bytes) in [
-        ("NVFP4 expert (4.27 MiB)", 4_478_976usize),
-        ("MXFP8 expert (7.83 MiB)", 8_211_456usize),
-    ] {
-        let res = hip.bench_h2d_dma(bytes, 100).expect("DMA bench");
-        println!(
-            "DMA H2D [{}]: {:.3} ms/expert ({:.2} GB/s)",
-            label, res.avg_ms, res.bandwidth_gb_s
-        );
+    if !want_hip {
+        if let Ok(rt) = smalltide_backend_cuda::CudaRuntime::load() {
+            if let Ok(devs) = rt.probe_devices() {
+                if !devs.is_empty() {
+                    probed_any = true;
+                    println!("=== NVIDIA CUDA Backend ===");
+                    if let Ok(ver) = rt.driver_version() {
+                        println!("CUDA Driver    : {}.{}", ver / 1000, (ver % 1000) / 10);
+                    }
+                    for d in &devs {
+                        println!(
+                            "Device[{}]      : {} ({}, {} SMs, {:.2} GiB VRAM, VMM={})",
+                            d.index,
+                            d.name,
+                            d.arch_name,
+                            d.sm_count,
+                            d.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            d.supports_vmm
+                        );
+                    }
+                    let cubin_summary: Vec<String> = smalltide_backend_cuda::ffi::EMBEDDED_CUBINS
+                        .iter()
+                        .filter(|(_, b)| !b.is_empty())
+                        .map(|(a, b)| format!("{a} ({} bytes)", b.len()))
+                        .collect();
+                    if !cubin_summary.is_empty() {
+                        println!("Embedded CUBIN : {}", cubin_summary.join(", "));
+                    }
+                    match smalltide_backend_cuda::CudaBackend::new_auto() {
+                        Ok(cb) => {
+                            if cb.has_compiled_kernels() {
+                                match cb.probe_noop() {
+                                    Ok(()) => {
+                                        println!("Kernel check   : CUDA cubin loaded, test kernel ran on the card");
+                                        any_usable = true;
+                                    }
+                                    Err(e) => println!("Kernel check   : FAILED ({e})"),
+                                }
+                            } else {
+                                println!("Embedded CUBIN : 0 bytes (install CUDA Toolkit 12.8+ and rebuild to compile CUDA kernels)");
+                            }
+                        }
+                        Err(e) => println!("CUDA init      : FAILED ({e})"),
+                    }
+                }
+            }
+        }
+    }
+    if !probed_any {
+        eprintln!("error: neither AMD HIP nor NVIDIA CUDA runtime could be loaded");
+        std::process::exit(1);
+    }
+    if !any_usable {
+        eprintln!("error: no supported GPU with compiled kernels passed probe");
+        std::process::exit(1);
     }
 }
 
@@ -780,6 +855,8 @@ fn run_generate(args: &[String]) {
     let mut effort = "0".to_string();
     let mut max_tokens: usize = 128;
     let mut temperature: f32 = 0.0;
+    // Sampling overrides for experiments; the defaults are `SamplingParams::default()`.
+    let (mut top_k, mut top_p, mut seed): (Option<usize>, Option<f32>, Option<u64>) = (None, None, None);
     // Top-1 agreement test (see the `agree_prompts` block below and bench/agreement.py).
     let (mut agree_prompts, mut agree_ref, mut agree_out): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut i = 0usize;
@@ -802,6 +879,20 @@ fn run_generate(args: &[String]) {
             }
             "--temp" if i + 1 < args.len() => {
                 temperature = args[i + 1].parse().unwrap_or_else(|_| { eprintln!("--temp needs a number"); std::process::exit(2) });
+                i += 2;
+            }
+            // 0 means no top-k limit, as in the server.
+            "--top-k" if i + 1 < args.len() => {
+                let k: usize = args[i + 1].parse().unwrap_or_else(|_| { eprintln!("--top-k needs a number"); std::process::exit(2) });
+                top_k = Some(if k == 0 { usize::MAX } else { k });
+                i += 2;
+            }
+            "--top-p" if i + 1 < args.len() => {
+                top_p = Some(args[i + 1].parse().unwrap_or_else(|_| { eprintln!("--top-p needs a number"); std::process::exit(2) }));
+                i += 2;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed = Some(args[i + 1].parse().unwrap_or_else(|_| { eprintln!("--seed needs a number"); std::process::exit(2) }));
                 i += 2;
             }
             other => reject_config_flag(other),
@@ -868,7 +959,7 @@ fn run_generate(args: &[String]) {
         let out_path = agree_out.clone().unwrap_or_else(|| { eprintln!("--agree-prompts needs --agree-out <file>"); std::process::exit(2) });
         let width = std::env::var("SMALLTIDE_AGREE_WIDTH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, 8);
         let sampling = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
-        let skipped = |e: &smalltide_model_inkling2::engine::Inkling2Engine<HipBackend>| {
+        let skipped = |e: &smalltide_model_inkling2::engine::Inkling2Engine<gpu::GpuBackend>| {
             let t = &e.tide.scheduler.telemetry;
             (t.routed_weight_skipped, t.routed_weight_total)
         };
@@ -981,6 +1072,15 @@ fn run_generate(args: &[String]) {
     println!("[Prompt] {} tokens", prompt_ids.len());
 
     // Prefill
+    // `SMALLTIDE_PREFILL_WARMUP=N` (profiling): the prompt is prefilled N times first, so the
+    // measured pass runs with the GPU at speed and the one-time allocations done.
+    if let Some(n) = std::env::var("SMALLTIDE_PREFILL_WARMUP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        for _ in 0..n {
+            engine.prefill(&prompt_ids, 0, true).expect("warm-up prefill");
+            backend.sync_stream(engine.tide.compute_stream).expect("sync warm-up prefill");
+            engine.reset_sequence().expect("reset after warm-up prefill");
+        }
+    }
     let pf_kt = std::env::var_os("SMALLTIDE_KTIMING_PREFILL").is_some();
     if pf_kt {
         backend.set_kernel_timing(true).expect("kernel timing");
@@ -1009,7 +1109,7 @@ fn run_generate(args: &[String]) {
         kt.sort_by(|a, b| b.2.total_cmp(&a.2));
         let total: f64 = kt.iter().map(|k| k.2).sum();
         println!("[GPU kernels, prefill] total {total:.1} ms (wall {:.1} ms)", pf_secs * 1000.0);
-        for (name, cnt, ms) in kt.iter().take(14) {
+        for (name, cnt, ms) in kt.iter().take(40) {
             println!("  {:<32} {:>6}x  {:>9.1} ms  ({:>7.1} us avg)", name, cnt, ms, ms * 1000.0 / *cnt as f64);
         }
         backend.set_kernel_timing(false).expect("kernel timing off");
@@ -1029,9 +1129,13 @@ fn run_generate(args: &[String]) {
     let reb_swaps = engine.rebalance_after_prefill(std::env::var("SMALLTIDE_REBALANCE_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(128)).expect("Mode 2 rebalance");
     let reb_ms = t_reb.elapsed().as_secs_f64() * 1000.0;
 
+    let defaults = SamplingParams::default();
     let sampling = SamplingParams {
         temperature,
-        ..SamplingParams::default()
+        top_k: top_k.unwrap_or(defaults.top_k),
+        top_p: top_p.unwrap_or(defaults.top_p),
+        seed: seed.unwrap_or(defaults.seed),
+        ..defaults
     };
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut pos = prompt_ids.len();
@@ -1145,7 +1249,7 @@ fn run_generate(args: &[String]) {
         engine.tide.wait_and_publish_all_pending().expect("drain pending");
         let vocab = engine.cfg.unpadded_vocab_size;
         let p0 = prompt_ids.len();
-        let read = |eng: &smalltide_model_inkling2::engine::Inkling2Engine<smalltide_backend_hip::HipBackend>, buf: smalltide_core::DeviceBuf| -> Vec<f32> {
+        let read = |eng: &smalltide_model_inkling2::engine::Inkling2Engine<gpu::GpuBackend>, buf: smalltide_core::DeviceBuf| -> Vec<f32> {
             let mut b = vec![0u8; vocab * 4];
             eng.backend.memcpy_d2h_sync(&mut b, buf.slice(0, vocab * 4), 0, eng.tide.compute_stream).expect("d2h");
             b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
@@ -1342,7 +1446,7 @@ fn run_generate(args: &[String]) {
         // lanes 1 and 2 (same prompt) together with forward_batch, all teacher-forced on lane 0's
         // greedy tokens.
         let vocab = engine.cfg.unpadded_vocab_size;
-        let read = |eng: &smalltide_model_inkling2::engine::Inkling2Engine<smalltide_backend_hip::HipBackend>, buf: smalltide_core::DeviceBuf| -> Vec<f32> {
+        let read = |eng: &smalltide_model_inkling2::engine::Inkling2Engine<gpu::GpuBackend>, buf: smalltide_core::DeviceBuf| -> Vec<f32> {
             let mut b = vec![0u8; vocab * 4];
             eng.backend.memcpy_d2h_sync(&mut b, buf, 0, eng.tide.compute_stream).expect("d2h");
             b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
@@ -1481,7 +1585,7 @@ fn run_generate(args: &[String]) {
         let mut pred_acc_ema = 3.0f64;
         let mut obs_acc_ema = 2.0f64;
         let mut draft_ema = 3.0f64;
-        let mut verify_base_ema = 16.0f64;
+        let mut verify_cost = spec_cost::VerifyCost::new(12.0, 1.0);
         while !done && pos + 2 <= max_ctx {
             let max_w = (max_ctx - pos).min(8);
             let n_draft = match fixed_width {
@@ -1508,7 +1612,7 @@ fn run_generate(args: &[String]) {
                 for w in 2..=max_w {
                     surv *= probs[w - 2];
                     exp_toks += surv;
-                    let cost = draft_ema + verify_base_ema + 2.3 * (w - 1) as f64;
+                    let cost = draft_ema + verify_cost.ms(w - 1);
                     let rate = exp_toks / cost;
                     if rate > best_rate {
                         best_rate = rate;
@@ -1532,7 +1636,7 @@ fn run_generate(args: &[String]) {
             engine.verify_rewind(spec_width, c + 1).expect("verify rewind");
             let dt_v = tv.elapsed().as_secs_f64() * 1000.0;
             verify_ms += dt_v;
-            verify_base_ema = 0.85 * verify_base_ema + 0.15 * (dt_v - 2.3 * n as f64).clamp(10.0, 30.0);
+            verify_cost.observe(n, dt_v);
             spec_steps += 1;
             spec_accepted += c;
             spec_hist[c] += 1;
@@ -1680,7 +1784,10 @@ fn run_generate(args: &[String]) {
     }
     if dec_toks > 0 {
         let n = dec_toks as f64;
-        println!(
+        if let Some((runs, nodes, upd, eager, built)) = backend.auto_graph_stats() {
+        println!("[CUDA graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
+    }
+    println!(
             "[Host/tok] {:.2} ms total | {:.0} launches ({:.2} ms CPU in hipModuleLaunchKernel) | {:.1} syncs ({:.2} ms blocked) | {:.2} ms other CPU (post-decode Tide {:.2} ms)",
             dec_secs * 1000.0 / n,
             hs.launches as f64 / n,
@@ -2004,7 +2111,9 @@ fn run_vision_check(args: &[String]) {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let rows: usize = arg("--rows").and_then(|v| v.parse().ok()).unwrap_or(3);
     let cols: usize = arg("--cols").and_then(|v| v.parse().ok()).unwrap_or(5);
-    let model = std::path::PathBuf::from(arg("--model").unwrap_or_else(|| "models/Inkling-2-Mini".into()));
+    let model = std::path::PathBuf::from(
+        arg("--model").unwrap_or_else(|| "models/Inkling-2-Mini-Unbound-noloop".into()),
+    );
     let hidden: usize = serde_json::from_slice::<serde_json::Value>(&std::fs::read(model.join("config.json")).expect("config.json"))
         .ok()
         .and_then(|v| v["vision_config"]["text_hidden_size"].as_u64())

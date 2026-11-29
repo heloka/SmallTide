@@ -1272,7 +1272,6 @@ extern "C" __global__ void smalltide_attn_prefill_wmma(
             sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[c], kf, sacc);
         }
         float kscale = kin ? ksb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f;
-        float vscale = (v_q4 != 0u) ? 1.0f : (kin ? vsb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f);
         // Logits, masks, relative bias; online softmax (row max over the 16 key lanes) -> P in LDS.
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
@@ -1300,9 +1299,9 @@ extern "C" __global__ void smalltide_attn_prefill_wmma(
             m_run[i] = mn;
             #pragma unroll
             for (uint32_t c = 0u; c < 8u; ++c) o[c][i] *= al;
-            s_p[warp][mi][nl] = (_Float16)(pv * vscale);
+            s_p[warp][mi][nl] = (_Float16)pv;
         }
-        // V tile [16 keys][128] FP8 -> f16 (raw; the V scale is in P).
+        // V tile [16 keys][128] FP8 -> scaled f16 (keeps P in [0, 1] without FP16 subnormal underflow).
         #pragma unroll
         for (uint32_t r = 0u; r < 16u; ++r) {
             uint32_t kr = k0 + r;
@@ -1311,9 +1310,13 @@ extern "C" __global__ void smalltide_attn_prefill_wmma(
             uint32_t vslot = kv_phys(page_table, vs);
             float4 vv;
             if (kr <= key_hi) {
-                vv = (v_q4 != 0u)
-                    ? kv_load_v_q4(v_cache, v_scales, static_cast<size_t>(vslot) * n_kv_heads + kvh, l)
-                    : decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(vslot) * kv_stride)[l]);
+                if (v_q4 != 0u) {
+                    vv = kv_load_v_q4(v_cache, v_scales, static_cast<size_t>(vslot) * n_kv_heads + kvh, l);
+                } else {
+                    float vsc = vsb[static_cast<size_t>(vslot) * n_kv_heads];
+                    vv = decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(vslot) * kv_stride)[l]);
+                    vv.x *= vsc; vv.y *= vsc; vv.z *= vsc; vv.w *= vsc;
+                }
             } else {
                 vv = make_float4(0, 0, 0, 0);
             }
@@ -1400,12 +1403,14 @@ extern "C" __global__ void smalltide_kv_v_tiles_f16(
         uint32_t vslot = kv_phys(page_table, vs);
         float v = 0.0f;
         if (kr <= key_hi) {
-            // The component d & 3 of what the attention kernels load for lane d >> 2.
+            // The component d & 3 of what the attention kernels load for lane d >> 2 (pre-scaled for FP8 V).
+            const size_t sl = static_cast<size_t>(vslot) * n_kv_heads + kvh;
             float4 vv = (v_q4 != 0u)
-                ? kv_load_v_q4(v_cache, v_scales, static_cast<size_t>(vslot) * n_kv_heads + kvh, d >> 2)
+                ? kv_load_v_q4(v_cache, v_scales, sl, d >> 2)
                 : decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(vslot) * kv_stride)[d >> 2]);
             uint32_t i = d & 3u;
             v = (i == 0u) ? vv.x : (i == 1u) ? vv.y : (i == 2u) ? vv.z : vv.w;
+            if (v_q4 == 0u) v *= v_scales[sl];
         }
         h[r >> 3][r & 7u] = (_Float16)v;
     }
@@ -1513,7 +1518,6 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_vt(
             sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[c], kf, sacc);
         }
         float kscale = kin ? ksb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f;
-        float vscale = (v_q4 != 0u) ? 1.0f : (kin ? vsb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f);
         // Logits, masks, relative bias; online softmax (row max over the 16 key lanes) -> P in LDS.
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
@@ -1541,9 +1545,9 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_vt(
             m_run[i] = mn;
             #pragma unroll
             for (uint32_t c = 0u; c < 8u; ++c) o[c][i] *= al;
-            s_p[warp][mi][nl] = (_Float16)(pv * vscale);
+            s_p[warp][mi][nl] = (_Float16)pv;
         }
-        // The V tile comes pre-decoded (smalltide_kv_v_tiles_f16): [tile][head][dim][16 keys] f16,
+        // The V tile comes pre-decoded and pre-scaled (smalltide_kv_v_tiles_f16): [tile][head][dim][16 keys] f16,
         // so this lane's 8 keys of one dim are a single 16-byte load - no decode, no LDS staging.
         const uint4* vtile = vt16 + (static_cast<size_t>(ring0 >> 4) * n_kv_heads + kvh) * 256u;
         __builtin_amdgcn_wave_barrier();
@@ -1692,7 +1696,6 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_split(
             sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[c], kf, sacc);
         }
         float kscale = kin ? ksb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f;
-        float vscale = (v_q4 != 0u) ? 1.0f : (kin ? vsb[static_cast<size_t>(slot) * n_kv_heads] : 0.0f);
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             uint32_t mi = half_ * 8u + i;
@@ -1719,7 +1722,7 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_split(
             m_run[i] = mn;
             #pragma unroll
             for (uint32_t c = 0u; c < 8u; ++c) o[c][i] *= al;
-            s_p[warp][mi][nl] = (_Float16)(pv * vscale);
+            s_p[warp][mi][nl] = (_Float16)pv;
         }
         #pragma unroll
         for (uint32_t r = 0u; r < 16u; ++r) {
@@ -1729,9 +1732,13 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_split(
             uint32_t vslot = kv_phys(page_table, vs);
             float4 vv;
             if (kr <= key_hi) {
-                vv = (v_q4 != 0u)
-                    ? kv_load_v_q4(v_cache, v_scales, static_cast<size_t>(vslot) * n_kv_heads + kvh, l)
-                    : decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(vslot) * kv_stride)[l]);
+                if (v_q4 != 0u) {
+                    vv = kv_load_v_q4(v_cache, v_scales, static_cast<size_t>(vslot) * n_kv_heads + kvh, l);
+                } else {
+                    float vsc = vsb[static_cast<size_t>(vslot) * n_kv_heads];
+                    vv = decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(vslot) * kv_stride)[l]);
+                    vv.x *= vsc; vv.y *= vsc; vv.z *= vsc; vv.w *= vsc;
+                }
             } else {
                 vv = make_float4(0, 0, 0, 0);
             }

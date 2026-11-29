@@ -1,17 +1,23 @@
 <#
 .SYNOPSIS
-    Builds a self-contained Windows GitHub Release zip for SmallTide (no Rust or ROCm SDK needed by end users).
+    Builds a self-contained Windows GitHub Release zip for SmallTide (no Rust, CUDA Toolkit, or ROCm SDK needed by end users).
 
 .EXAMPLE
-    .\scripts\package-release.ps1
-    .\scripts\package-release.ps1 -SkipBuild
+    .\scripts\package-release.ps1 -Backend cuda
+    .\scripts\package-release.ps1 -Backend hip
+    .\scripts\package-release.ps1 -Backend cuda -SkipBuild
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
     [switch]$NoProbe,
-    # Kernel builds to embed, comma-separated; the first one names the package.
+    # Target release flavor: "cuda" (NVIDIA RTX 30/40/50 & RTX PRO) or "hip" (AMD RDNA 4).
+    [ValidateSet("cuda", "hip")]
+    [string]$Backend = "cuda",
+    # AMD HIP kernel builds to embed (used when -Backend hip).
     [string]$Arch = "gfx1201,gfx1200",
+    # NVIDIA CUDA kernel builds to embed (used when -Backend cuda).
+    [string]$CudaArch = "sm_120,sm_89,sm_86,sm_80",
     [string]$TargetDir = ""
 )
 
@@ -32,8 +38,13 @@ try {
     }
 
     if (-not $SkipBuild) {
-        Write-Host "[package] Building release binary for $Arch ..."
-        $env:SMALLTIDE_HIP_ARCH = $Arch
+        if ($Backend -eq "cuda") {
+            Write-Host "[package] Building CUDA release binary for $CudaArch ..."
+            $env:SMALLTIDE_CUDA_ARCH = $CudaArch
+        } else {
+            Write-Host "[package] Building HIP release binary for $Arch ..."
+            $env:SMALLTIDE_HIP_ARCH = $Arch
+        }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed (exit $LASTEXITCODE). If smalltide-cli.exe is currently running, stop the server first, pass -TargetDir target\pkg-build, or pass -SkipBuild."
@@ -47,20 +58,33 @@ try {
     }
 
     if (-not $NoProbe) {
-        Write-Host "[package] Verifying embedded .hsaco kernels via probe..."
-        $probeOut = & $exePath probe 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "smalltide-cli.exe probe failed:`n$($probeOut -join "`n")"
+        if ($Backend -eq "cuda") {
+            Write-Host "[package] Verifying embedded .cubin kernels via probe..."
+            $probeOut = & $exePath probe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "smalltide-cli.exe probe failed:`n$($probeOut -join "`n")"
+            }
+            $cubinLine = $probeOut | Where-Object { $_ -match "Embedded CUBIN\s*:\s*sm_\d+" }
+            if (-not $cubinLine) {
+                throw "Embedded CUBIN is missing or 0 bytes! Rebuild with NVIDIA CUDA Toolkit (nvcc) installed before releasing."
+            }
+            Write-Host "[package] $cubinLine"
+        } else {
+            Write-Host "[package] Verifying embedded .hsaco kernels via probe..."
+            $probeOut = & $exePath probe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "smalltide-cli.exe probe failed:`n$($probeOut -join "`n")"
+            }
+            $hsacoLine = $probeOut | Where-Object { $_ -match "Embedded HSACO\s*:\s*(\d+)\s*bytes" }
+            if (-not $hsacoLine -or ([int]$Matches[1] -le 0)) {
+                throw "Embedded HSACO is 0 bytes! Rebuild with AMD ROCm HIP SDK (hipcc) installed before releasing."
+            }
+            Write-Host "[package] $hsacoLine"
         }
-        $hsacoLine = $probeOut | Where-Object { $_ -match "Embedded HSACO\s*:\s*(\d+)\s*bytes" }
-        if (-not $hsacoLine -or ([int]$Matches[1] -le 0)) {
-            throw "Embedded HSACO is 0 bytes! Rebuild with AMD ROCm HIP SDK (hipcc) installed before releasing."
-        }
-        Write-Host "[package] $hsacoLine"
     }
 
-    $pkgArch = ($Arch -split ",")[0].Trim()
-    $pkgName = "smalltide-v$version-windows-x64-$pkgArch"
+    $pkgTag = if ($Backend -eq "cuda") { "cuda" } else { ($Arch -split ",")[0].Trim() }
+    $pkgName = "smalltide-v$version-windows-x64-$pkgTag"
     $distDir = Join-Path $repoRoot "dist"
     $stageDir = Join-Path $distDir $pkgName
     $zipPath = Join-Path $distDir "$pkgName.zip"
@@ -75,11 +99,26 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "profiles") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bench") | Out-Null
 
-    # Core binary (self-contained, with the embedded .hsaco kernels of every architecture in $Arch)
+    # Core binary (self-contained, with embedded CUDA cubins and/or HIP hsaco kernels)
     Copy-Item $exePath (Join-Path $stageDir "smalltide-cli.exe")
 
-    # Launcher, config template, docs & license
-    foreach ($f in @("smalltide.cmd", "smalltide.ps1", ".env.headless.example", ".env.monitor.example", "README.md", "LICENSE", "LIMITATIONS.md", "CREDITS.md", "VERSION")) {
+    # Launcher, config templates, docs & license
+    foreach ($f in @(
+        "smalltide.cmd",
+        "smalltide.ps1",
+        ".env.cuda-16gb-headless.example",
+        ".env.cuda-16gb-monitor.example",
+        ".env.cuda-24gb.example",
+        ".env.rtx-5090.example",
+        ".env.rtx-pro-6000.example",
+        ".env.headless.example",
+        ".env.monitor.example",
+        "README.md",
+        "LICENSE",
+        "LIMITATIONS.md",
+        "CREDITS.md",
+        "VERSION"
+    )) {
         $src = Join-Path $repoRoot $f
         if (-not (Test-Path $src)) { throw "Missing required release file: $f" }
         Copy-Item $src (Join-Path $stageDir $f)

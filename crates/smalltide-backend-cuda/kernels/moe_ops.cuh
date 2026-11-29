@@ -1,0 +1,607 @@
+// SmallTide CUDA (sm_120) Indirect MoE SwiGLU/SiTU & Decode Kernels
+// Matches `smalltide_io::stide_pack::ExpertSlabHeader` byte-for-byte.
+
+#pragma once
+
+struct ExpertSlabHeaderGpu {
+    float w13_outer_scale;
+    float w2_outer_scale;
+    uint32_t w13_weight_offset;
+    uint32_t w13_scale_offset;
+    uint32_t w2_weight_offset;
+    uint32_t w2_scale_offset;
+    uint32_t dtype_tag; // 0 = NVFP4, 1 = MXFP8
+    uint32_t _reserved[9];
+};
+
+__device__ __forceinline__ float softcap_tanh(float x, float cap) {
+    return (cap > 0.0f) ? (cap * tanhf(x / cap)) : x;
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// Exact Inkling-2-Mini SiTU activation (beta=4.0, linear_beta=25.0):
+// beta * tanh(gate / beta) * sigmoid(gate) * linear_beta * tanh(up / linear_beta)
+__device__ __forceinline__ float situ_f32(float gate, float up, float gate_cap, float up_cap) {
+    float g = softcap_tanh(gate, gate_cap) * sigmoid_f32(gate);
+    float u = softcap_tanh(up, up_cap);
+    return g * u;
+}
+
+__device__ __forceinline__ float dot_nvfp4_row_wave32(
+    const float4* __restrict__ x_vec,
+    const uint8_t* __restrict__ w_packed_row,
+    const uint8_t* __restrict__ w_scales_row,
+    uint32_t k_cols,
+    uint32_t lane
+) {
+    uint32_t n_blocks16 = k_cols >> 4;
+    const uint2* w_row = reinterpret_cast<const uint2*>(w_packed_row);
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < n_blocks16; b += 32u) {
+        uint2 w8 = w_row[b];
+        float blk_scale = decode_fp8_e4m3fn(w_scales_row[b]);
+        uint32_t base4 = b << 2;
+        float4 x0 = x_vec[base4 + 0];
+        float4 x1 = x_vec[base4 + 1];
+        float4 x2 = x_vec[base4 + 2];
+        float4 x3 = x_vec[base4 + 3];
+
+        float4 ev0, od0, ev1, od1;
+        e2m1x8(w8.x, ev0, od0);
+        e2m1x8(w8.y, ev1, od1);
+        float sub = ev0.x * x0.x;
+        sub = fmaf(od0.x, x0.y, sub); sub = fmaf(ev0.y, x0.z, sub); sub = fmaf(od0.y, x0.w, sub);
+        sub = fmaf(ev0.z, x1.x, sub); sub = fmaf(od0.z, x1.y, sub); sub = fmaf(ev0.w, x1.z, sub); sub = fmaf(od0.w, x1.w, sub);
+        sub = fmaf(ev1.x, x2.x, sub); sub = fmaf(od1.x, x2.y, sub); sub = fmaf(ev1.y, x2.z, sub); sub = fmaf(od1.y, x2.w, sub);
+        sub = fmaf(ev1.z, x3.x, sub); sub = fmaf(od1.z, x3.y, sub); sub = fmaf(ev1.w, x3.z, sub); sub = fmaf(od1.w, x3.w, sub);
+        acc = fmaf(sub, blk_scale, acc);
+    }
+    return wave32_sum(acc);
+}
+
+__device__ __forceinline__ float dot_mxfp8_row_wave32(
+    const float4* __restrict__ x_vec,
+    const uint8_t* __restrict__ w_fp8_row,
+    const uint8_t* __restrict__ w_scales_row,
+    uint32_t k_cols,
+    uint32_t lane
+) {
+    uint32_t n_blocks32 = k_cols >> 5;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8_row);
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < n_blocks32; b += 32u) {
+        float blk_scale = decode_ue8m0(w_scales_row[b]);
+        uint4 wa = w_vec[b * 2u + 0u];
+        uint4 wb = w_vec[b * 2u + 1u];
+        uint32_t base4 = b << 3;
+        float4 d0 = decode_fp8x4(wa.x), d1 = decode_fp8x4(wa.y), d2 = decode_fp8x4(wa.z), d3 = decode_fp8x4(wa.w);
+        float4 d4 = decode_fp8x4(wb.x), d5 = decode_fp8x4(wb.y), d6 = decode_fp8x4(wb.z), d7 = decode_fp8x4(wb.w);
+        float4 x0 = x_vec[base4 + 0], x1 = x_vec[base4 + 1], x2 = x_vec[base4 + 2], x3 = x_vec[base4 + 3];
+        float4 x4 = x_vec[base4 + 4], x5 = x_vec[base4 + 5], x6 = x_vec[base4 + 6], x7 = x_vec[base4 + 7];
+        float sub = 0.0f;
+        sub = fmaf(d0.x, x0.x, sub); sub = fmaf(d0.y, x0.y, sub); sub = fmaf(d0.z, x0.z, sub); sub = fmaf(d0.w, x0.w, sub);
+        sub = fmaf(d1.x, x1.x, sub); sub = fmaf(d1.y, x1.y, sub); sub = fmaf(d1.z, x1.z, sub); sub = fmaf(d1.w, x1.w, sub);
+        sub = fmaf(d2.x, x2.x, sub); sub = fmaf(d2.y, x2.y, sub); sub = fmaf(d2.z, x2.z, sub); sub = fmaf(d2.w, x2.w, sub);
+        sub = fmaf(d3.x, x3.x, sub); sub = fmaf(d3.y, x3.y, sub); sub = fmaf(d3.z, x3.z, sub); sub = fmaf(d3.w, x3.w, sub);
+        sub = fmaf(d4.x, x4.x, sub); sub = fmaf(d4.y, x4.y, sub); sub = fmaf(d4.z, x4.z, sub); sub = fmaf(d4.w, x4.w, sub);
+        sub = fmaf(d5.x, x5.x, sub); sub = fmaf(d5.y, x5.y, sub); sub = fmaf(d5.z, x5.z, sub); sub = fmaf(d5.w, x5.w, sub);
+        sub = fmaf(d6.x, x6.x, sub); sub = fmaf(d6.y, x6.y, sub); sub = fmaf(d6.z, x6.z, sub); sub = fmaf(d6.w, x6.w, sub);
+        sub = fmaf(d7.x, x7.x, sub); sub = fmaf(d7.y, x7.y, sub); sub = fmaf(d7.z, x7.z, sub); sub = fmaf(d7.w, x7.w, sub);
+        acc = fmaf(sub, blk_scale, acc);
+    }
+    return wave32_sum(acc);
+}
+
+extern "C" __global__ void smalltide_moe_w13_swiglu_indirect(
+    float* __restrict__ mid,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ expert_pool,
+    const uint32_t* __restrict__ slot_table,
+    const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride_bytes,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    float gate_softcap,
+    float up_softcap
+) {
+    uint32_t k_idx = blockIdx.y;
+    uint32_t exp_id = topk_ids[k_idx];
+    uint32_t slot = slot_table[exp_id];
+    if (slot == 0xFFFFFFFFu) return;
+
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp_in_block;
+    if (row >= intermediate_size) return;
+
+    const uint8_t* slab = expert_pool + static_cast<size_t>(slot) * static_cast<size_t>(slab_stride_bytes);
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w13_w = slab + hdr->w13_weight_offset;
+    const uint8_t* w13_s = slab + hdr->w13_scale_offset;
+    const float4* x_vec = reinterpret_cast<const float4*>(x);
+
+    float gate_val = 0.0f;
+    float up_val = 0.0f;
+    uint32_t gate_row = row * 2u;
+    uint32_t up_row = gate_row + 1u;
+    if (hdr->dtype_tag == 0u) {
+        size_t w_row_stride = hidden_size >> 1;
+        size_t s_row_stride = hidden_size >> 4;
+        gate_val = dot_nvfp4_row_wave32(x_vec, w13_w + static_cast<size_t>(gate_row) * w_row_stride, w13_s + static_cast<size_t>(gate_row) * s_row_stride, hidden_size, lane) * hdr->w13_outer_scale;
+        up_val   = dot_nvfp4_row_wave32(x_vec, w13_w + static_cast<size_t>(up_row) * w_row_stride,   w13_s + static_cast<size_t>(up_row) * s_row_stride,   hidden_size, lane) * hdr->w13_outer_scale;
+    } else {
+        size_t w_row_stride = hidden_size;
+        size_t s_row_stride = hidden_size >> 5;
+        gate_val = dot_mxfp8_row_wave32(x_vec, w13_w + static_cast<size_t>(gate_row) * w_row_stride, w13_s + static_cast<size_t>(gate_row) * s_row_stride, hidden_size, lane);
+        up_val   = dot_mxfp8_row_wave32(x_vec, w13_w + static_cast<size_t>(up_row) * w_row_stride,   w13_s + static_cast<size_t>(up_row) * s_row_stride,   hidden_size, lane);
+    }
+
+    if (lane == 0u) {
+        mid[static_cast<size_t>(k_idx) * intermediate_size + row] = situ_f32(gate_val, up_val, gate_softcap, up_softcap);
+    }
+}
+
+extern "C" __global__ void smalltide_moe_w2_accum_indirect(
+    float* __restrict__ out,
+    const float* __restrict__ mid,
+    const uint8_t* __restrict__ expert_pool,
+    const uint32_t* __restrict__ slot_table,
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    uint64_t slab_stride_bytes,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    uint32_t top_k
+) {
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp_in_block;
+    if (row >= hidden_size) return;
+
+    float total_w = 0.0f;
+    float exec_w = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float w = topk_weights[k];
+        total_w += w;
+        if (slot_table[topk_ids[k]] != 0xFFFFFFFFu) exec_w += w;
+    }
+    float renorm = (exec_w > 1e-8f) ? (total_w / exec_w) : 0.0f;
+
+    float total_out = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        uint32_t slot = slot_table[topk_ids[k]];
+        if (slot == 0xFFFFFFFFu) continue;
+
+        const uint8_t* slab = expert_pool + static_cast<size_t>(slot) * static_cast<size_t>(slab_stride_bytes);
+        const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+        const uint8_t* w2_w = slab + hdr->w2_weight_offset;
+        const uint8_t* w2_s = slab + hdr->w2_scale_offset;
+        const float4* m_vec = reinterpret_cast<const float4*>(mid + static_cast<size_t>(k) * intermediate_size);
+
+        float val = 0.0f;
+        if (hdr->dtype_tag == 0u) {
+            size_t w_row_stride = intermediate_size >> 1;
+            size_t s_row_stride = intermediate_size >> 4;
+            val = dot_nvfp4_row_wave32(m_vec, w2_w + static_cast<size_t>(row) * w_row_stride, w2_s + static_cast<size_t>(row) * s_row_stride, intermediate_size, lane) * hdr->w2_outer_scale;
+        } else {
+            size_t w_row_stride = intermediate_size;
+            size_t s_row_stride = intermediate_size >> 5;
+            val = dot_mxfp8_row_wave32(m_vec, w2_w + static_cast<size_t>(row) * w_row_stride, w2_s + static_cast<size_t>(row) * s_row_stride, intermediate_size, lane);
+        }
+        total_out = fmaf(val, topk_weights[k] * renorm, total_out);
+    }
+
+    if (lane == 0u) out[row] = total_out;
+}
+
+__device__ __forceinline__ float nvfp4_chunk_dot(uint4 w, float s0, float s1, const float4* __restrict__ x8) {
+    uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+    float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        float4 xa = x8[2u * j], xb = x8[2u * j + 1u];
+        float4 ev, od;
+        e2m1x8(wd[j], ev, od);
+        float a = ev.x * xa.x;
+        a = fmaf(od.x, xa.y, a); a = fmaf(ev.y, xa.z, a); a = fmaf(od.y, xa.w, a);
+        a = fmaf(ev.z, xb.x, a); a = fmaf(od.z, xb.y, a); a = fmaf(ev.w, xb.z, a); a = fmaf(od.w, xb.w, a);
+        if (j < 2u) acc0 += a; else acc1 += a;
+    }
+    return acc0 * s0 + acc1 * s1;
+}
+
+__device__ __forceinline__ float mxfp8_chunk_dot(uint4 w, const float4* __restrict__ x4) {
+    float4 a = decode_fp8x4(w.x), b = decode_fp8x4(w.y), c = decode_fp8x4(w.z), d = decode_fp8x4(w.w);
+    float4 xa = x4[0], xb = x4[1], xc = x4[2], xd = x4[3];
+    float s = a.x * xa.x;
+    s = fmaf(a.y, xa.y, s); s = fmaf(a.z, xa.z, s); s = fmaf(a.w, xa.w, s);
+    s = fmaf(b.x, xb.x, s); s = fmaf(b.y, xb.y, s); s = fmaf(b.z, xb.z, s); s = fmaf(b.w, xb.w, s);
+    s = fmaf(c.x, xc.x, s); s = fmaf(c.y, xc.y, s); s = fmaf(c.z, xc.z, s); s = fmaf(c.w, xc.w, s);
+    s = fmaf(d.x, xd.x, s); s = fmaf(d.y, xd.y, s); s = fmaf(d.z, xd.z, s); s = fmaf(d.w, xd.w, s);
+    return s;
+}
+
+__device__ __forceinline__ float moe_row_dot(
+    uint32_t dtype_tag, const uint8_t* __restrict__ w_row, const uint8_t* __restrict__ s_row,
+    const float* __restrict__ x, uint32_t k_cols, uint32_t lane
+) {
+    float acc = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+    const float4* xv = reinterpret_cast<const float4*>(x);
+    if (dtype_tag == 0u) {
+        uint32_t n16 = k_cols >> 5;
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(s_row);
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            float2 sc2 = __half22float2(decode_fp8x2_half2(s16[c]));
+            acc += nvfp4_chunk_dot(wv[c], sc2.x, sc2.y, xv + 8u * c);
+        }
+    } else {
+        uint32_t n16 = k_cols >> 4;
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            float sc = decode_ue8m0(s_row[c >> 1]);
+            acc = fmaf(mxfp8_chunk_dot(wv[c], xv + 4u * c), sc, acc);
+        }
+    }
+    return wave32_sum(acc);
+}
+
+extern "C" __global__ void smalltide_moe_w13_decode(
+    float* __restrict__ mid, const float* __restrict__ x, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
+) {
+    uint32_t k = blockIdx.y;
+    uint32_t slot = slot_table[topk_ids[k]];
+    if (slot == 0xFFFFFFFFu) return;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= inter) return;
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w13_weight_offset;
+    const uint8_t* sc = slab + hdr->w13_scale_offset;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (hidden >> 1) : hidden;
+    size_t srow = (hdr->dtype_tag == 0u) ? (hidden >> 4) : (hidden >> 5);
+    float g = moe_row_dot(hdr->dtype_tag, w + (2u * r) * wrow, sc + (2u * r) * srow, x, hidden, lane);
+    float u = moe_row_dot(hdr->dtype_tag, w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, lane);
+    if (hdr->dtype_tag == 0u) { g *= hdr->w13_outer_scale; u *= hdr->w13_outer_scale; }
+    if (lane == 0u) mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gate_cap, up_cap);
+}
+
+extern "C" __global__ void smalltide_moe_w2_decode(
+    float* __restrict__ tmp, const float* __restrict__ mid, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter
+) {
+    uint32_t k = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t h = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (h >= hidden) return;
+    uint32_t slot = slot_table[topk_ids[k]];
+    if (slot == 0xFFFFFFFFu) {
+        if (lane == 0u) tmp[static_cast<size_t>(k) * hidden + h] = 0.0f;
+        return;
+    }
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w2_weight_offset;
+    const uint8_t* sc = slab + hdr->w2_scale_offset;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (inter >> 1) : inter;
+    size_t srow = (hdr->dtype_tag == 0u) ? (inter >> 4) : (inter >> 5);
+    float v = moe_row_dot(hdr->dtype_tag, w + h * wrow, sc + h * srow, mid + static_cast<size_t>(k) * inter, inter, lane);
+    if (hdr->dtype_tag == 0u) v *= hdr->w2_outer_scale;
+    if (lane == 0u) tmp[static_cast<size_t>(k) * hidden + h] = v;
+}
+
+extern "C" __global__ void smalltide_moe_post_decode(
+    float* __restrict__ out, const float* __restrict__ tmp, const uint32_t* __restrict__ slot_table,
+    const uint32_t* __restrict__ topk_ids, const float* __restrict__ topk_w, uint32_t top_k,
+    float* __restrict__ sconv_state, const float* __restrict__ sconv_w, const float* __restrict__ residual,
+    uint32_t hidden
+) {
+    uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hidden) return;
+    float tot = 0.0f, ex = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float w = topk_w[k];
+        tot += w;
+        if (slot_table[topk_ids[k]] != 0xFFFFFFFFu) ex += w;
+    }
+    float renorm = (ex > 1e-8f) ? (tot / ex) : 0.0f;
+    float acc = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        if (slot_table[topk_ids[k]] != 0xFFFFFFFFu) acc = fmaf(topk_w[k] * renorm, tmp[static_cast<size_t>(k) * hidden + h], acc);
+    }
+    if (sconv_state != nullptr) {
+        float s0 = sconv_state[h], s1 = sconv_state[hidden + h], s2 = sconv_state[2u * hidden + h];
+        const float4 w = reinterpret_cast<const float4*>(sconv_w)[h];
+        float y = fmaf(s0, w.x, fmaf(s1, w.y, fmaf(s2, w.z, acc * w.w)));
+        y = (acc + y) * 0.4472135954999579f;
+        sconv_state[h] = s1; sconv_state[hidden + h] = s2; sconv_state[2u * hidden + h] = acc;
+        out[h] = residual[h] + y;
+    } else {
+        out[h] = acc;
+    }
+}
+
+#define ST_MOE3_ROWS_PER_BLOCK 32u
+#define ST_MOE3_MAX_K 2304u
+
+struct MoeBlockCtx {
+    const uint8_t* w;
+    const uint8_t* sc;
+    float outer;
+    uint32_t tag;
+    uint32_t valid;
+};
+
+__device__ __forceinline__ void moe3_resolve(
+    MoeBlockCtx* ctx, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids, uint32_t k,
+    uint64_t slab_stride, bool w13
+) {
+    if (threadIdx.x == 0u) {
+        uint32_t slot = slot_table[topk_ids[k]];
+        ctx->valid = (slot != 0xFFFFFFFFu) ? 1u : 0u;
+        if (slot != 0xFFFFFFFFu) {
+            const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+            const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+            ctx->w = slab + (w13 ? hdr->w13_weight_offset : hdr->w2_weight_offset);
+            ctx->sc = slab + (w13 ? hdr->w13_scale_offset : hdr->w2_scale_offset);
+            ctx->tag = hdr->dtype_tag;
+            ctx->outer = (hdr->dtype_tag == 0u) ? (w13 ? hdr->w13_outer_scale : hdr->w2_outer_scale) : 1.0f;
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void moe3_row_dot2(
+    uint32_t tag, const uint8_t* __restrict__ wa, const uint8_t* __restrict__ sa,
+    const uint8_t* __restrict__ wb, const uint8_t* __restrict__ sb,
+    const float* __restrict__ x, uint32_t k_cols, uint32_t lane, float* oa, float* ob
+) {
+    float acc_a = 0.0f, acc_b = 0.0f;
+    const uint4* va = reinterpret_cast<const uint4*>(wa);
+    const uint4* vb = reinterpret_cast<const uint4*>(wb);
+    const float4* xv = reinterpret_cast<const float4*>(x);
+    if (tag == 0u) {
+        uint32_t n16 = k_cols >> 5;
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            uint4 a = va[c], b = vb[c];
+            float a0 = decode_fp8_e4m3fn(sa[2u * c]), a1 = decode_fp8_e4m3fn(sa[2u * c + 1u]);
+            float b0 = decode_fp8_e4m3fn(sb[2u * c]), b1 = decode_fp8_e4m3fn(sb[2u * c + 1u]);
+            acc_a += nvfp4_chunk_dot(a, a0, a1, xv + 8u * c);
+            acc_b += nvfp4_chunk_dot(b, b0, b1, xv + 8u * c);
+        }
+    } else {
+        uint32_t n16 = k_cols >> 4;
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            uint4 a = va[c], b = vb[c];
+            float sa_ = decode_ue8m0(sa[c >> 1]), sb_ = decode_ue8m0(sb[c >> 1]);
+            acc_a = fmaf(mxfp8_chunk_dot(a, xv + 4u * c), sa_, acc_a);
+            acc_b = fmaf(mxfp8_chunk_dot(b, xv + 4u * c), sb_, acc_b);
+        }
+    }
+    *oa = wave32_sum(acc_a);
+    *ob = wave32_sum(acc_b);
+}
+
+extern "C" __global__ void smalltide_moe_w13_decode3(
+    float* __restrict__ mid, const float* __restrict__ x, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
+) {
+    __shared__ MoeBlockCtx ctx;
+    __shared__ float4 sx4[ST_MOE3_MAX_K / 4];
+    uint32_t k = blockIdx.y;
+    for (uint32_t i = threadIdx.x; i < (hidden >> 2); i += blockDim.x) sx4[i] = reinterpret_cast<const float4*>(x)[i];
+    moe3_resolve(&ctx, pool, slot_table, topk_ids, k, slab_stride, true);
+    if (ctx.valid == 0u) return;
+    const float* xs = reinterpret_cast<const float*>(sx4);
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    size_t wrow = (ctx.tag == 0u) ? (hidden >> 1) : hidden;
+    size_t srow = (ctx.tag == 0u) ? (hidden >> 4) : (hidden >> 5);
+    uint32_t r0 = blockIdx.x * ST_MOE3_ROWS_PER_BLOCK + warp * 4u;
+    for (uint32_t rr = 0u; rr < 4u; ++rr) {
+        uint32_t r = r0 + rr;
+        if (r >= inter) break;
+        float g, u;
+        moe3_row_dot2(ctx.tag, ctx.w + (2u * r) * wrow, ctx.sc + (2u * r) * srow,
+                      ctx.w + (2u * r + 1u) * wrow, ctx.sc + (2u * r + 1u) * srow, xs, hidden, lane, &g, &u);
+        if (lane == 0u) mid[static_cast<size_t>(k) * inter + r] = situ_f32(g * ctx.outer, u * ctx.outer, gate_cap, up_cap);
+    }
+}
+
+extern "C" __global__ void smalltide_moe_w2_decode3(
+    float* __restrict__ tmp, const float* __restrict__ mid, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter
+) {
+    __shared__ MoeBlockCtx ctx;
+    __shared__ float4 sm4[ST_MOE3_MAX_K / 4];
+    uint32_t k = blockIdx.y;
+    {
+        const float4* src = reinterpret_cast<const float4*>(mid + static_cast<size_t>(k) * inter);
+        for (uint32_t i = threadIdx.x; i < (inter >> 2); i += blockDim.x) sm4[i] = src[i];
+    }
+    moe3_resolve(&ctx, pool, slot_table, topk_ids, k, slab_stride, false);
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t h0 = blockIdx.x * ST_MOE3_ROWS_PER_BLOCK + warp * 4u;
+    if (ctx.valid == 0u) {
+        for (uint32_t i = lane; i < 4u; i += 32u) {
+            if (h0 + i < hidden) tmp[static_cast<size_t>(k) * hidden + h0 + i] = 0.0f;
+        }
+        return;
+    }
+    size_t wrow = (ctx.tag == 0u) ? (inter >> 1) : inter;
+    size_t srow = (ctx.tag == 0u) ? (inter >> 4) : (inter >> 5);
+    const float* m = reinterpret_cast<const float*>(sm4);
+    for (uint32_t hh = 0u; hh < 4u; hh += 2u) {
+        uint32_t h = h0 + hh;
+        if (h >= hidden) break;
+        uint32_t h2 = (h + 1u < hidden) ? h + 1u : h;
+        float a, b2;
+        moe3_row_dot2(ctx.tag, ctx.w + h * wrow, ctx.sc + h * srow, ctx.w + h2 * wrow, ctx.sc + h2 * srow,
+                      m, inter, lane, &a, &b2);
+        if (lane == 0u) {
+            tmp[static_cast<size_t>(k) * hidden + h] = a * ctx.outer;
+            if (h + 1u < hidden) tmp[static_cast<size_t>(k) * hidden + h + 1u] = b2 * ctx.outer;
+        }
+    }
+}
+
+#define MOE_MAXR 8
+
+__device__ __forceinline__ uint32_t moe_rows_members(
+    const uint32_t* __restrict__ route, uint32_t rows, uint32_t p, uint32_t* members
+) {
+    uint32_t e = route[(p >> 3) * 16u + (p & 7u)];
+    for (uint32_t q = 0u; q < p; ++q) {
+        if (route[(q >> 3) * 16u + (q & 7u)] == e) return 0u;
+    }
+    uint32_t n = 0u;
+    for (uint32_t q = p; q < rows * 8u; ++q) {
+        if (route[(q >> 3) * 16u + (q & 7u)] == e) members[n++] = q;
+    }
+    return n;
+}
+
+__device__ __forceinline__ void moe_row_dot_rows(
+    uint32_t dtype_tag, const uint8_t* __restrict__ w_row, const uint8_t* __restrict__ s_row,
+    const float* __restrict__ xs, size_t x_stride, const uint32_t* xrow,
+    uint32_t nr, uint32_t k_cols, uint32_t lane, float* out
+) {
+    float acc[MOE_MAXR];
+    #pragma unroll
+    for (uint32_t i = 0u; i < MOE_MAXR; ++i) acc[i] = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+    if (dtype_tag == 0u) {
+        uint32_t n16 = k_cols >> 5;
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            float s0 = decode_fp8_e4m3fn(s_row[2u * c]);
+            float s1 = decode_fp8_e4m3fn(s_row[2u * c + 1u]);
+            uint4 w = wv[c];
+            uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+            float4 ev[4], od[4];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) e2m1x8(wd[j], ev[j], od[j]);
+            #pragma unroll
+            for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+                if (i < nr) {
+                    const float4* x8 = reinterpret_cast<const float4*>(xs + static_cast<size_t>(xrow[i]) * x_stride) + 8u * c;
+                    float a0 = 0.0f, a1 = 0.0f;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        float4 xa = x8[2u * j], xb = x8[2u * j + 1u];
+                        float a = ev[j].x * xa.x;
+                        a = fmaf(od[j].x, xa.y, a); a = fmaf(ev[j].y, xa.z, a); a = fmaf(od[j].y, xa.w, a);
+                        a = fmaf(ev[j].z, xb.x, a); a = fmaf(od[j].z, xb.y, a); a = fmaf(ev[j].w, xb.z, a); a = fmaf(od[j].w, xb.w, a);
+                        if (j < 2u) a0 += a; else a1 += a;
+                    }
+                    acc[i] += a0 * s0 + a1 * s1;
+                }
+            }
+        }
+    } else {
+        uint32_t n16 = k_cols >> 4;
+        for (uint32_t c = lane; c < n16; c += 32u) {
+            float sc = decode_ue8m0(s_row[c >> 1]);
+            uint4 w = wv[c];
+            float4 a = decode_fp8x4(w.x), b = decode_fp8x4(w.y), cc = decode_fp8x4(w.z), d = decode_fp8x4(w.w);
+            #pragma unroll
+            for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+                if (i < nr) {
+                    const float4* x4 = reinterpret_cast<const float4*>(xs + static_cast<size_t>(xrow[i]) * x_stride) + 4u * c;
+                    float4 xa = x4[0], xb = x4[1], xc = x4[2], xd = x4[3];
+                    float s = a.x * xa.x;
+                    s = fmaf(a.y, xa.y, s); s = fmaf(a.z, xa.z, s); s = fmaf(a.w, xa.w, s);
+                    s = fmaf(b.x, xb.x, s); s = fmaf(b.y, xb.y, s); s = fmaf(b.z, xb.z, s); s = fmaf(b.w, xb.w, s);
+                    s = fmaf(cc.x, xc.x, s); s = fmaf(cc.y, xc.y, s); s = fmaf(cc.z, xc.z, s); s = fmaf(cc.w, xc.w, s);
+                    s = fmaf(d.x, xd.x, s); s = fmaf(d.y, xd.y, s); s = fmaf(d.z, xd.z, s); s = fmaf(d.w, xd.w, s);
+                    acc[i] = fmaf(s, sc, acc[i]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+        if (i < nr) out[i] = wave32_sum(acc[i]);
+    }
+}
+
+extern "C" __global__ void smalltide_moe_w13_rows(
+    float* __restrict__ mid, const float* __restrict__ x, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ route, uint32_t rows,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
+) {
+    uint32_t p = blockIdx.y;
+    uint32_t members[MOE_MAXR];
+    uint32_t nr = moe_rows_members(route, rows, p, members);
+    if (nr == 0u) return;
+    uint32_t slot = slot_table[route[(p >> 3) * 16u + (p & 7u)]];
+    if (slot == 0xFFFFFFFFu) return;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= inter) return;
+    uint32_t xrow[MOE_MAXR];
+    #pragma unroll
+    for (uint32_t i = 0u; i < MOE_MAXR; ++i) xrow[i] = (i < nr) ? (members[i] >> 3) : 0u;
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w13_weight_offset;
+    const uint8_t* sc = slab + hdr->w13_scale_offset;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (hidden >> 1) : hidden;
+    size_t srow = (hdr->dtype_tag == 0u) ? (hidden >> 4) : (hidden >> 5);
+    float g[MOE_MAXR], u[MOE_MAXR];
+    moe_row_dot_rows(hdr->dtype_tag, w + (2u * r) * wrow, sc + (2u * r) * srow, x, hidden, xrow, nr, hidden, lane, g);
+    moe_row_dot_rows(hdr->dtype_tag, w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, xrow, nr, hidden, lane, u);
+    if (lane == 0u) {
+        float os = (hdr->dtype_tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+            if (i < nr) mid[static_cast<size_t>(members[i]) * inter + r] = situ_f32(g[i] * os, u[i] * os, gate_cap, up_cap);
+        }
+    }
+}
+
+extern "C" __global__ void smalltide_moe_w2_rows(
+    float* __restrict__ tmp, const float* __restrict__ mid, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ route, uint32_t rows,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter
+) {
+    uint32_t p = blockIdx.y;
+    uint32_t members[MOE_MAXR];
+    uint32_t nr = moe_rows_members(route, rows, p, members);
+    if (nr == 0u) return;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t hh = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (hh >= hidden) return;
+    uint32_t slot = slot_table[route[(p >> 3) * 16u + (p & 7u)]];
+    if (slot == 0xFFFFFFFFu) {
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+                if (i < nr) tmp[static_cast<size_t>(members[i]) * hidden + hh] = 0.0f;
+            }
+        }
+        return;
+    }
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w2_weight_offset;
+    const uint8_t* sc = slab + hdr->w2_scale_offset;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (inter >> 1) : inter;
+    size_t srow = (hdr->dtype_tag == 0u) ? (inter >> 4) : (inter >> 5);
+    float v[MOE_MAXR];
+    moe_row_dot_rows(hdr->dtype_tag, w + hh * wrow, sc + hh * srow, mid, inter, members, nr, inter, lane, v);
+    if (lane == 0u) {
+        float os = (hdr->dtype_tag == 0u) ? hdr->w2_outer_scale : 1.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
+            if (i < nr) tmp[static_cast<size_t>(members[i]) * hidden + hh] = v[i] * os;
+        }
+    }
+}

@@ -5,7 +5,7 @@
 //! the process environment win over `.env` (standard dotenv semantics), so a one-off override is
 //! `SMALLTIDE_MAX_CTX=4096 smalltide-cli run ...`. See `.env.headless.example` / `.env.monitor.example` for every key.
 
-use smalltide_backend_hip::HipBackend;
+use crate::gpu::GpuBackend;
 use smalltide_core::{ComputeBackend, DType, Inkling2Config, RescuePolicy, TideConfig};
 use smalltide_io::dense_loader::Inkling2DenseHost;
 use smalltide_io::stide_pack::{ExpertSlabLayout, StidePackReader};
@@ -76,7 +76,10 @@ pub fn load_dotenv(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
 /// whole model, which exhausts a 32 GB machine in seconds (ROCm/TheRock#7221). The GPU is idle
 /// that long while the server waits for a request, and also while the model loads from a cold
 /// disk, so the beat cannot live in the request loop.
-fn spawn_gpu_heartbeat(backend: Arc<HipBackend>) {
+fn spawn_gpu_heartbeat(backend: Arc<GpuBackend>) {
+    if !backend.needs_idle_heartbeat() {
+        return;
+    }
     let ms = parse("SMALLTIDE_IDLE_HEARTBEAT_MS", 1000usize, "milliseconds (0 = off)");
     if ms == 0 {
         return;
@@ -217,7 +220,9 @@ impl Settings {
             "k8v4" | "v4" => true,
             other => bad("SMALLTIDE_KV_FMT", other, "fp8 | k8v4"),
         };
-        let model_dir = PathBuf::from(var("SMALLTIDE_MODEL_DIR").unwrap_or_else(|| "models/Inkling-2-Mini".into()));
+        let model_dir = PathBuf::from(
+            var("SMALLTIDE_MODEL_DIR").unwrap_or_else(|| "models/Inkling-2-Mini-Unbound-noloop".into()),
+        );
         let priors_path = match var("SMALLTIDE_PRIORS").as_deref() {
             Some("off") | Some("0") => None,
             Some(path) => Some(PathBuf::from(path)),
@@ -257,9 +262,9 @@ impl Settings {
 
 /// Everything `run` / `serve` need after startup.
 pub struct Loaded {
-    pub engine: Inkling2Engine<HipBackend>,
+    pub engine: Inkling2Engine<GpuBackend>,
     pub tok: BpeTokenizer,
-    pub backend: Arc<HipBackend>,
+    pub backend: Arc<GpuBackend>,
     pub nvfp4_slots: usize,
     pub mxfp8_slots: usize,
 }
@@ -317,10 +322,13 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         );
     }
     let pack = StidePackReader::open(&pack_path).expect("open experts.stide");
-    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    let backend = Arc::new(GpuBackend::new_auto().expect("init GPU backend"));
     spawn_gpu_heartbeat(backend.clone());
     let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host).expect("upload dense GPU");
-    smalltide_model_inkling2::engine::set_prefill_chunk(parse("SMALLTIDE_PREFILL_CHUNK", 1024usize, "a token count (64 to 1024)"));
+    // Chunks past 1024 rows need the CUDA kernels (grid sizes, staged tiles); HIP stays at 1024.
+    smalltide_model_inkling2::engine::set_prefill_chunk(
+        parse("SMALLTIDE_PREFILL_CHUNK", 1024usize, "a token count (64 to 1024; up to 8192 on the CUDA backend)").min(backend.max_prefill_chunk()),
+    );
 
     // Auto-size expert pools from free device memory after dense + KV + headroom.
     let nvfp4_slab = ExpertSlabLayout::for_inkling2(&cfg, DType::NVFP4).aligned_slab_bytes;

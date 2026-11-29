@@ -2,8 +2,9 @@
 # Resumable Inkling-2-Mini (+ DFlash 2 drafter) download for Linux.
 # Linux counterpart of download_inkling2.ps1: same sources, same layout, same env variables.
 #
-# Usage: scripts/download_inkling2.sh [--out-dir DIR] [--skip-dflash2]
+# Usage: scripts/download_inkling2.sh [--out-dir DIR] [--repo HF_REPO] [--skip-dflash2]
 #   HF_TOKEN               optional, for higher Hugging Face rate limits
+#   SMALLTIDE_HF_REPO      Hugging Face repo (default: raspy135/Inkling-2-Mini-Unbound-noloop)
 #   SMALLTIDE_MODEL_DIR    default output directory (relative to the repository root)
 #   SMALLTIDE_DFLASH2_DIR  drafter directory (default: <out-dir>/../Inkling-2-Mini-DFlash2)
 #   SMALLTIDE_KEEP_COMPRESSION=1  keep btrfs compression on the model directories (see below)
@@ -16,19 +17,23 @@ die() { echo "[Download] error: $*" >&2; exit 1; }
 abs_path() { if [[ "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$REPO_ROOT/$1"; fi; }
 
 OUT_DIR=""
+HF_REPO="${SMALLTIDE_HF_REPO:-raspy135/Inkling-2-Mini-Unbound-noloop}"
 SKIP_DFLASH2=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out-dir) [[ $# -ge 2 ]] || die "--out-dir needs a value"; OUT_DIR="$2"; shift 2 ;;
         --out-dir=*) OUT_DIR="${1#*=}"; shift ;;
+        --repo) [[ $# -ge 2 ]] || die "--repo needs a value"; HF_REPO="$2"; shift 2 ;;
+        --repo=*) HF_REPO="${1#*=}"; shift ;;
         --skip-dflash2) SKIP_DFLASH2=1; shift ;;
-        -h | --help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 
+DEFAULT_LEAF="${HF_REPO##*/}"
 if [[ -z "$OUT_DIR" ]]; then
-    OUT_DIR="$(abs_path "${SMALLTIDE_MODEL_DIR:-models/Inkling-2-Mini}")"
+    OUT_DIR="$(abs_path "${SMALLTIDE_MODEL_DIR:-models/$DEFAULT_LEAF}")"
 fi
 
 command -v curl >/dev/null 2>&1 || die "curl was not found on PATH (install it with your package manager)."
@@ -64,7 +69,7 @@ fetch() {
 
 prepare_dir "$OUT_DIR"
 
-BASE="https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main"
+BASE="https://huggingface.co/$HF_REPO/resolve/main"
 FILES=(
     config.json
     generation_config.json
@@ -79,7 +84,7 @@ FILES=(
 )
 
 echo "[Download] Target directory: $OUT_DIR"
-echo "[Download] Source: https://huggingface.co/thinkingmachines/Inkling-2-Mini (~21 GB total, resumable)"
+echo "[Download] Source: https://huggingface.co/$HF_REPO (~20.2 GB total, resumable)"
 
 for f in "${FILES[@]}"; do
     out="$OUT_DIR/$f"

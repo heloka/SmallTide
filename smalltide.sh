@@ -58,7 +58,7 @@ read_dotenv_value() {
 # Absolute model directory: $SMALLTIDE_MODEL_DIR, else SMALLTIDE_MODEL_DIR from .env, else the default.
 resolve_model_dir() {
     local rel="${SMALLTIDE_MODEL_DIR:-}"
-    [[ -n "$rel" ]] || rel="$(read_dotenv_value "$ROOT/.env" SMALLTIDE_MODEL_DIR models/Inkling-2-Mini)"
+    [[ -n "$rel" ]] || rel="$(read_dotenv_value "$ROOT/.env" SMALLTIDE_MODEL_DIR models/Inkling-2-Mini-Unbound-noloop)"
     if [[ "$rel" == /* ]]; then printf '%s\n' "$rel"; else printf '%s\n' "$ROOT/$rel"; fi
 }
 
@@ -88,24 +88,37 @@ find_python() {
 
 show_help() {
     cat <<'EOF'
-SmallTide - Adaptive MoE inference for Inkling-2-Mini on AMD RDNA 4 (Linux)
+SmallTide - Adaptive native-weight MoE inference for Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Linux)
 
 Usage: ./smalltide.sh <command> [args...]
 
 Commands:
-  setup       Create .env, verify AMD HIP GPU, download Inkling-2-Mini (~21 GB), pack experts.stide
+  setup       Create .env profiles, verify GPU (CUDA / HIP), download Inkling-2-Mini-Unbound-noloop (~20.2 GB), pack experts.stide
   serve       Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
-  probe       Verify HIP runtime library, GPU, embedded kernels (gfx1201 / gfx1200), and DMA bandwidth
+  probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth
   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
   bench-gpu   Run GPU kernel verification and GPU microbenchmarks
   bench ...   Run bench/bench.py against the running server
   pack        Build 4KB-aligned experts.stide from model-00001-of-00001.safetensors
-  build       Compile smalltide-cli from source (requires Rust + ROCm hipcc)
+  build       Compile smalltide-cli from source (requires Rust + CUDA Toolkit nvcc or ROCm hipcc)
 EOF
 }
 
 cmd_setup() {
+    local exe probe_out is_cuda=0
+    exe="$(resolve_exe)"
+    echo
+    echo "[setup] 1/3 Probing GPU (NVIDIA CUDA / AMD HIP)..."
+    probe_out="$("$exe" probe 2>&1)" || {
+        printf '%s\n' "$probe_out"
+        die "GPU probe failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
+    }
+    printf '%s\n' "$probe_out"
+    if grep -qiE 'CUDA|NVIDIA|GeForce|sm_[0-9]+' <<<"$probe_out"; then
+        is_cuda=1
+    fi
+
     local src dst label
     while read -r src dst label; do
         if [[ ! -e "$ROOT/$dst" ]]; then
@@ -117,21 +130,32 @@ cmd_setup() {
             echo "[setup] Keeping existing $label"
         fi
     done <<'EOF'
+.env.cuda-16gb-headless.example .env.cuda-16gb-headless .env.cuda-16gb-headless
+.env.cuda-16gb-monitor.example .env.cuda-16gb-monitor .env.cuda-16gb-monitor
+.env.cuda-24gb.example .env.cuda-24gb .env.cuda-24gb
+.env.rtx-5090.example .env.rtx-5090 .env.rtx-5090
+.env.rtx-pro-6000.example .env.rtx-pro-6000 .env.rtx-pro-6000
 .env.headless.example .env.headless .env.headless
 .env.monitor.example .env.monitor .env.monitor
-.env.headless.example .env .env
 EOF
 
-    local exe
-    exe="$(resolve_exe)"
-    echo
-    echo "[setup] 1/3 Probing AMD HIP GPU..."
-    "$exe" probe || die "GPU probe failed (see the message above). SmallTide needs an AMD Radeon RDNA 4 card (RX 9070 or RX 9060 family) and a ROCm HIP runtime (6.x/7.x) with RDNA 4 support."
+    if [[ ! -e "$ROOT/.env" ]]; then
+        local default_src=".env.headless.example"
+        if [[ "$is_cuda" -eq 1 && -f "$ROOT/.env.cuda-16gb-monitor.example" ]]; then
+            default_src=".env.cuda-16gb-monitor.example"
+        fi
+        if [[ -f "$ROOT/$default_src" ]]; then
+            cp "$ROOT/$default_src" "$ROOT/.env"
+            echo "[setup] Created .env from $default_src"
+        fi
+    else
+        echo "[setup] Keeping existing .env"
+    fi
 
     local model_dir
     model_dir="$(resolve_model_dir)"
     echo
-    echo "[setup] 2/3 Downloading Inkling-2-Mini weights into $model_dir ..."
+    echo "[setup] 2/3 Downloading Inkling-2-Mini-Unbound-noloop weights into $model_dir ..."
     "$ROOT/scripts/download_inkling2.sh" --out-dir "$model_dir" || die "Download failed"
 
     local st_path="$model_dir/model-00001-of-00001.safetensors"
@@ -147,9 +171,17 @@ EOF
     fi
 
     echo
-    echo "[setup] Done! Start SmallTide with:"
-    echo "  ./smalltide.sh serve .env.monitor    # monitor plugged into the Radeon card"
-    echo "  ./smalltide.sh serve .env.headless   # monitor on motherboard / iGPU"
+    echo "[setup] Done! Start SmallTide with the profile matching your GPU:"
+    if [[ "$is_cuda" -eq 1 ]]; then
+        echo "  ./smalltide.sh serve .env.cuda-16gb-monitor   # 16 GB NVIDIA GPU with monitor attached"
+        echo "  ./smalltide.sh serve .env.cuda-16gb-headless  # 16 GB NVIDIA GPU, headless / monitor on iGPU"
+        echo "  ./smalltide.sh serve .env.cuda-24gb           # 24 GB NVIDIA GPU (RTX 4090 / 3090 / RTX PRO 4000)"
+        echo "  ./smalltide.sh serve .env.rtx-5090            # 32 GB NVIDIA GPU (RTX 5090)"
+        echo "  ./smalltide.sh serve .env.rtx-pro-6000        # 96 GB NVIDIA GPU (RTX PRO 6000 Blackwell)"
+    else
+        echo "  ./smalltide.sh serve .env.monitor             # monitor plugged into the Radeon card"
+        echo "  ./smalltide.sh serve .env.headless            # monitor on motherboard / iGPU"
+    fi
     echo "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
 }
 

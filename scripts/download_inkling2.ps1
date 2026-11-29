@@ -1,10 +1,16 @@
 [CmdletBinding()]
 param(
     [string]$OutDir = "",
+    [string]$Repo = "",
     [switch]$SkipDFlash2
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($Repo)) {
+    $Repo = if ($env:SMALLTIDE_HF_REPO) { $env:SMALLTIDE_HF_REPO } else { "raspy135/Inkling-2-Mini-Unbound-noloop" }
+}
+$defaultLeaf = ($Repo -split "/")[-1]
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -14,13 +20,13 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
             $OutDir = Join-Path $repoRoot $OutDir
         }
     } else {
-        $OutDir = Join-Path $repoRoot "models\Inkling-2-Mini"
+        $OutDir = Join-Path $repoRoot "models\$defaultLeaf"
     }
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$base = "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main"
+$base = "https://huggingface.co/$Repo/resolve/main"
 $files = @(
     "config.json",
     "generation_config.json",
@@ -45,7 +51,7 @@ if ($env:HF_TOKEN) {
 }
 
 Write-Host "[Download] Target directory: $OutDir"
-Write-Host "[Download] Source: https://huggingface.co/thinkingmachines/Inkling-2-Mini (~21 GB total, resumable)"
+Write-Host "[Download] Source: https://huggingface.co/$Repo (~20.2 GB total, resumable)"
 
 foreach ($f in $files) {
     $out = Join-Path $OutDir $f

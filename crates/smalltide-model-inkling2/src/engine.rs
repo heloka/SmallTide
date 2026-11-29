@@ -31,10 +31,10 @@ pub fn prefill_chunk() -> usize {
     PREFILL_CHUNK_ROWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Sets the prefill chunk (clamped to 64..=1024). Call before the drafter and engine are built:
+/// Sets the prefill chunk (clamped to 64..=8192; the caller caps it at what the backend takes). Call before the drafter and engine are built:
 /// their buffers are sized by it.
 pub fn set_prefill_chunk(rows: usize) {
-    PREFILL_CHUNK_ROWS.store(rows.clamp(64, 1024), std::sync::atomic::Ordering::Relaxed);
+    PREFILL_CHUNK_ROWS.store(rows.clamp(64, 8192), std::sync::atomic::Ordering::Relaxed);
 }
 const MAX_ATTN_RES_BLOCKS: usize = 8;
 
@@ -87,6 +87,8 @@ impl Default for SamplingParams {
 pub struct SeqSnapshot {
     pub pos: usize,
     pub drafter_valid: bool,
+    /// Exact serialized payload length stored at `host[..used_bytes]`.
+    pub used_bytes: usize,
     host: PinnedBuf,
 }
 
@@ -94,6 +96,11 @@ impl SeqSnapshot {
     /// Pinned host bytes this snapshot holds.
     pub fn host_bytes(&self) -> usize {
         self.host.size_bytes
+    }
+
+    /// Exact serialized payload bytes inside this snapshot.
+    pub fn payload_bytes(&self) -> usize {
+        self.used_bytes
     }
 }
 
@@ -342,6 +349,8 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     verify_ingest_pos0: Option<usize>,
     /// Prompt-aware loading: max async swaps between prefill chunks / before a request.
     pub prefill_chunk_swaps: usize,
+    /// Chunked prefill uses the fused mix kernel (`SMALLTIDE_PREFILL_FUSE_MIX`).
+    pub prefill_fuse_mix: bool,
     pub anticipate_swaps: usize,
     /// Periodic mid-decode rebalance swap cap (every 24 decoded tokens; 0 = off).
     pub periodic_rebalance_swaps: usize,
@@ -630,6 +639,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             argmax_rows_buf: None,
             verify_ingest_pos0: None,
             prefill_chunk_swaps: 96,
+            prefill_fuse_mix: std::env::var("SMALLTIDE_PREFILL_FUSE_MIX").map_or(false, |v| v.trim() == "1"),
             anticipate_swaps: 256,
             periodic_rebalance_swaps: 0,
             anticipate_wait: true,
@@ -808,11 +818,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     self.backend.free_pinned(old.host)?;
                 }
                 let alloc = (total + total / 8).max(4096);
-                *snap = Some(SeqSnapshot { pos, drafter_valid: save_drafter, host: self.backend.alloc_pinned(alloc)? });
+                *snap = Some(SeqSnapshot {
+                    pos,
+                    drafter_valid: save_drafter,
+                    used_bytes: total,
+                    host: self.backend.alloc_pinned(alloc)?,
+                });
             }
             let sn = snap.as_mut().unwrap();
             sn.pos = pos;
             sn.drafter_valid = save_drafter;
+            sn.used_bytes = total;
             let mut off = 0usize;
             for b in sconv {
                 self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
@@ -881,11 +897,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             }
             // A little headroom so a recycled buffer fits the next, slightly longer prefix.
             let alloc = total + total / 8;
-            *snap = Some(SeqSnapshot { pos, drafter_valid: save_drafter, host: self.backend.alloc_pinned(alloc)? });
+            *snap = Some(SeqSnapshot {
+                pos,
+                drafter_valid: save_drafter,
+                used_bytes: total,
+                host: self.backend.alloc_pinned(alloc)?,
+            });
         }
         let sn = snap.as_mut().unwrap();
         sn.pos = pos;
         sn.drafter_valid = save_drafter;
+        sn.used_bytes = total;
         let mut off = 0usize;
         for b in self.snapshot_regions() {
             self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
@@ -1048,6 +1070,85 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         for snap in iter {
             self.backend.free_pinned(snap.host)?;
         }
+        Ok(())
+    }
+
+    /// Stable 64-bit fingerprint of this engine's snapshot binary layout (KV format, paged vs
+    /// unpaged, page size, dense precision, drafter kind, and model dimensions). Disk-backed
+    /// prefix caches require an exact tag match before loading a saved snapshot.
+    pub fn snapshot_layout_tag(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(1);
+        mix(self.cfg.hidden_size as u64);
+        mix(self.cfg.num_physical_layers as u64);
+        mix(self.cfg.num_key_value_heads as u64);
+        mix(self.cfg.head_dim as u64);
+        mix(self.cfg.local_window_size as u64);
+        mix(self.kv_pool.is_some() as u64);
+        mix(crate::kv_pager::PAGE_POS as u64);
+        mix(self.dense.unembed_fp8.is_bf16 as u64);
+        let mut q4_mask = 0u64;
+        for (i, st) in self.layer_states.iter().enumerate() {
+            if st.v_q4 && i < 64 {
+                q4_mask |= 1u64 << i;
+            }
+        }
+        mix(q4_mask);
+        match self.drafter.as_ref() {
+            None => mix(0),
+            Some(d) => {
+                for &b in d.kind_name().as_bytes() {
+                    mix(b as u64);
+                }
+                mix(d.is_dflash2_paged() as u64);
+            }
+        }
+        h
+    }
+
+    /// Copies a snapshot's serialized host bytes into an owned `Vec<u8>` (e.g. for background disk
+    /// persistence without holding or aliasing the pinned buffer).
+    pub fn snapshot_copy_bytes(&self, snap: &SeqSnapshot) -> Result<Vec<u8>> {
+        let slice = unsafe { self.backend.pinned_as_mut_slice(snap.host)? };
+        let len = snap.used_bytes.min(slice.len());
+        Ok(slice[..len].to_vec())
+    }
+
+    /// Loads serialized snapshot bytes (from disk) into a pinned `SeqSnapshot`, reusing `slot`
+    /// when its capacity fits.
+    pub fn load_snapshot_from_bytes(
+        &mut self,
+        pos: usize,
+        drafter_valid: bool,
+        bytes: &[u8],
+        slot: &mut Option<SeqSnapshot>,
+    ) -> Result<()> {
+        let s = self.tide.compute_stream;
+        let total = bytes.len();
+        let oversized = |sz: usize| sz > total.saturating_mul(2).saturating_add(64 << 20);
+        if slot.as_ref().map_or(true, |x| x.host.size_bytes < total || oversized(x.host.size_bytes)) {
+            if let Some(old) = slot.take() {
+                self.backend.sync_stream(s)?;
+                self.backend.free_pinned(old.host)?;
+            }
+            let alloc = (total + total / 8).max(4096);
+            *slot = Some(SeqSnapshot {
+                pos,
+                drafter_valid,
+                used_bytes: total,
+                host: self.backend.alloc_pinned(alloc)?,
+            });
+        }
+        let sn = slot.as_mut().unwrap();
+        sn.pos = pos;
+        sn.drafter_valid = drafter_valid;
+        sn.used_bytes = total;
+        let dst = unsafe { self.backend.pinned_as_mut_slice(sn.host)? };
+        dst[..total].copy_from_slice(bytes);
         Ok(())
     }
 
@@ -4417,6 +4518,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         )?;
 
         let mut num_blocks = 0usize;
+        let mut any_rescue_checks = false;
 
         // 1. Prelude: physical layers 0..6 (logical 0..6)
         let start = self.cfg.loop_start_layer;
@@ -4424,13 +4526,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let core_len = end - start;
         for ip in 0..start {
             self.forward_layer(ip, ip, pos, is_prefill, &mut num_blocks, None)?;
+            if self.pending_checks.len() >= 4 {
+                any_rescue_checks = true;
+                self.service_rescue_checks(pos)?;
+            }
         }
 
         // The previous token's deferred Tide work runs here, overlapping the GPU's prelude - unless
         // this pass has GPU-side rescue waits: its copies fence on the compute stream, which would
         // then sit behind an unreleased wait (deadlock with a rescue's copy-stream sync). Those
         // passes run it after their checks are serviced.
-        if self.pending_checks.is_empty() {
+        if !any_rescue_checks && self.pending_checks.is_empty() {
             self.run_deferred_tide_step()?;
         }
 
@@ -4496,6 +4602,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         Some(self.scratch.messages),
                     )?;
                 }
+                if self.pending_checks.len() >= 4 {
+                    any_rescue_checks = true;
+                    self.service_rescue_checks(pos)?;
+                }
             }
         }
 
@@ -4504,6 +4614,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         for ip in end..self.cfg.num_physical_layers {
             let il = coda_logical_base + (ip - end);
             self.forward_layer(il, ip, pos, is_prefill, &mut num_blocks, None)?;
+            if self.pending_checks.len() >= 4 {
+                any_rescue_checks = true;
+                self.service_rescue_checks(pos)?;
+            }
         }
 
         // Evict any expired local sliding-window pages back to the shared pool (stream-ordered).
@@ -4566,7 +4680,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             )?;
         }
         if !self.pending_checks.is_empty() {
+            any_rescue_checks = true;
             self.service_rescue_checks(pos)?;
+        }
+        if any_rescue_checks {
             self.run_deferred_tide_step()?;
         }
         let dt_lm = self.prof_end(t_lm, s);

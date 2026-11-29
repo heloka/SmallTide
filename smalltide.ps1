@@ -4,15 +4,15 @@
 
 .DESCRIPTION
     Commands:
-      setup       Copy .env.*.example -> local .env files, verify AMD HIP GPU, download Inkling-2-Mini, pack experts.stide
+      setup       Copy .env.*.example -> local .env files, verify GPU (CUDA / HIP), download Inkling-2-Mini-Unbound-noloop, pack experts.stide
       serve       Start the OpenAI-compatible HTTP server and /expert-map dashboard
       run ...     Run one-shot generation (forwards all flags to `smalltide-cli run`)
-      probe       Verify AMD HIP DLL, GPU device, embedded kernels, and PCIe DMA bandwidth
+      probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and PCIe DMA bandwidth
       vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover
       bench-gpu   Verify the GPU kernels and run GPU microbenchmarks
       bench ...   Run bench/bench.py against the running server (http://127.0.0.1:8000)
       pack        Pack model-00001-of-00001.safetensors into 4KB-aligned experts.stide
-      build       Build smalltide-cli.exe from source (requires Rust + AMD ROCm HIP SDK)
+      build       Build smalltide-cli.exe from source (requires Rust + CUDA Toolkit or AMD ROCm HIP SDK)
       help        Show this help text
 
 .EXAMPLE
@@ -92,20 +92,20 @@ function Find-Python {
 }
 
 function Show-Help {
-    Write-Host "SmallTide - Adaptive MoE inference for Inkling-2-Mini on AMD RDNA 4 (Windows)"
+    Write-Host "SmallTide - Adaptive native-weight MoE inference for Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Windows)"
     Write-Host ""
     Write-Host "Usage: .\smalltide.cmd <command> [args...]"
     Write-Host ""
     Write-Host "Commands:"
-    Write-Host "  setup       Create .env, verify AMD HIP GPU, download Inkling-2-Mini (~21 GB), pack experts.stide"
+    Write-Host "  setup       Create .env profiles, verify GPU (CUDA / HIP), download Inkling-2-Mini-Unbound-noloop (~20.2 GB), pack experts.stide"
     Write-Host "  serve       Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
-    Write-Host "  probe       Verify AMD HIP runtime DLL, GPU, embedded kernels (gfx1201 / gfx1200), and DMA bandwidth"
+    Write-Host "  probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth"
     Write-Host "  vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover"
     Write-Host "  bench-gpu   Run GPU kernel verification and GPU microbenchmarks"
     Write-Host "  bench ...   Run bench/bench.py against the running server"
     Write-Host "  pack        Build 4KB-aligned experts.stide from model-00001-of-00001.safetensors"
-    Write-Host "  build       Compile smalltide-cli.exe from source (requires Rust + AMD ROCm HIP SDK)"
+    Write-Host "  build       Compile smalltide-cli.exe from source (requires Rust + CUDA Toolkit or AMD ROCm HIP SDK)"
     Write-Host ""
 }
 
@@ -130,38 +130,59 @@ try {
         }
 
         "setup" {
-            $headlessExample = Join-Path $Root ".env.headless.example"
-            $monitorExample = Join-Path $Root ".env.monitor.example"
+            $exe = Resolve-SmallTideExe
+            Write-Host ""
+            Write-Host "[setup] 1/3 Probing GPU (NVIDIA CUDA / AMD HIP)..."
+            $probeText = (& $exe probe 2>&1 | Tee-Object -Variable probeLines) -join "`n"
+            $probeLines | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) {
+                throw "GPU probe failed (see the message above). SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
+            }
+
+            $isCuda = $probeText -match "(?i)CUDA|NVIDIA|GeForce|sm_\d+"
             $envPath = Join-Path $Root ".env"
-            foreach ($pair in @(
-                @($headlessExample, (Join-Path $Root ".env.headless"), ".env.headless"),
-                @($monitorExample, (Join-Path $Root ".env.monitor"), ".env.monitor"),
-                @($headlessExample, $envPath, ".env")
-            )) {
-                $src = $pair[0]; $dst = $pair[1]; $label = $pair[2]
+            $defaultEnvSrc = if ($isCuda -and (Test-Path (Join-Path $Root ".env.cuda-16gb-monitor.example"))) {
+                Join-Path $Root ".env.cuda-16gb-monitor.example"
+            } else {
+                Join-Path $Root ".env.headless.example"
+            }
+
+            $templates = @(
+                @(".env.cuda-16gb-headless.example", ".env.cuda-16gb-headless"),
+                @(".env.cuda-16gb-monitor.example",  ".env.cuda-16gb-monitor"),
+                @(".env.cuda-24gb.example",          ".env.cuda-24gb"),
+                @(".env.rtx-5090.example",           ".env.rtx-5090"),
+                @(".env.rtx-pro-6000.example",       ".env.rtx-pro-6000"),
+                @(".env.headless.example",           ".env.headless"),
+                @(".env.monitor.example",            ".env.monitor")
+            )
+            foreach ($pair in $templates) {
+                $src = Join-Path $Root $pair[0]
+                $dst = Join-Path $Root $pair[1]
+                $label = $pair[1]
                 if (-not (Test-Path $dst)) {
                     if (Test-Path $src) {
                         Copy-Item $src $dst
-                        Write-Host "[setup] Created $label from $(Split-Path -Leaf $src)"
+                        Write-Host "[setup] Created $label from $($pair[0])"
                     }
                 } else {
                     Write-Host "[setup] Keeping existing $label"
                 }
             }
-
-            $exe = Resolve-SmallTideExe
-            Write-Host ""
-            Write-Host "[setup] 1/3 Probing AMD HIP GPU..."
-            & $exe probe
-            if ($LASTEXITCODE -ne 0) {
-                throw "GPU probe failed (see the message above). SmallTide needs an AMD Radeon RDNA 4 card (RX 9070 or RX 9060 family) and the Adrenalin 26.10.44+ driver."
+            if (-not (Test-Path $envPath)) {
+                if (Test-Path $defaultEnvSrc) {
+                    Copy-Item $defaultEnvSrc $envPath
+                    Write-Host "[setup] Created .env from $(Split-Path -Leaf $defaultEnvSrc)"
+                }
+            } else {
+                Write-Host "[setup] Keeping existing .env"
             }
 
-            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $envPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Inkling-2-Mini" }
+            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $envPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Inkling-2-Mini-Unbound-noloop" }
             $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
 
             Write-Host ""
-            Write-Host "[setup] 2/3 Downloading Inkling-2-Mini weights into $modelDir ..."
+            Write-Host "[setup] 2/3 Downloading Inkling-2-Mini-Unbound-noloop weights into $modelDir ..."
             $dlScript = Join-Path $Root "scripts\download_inkling2.ps1"
             & $dlScript -OutDir $modelDir
             if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
@@ -179,9 +200,17 @@ try {
             }
 
             Write-Host ""
-            Write-Host "[setup] Done! Start SmallTide with:"
-            Write-Host "  .\smalltide.cmd serve .env.monitor    # monitor plugged into RX 9070 XT"
-            Write-Host "  .\smalltide.cmd serve .env.headless   # monitor on motherboard / iGPU"
+            Write-Host "[setup] Done! Start SmallTide with the profile matching your GPU:"
+            if ($isCuda) {
+                Write-Host "  .\smalltide.cmd serve .env.cuda-16gb-monitor   # 16 GB NVIDIA GPU with monitor attached"
+                Write-Host "  .\smalltide.cmd serve .env.cuda-16gb-headless  # 16 GB NVIDIA GPU, monitor on motherboard/iGPU"
+                Write-Host "  .\smalltide.cmd serve .env.cuda-24gb           # 24 GB NVIDIA GPU (RTX 4090 / 3090 / RTX PRO 4000)"
+                Write-Host "  .\smalltide.cmd serve .env.rtx-5090            # 32 GB NVIDIA GPU (RTX 5090)"
+                Write-Host "  .\smalltide.cmd serve .env.rtx-pro-6000        # 96 GB NVIDIA GPU (RTX PRO 6000 Blackwell)"
+            } else {
+                Write-Host "  .\smalltide.cmd serve .env.monitor             # monitor plugged into Radeon GPU"
+                Write-Host "  .\smalltide.cmd serve .env.headless            # monitor on motherboard / iGPU"
+            }
             Write-Host "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
         }
 
@@ -191,7 +220,7 @@ try {
                 & $exe pack @Rest
             } else {
                 $envPath = Join-Path $Root ".env"
-                $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $envPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Inkling-2-Mini" }
+                $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $envPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Inkling-2-Mini-Unbound-noloop" }
                 $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
                 & $exe pack (Join-Path $modelDir "model-00001-of-00001.safetensors") (Join-Path $modelDir "experts.stide")
             }

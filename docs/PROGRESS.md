@@ -5,6 +5,231 @@
 ---
 
 ## Current Status
+* **Thinking-loop investigation (2026-11-29, RTX PRO 6000, `.env.rtx6000`, nothing committed). The loops come from the weights, not from the engine; `Inkling-2-Mini-Unbound` loops about three times as often as the original checkpoint.**
+  Test: one hard prompt (a lock-free MPSC queue bug, effort 0.9, temp 0.6 / top-k 40 / top-p 0.95, 8,000 tokens, 12 salted
+  copies through `run`), counting tight loops (last 4 KB of output compresses below 15%). No checkpoint ever
+  left thinking on this prompt within 8,000 tokens.
+  - Original 3/12, Unbound 9/12. Unbound on the token-by-token f32 path (`SMALLTIDE_PREFILL=token SMALLTIDE_SPEC=0`
+    through `run`) 4/4, and with only `SMALLTIDE_SPEC=0` on the server 3/4: speculation, batched prefill and the fast
+    kernels are not the cause.
+  - Engine against transformers PR #51050 (fp32, exact KV; `tools/inkling2_loop_ref.py`): with `--emulate-fp8-kv` the
+    token path matches at layer 0 to 2e-5 with identical routing, so the FP8 KV cache is the only systematic
+    deviation. Against the exact reference: next token the same at 148/150 positions, KL median 1e-4, mean 5e-3 (4e-3
+    against the FP8-KV-emulated one: most of it is the model's sensitivity to rounding through router near-ties).
+    At the loop site itself (3,300-token context, batched prefill, 160 decoded tokens that repeat one paragraph):
+    158/160, KL mean 2.6e-3, and the reference gives the looping tokens p = 0.951 against the engine's 0.954.
+  - What Unbound changes (all 192 attention and expert tensors differ): (a) in layers 4-23 the attention output
+    projection `wo_ud` has its component along one shared direction multiplied by about -2 (a rank-1 term, 96% of
+    that delta); (b) roughly rank-16 deltas on `wq_du / wk_dv / wv_dv / wr_du / gate_attn` and the rest of `wo_ud`;
+    (c) a few percent of expert bytes. Hybrids: Unbound without (a) 8/12; original dense + Unbound experts 1/12;
+    Unbound dense + original experts 6/12; original + (a) only 3/12; Unbound with `wq/wk/wr` reverted 5/12; Unbound
+    with `wv_dv`, `gate_attn` reverted and `wo_ud` = original + (a) **3/12**.
+  - `models/Inkling-2-Mini-Unbound-fix` is that last recipe (Unbound's experts, hard-linked). On the server: 1/3 on
+    the prompt above (Unbound 4/4), and the same thinking length as the original on two easier prompts (about 20-23K
+    characters on a logic puzzle, where Unbound thinks 14-16K). Not checked: whether it keeps what Unbound was made for.
+  - Fixed: a request with `top_k: 0` decoded greedily (`clamp(1, vocab)`); it now means no top-k limit
+    (`request_top_k` in server.rs, unit test). The previous binary is `target/release/smalltide-cli.before-topk.exe`.
+  - Found, not changed: `serve` ignores `SMALLTIDE_PREFILL=token`; `SMALLTIDE_ATTN_SCALAR=1` runs the rows attention
+    without the relative bias (61% of routes differ from the token path, the model calls the prompt "scrambled"), so
+    it is not a reference; `SMALLTIDE_ROWS_CMP` fails in `restore_state` after a token prefill; the request `seed` is
+    never used; the server's sampling defaults (0.6 / 40 / 0.95) differ from the checkpoint's `generation_config.json`
+    (temperature 1.0, no truncation) - Unbound at 1.0 without truncation still looped 2/4;
+    `.env.rtx6000` switches the thinking-loop detector off for Unbound, which is the checkpoint that needs it most.
+* **Decode pass + `.env.rtx6000` (2026-11-28, RTX PRO 6000 Max-Q, `.env.rtx6000`: exact BF16 dense + full FP8 KV, nothing committed). Single-stream decode now beats the competitor's 300 W ×1 figures on both prose and code while running exact BF16 dense.**
+  Server `bench/bench.py` (`osl=1024`, `.env.rtx6000`, adaptive width, DFlash2):
+  - `prose --thinking` (temp 0.7): **161.6 tok/s** (draft 1.7 + verify **11.7 ms**; competitor 150.7 tok/s)
+  - `code --thinking` (temp 0.7): **272.0 tok/s** (255.4 warmup; draft 1.7 + verify 14.4 ms, 4.36 tok/step; competitor 231.1 tok/s)
+  - `prose` greedy (temp 0): **165.6 tok/s** (draft 1.7 + verify **11.3 ms**, was 157)
+  - `code` greedy (temp 0): **188.2–200.7 tok/s** (draft 1.6–1.7 + verify 12.2–12.3 ms, was 185)
+  - `edit` (`isl=1425`, temp 0.6): **173.8–249.7 tok/s** (TTFT 152 ms)
+  - Multi-stream aggregate (`tools/bench_concurrency.py`, `SMALLTIDE_LANES=8`, 256 tok/req, temp 0):
+    **×2 253.4** (was 223.7), **×4 331.4** (was 277.7), **×8 461.9 tok/s** (was 346.1; **+33.5%**; competitor prose 471.6).
+  - **×8 code + thinking** (temp 0.7, 512 tok/req, 4096 total): **500.4 tok/s** (`62.6 tok/s` per stream, was 350.7; **+42.7%**; 8-stream verify step dropped `~39 ms → 28.7 ms`).
+  Fixed-width `run` (`SMALLTIDE_SPEC_WIDTH=4`, greedy): step dropped `1.69 + 13.30 ms` → `1.56 + 11.76–12.07 ms` (`-1.4 to -1.7 ms/step`).
+  What changed for decode & multi-stream:
+  - *Multi-lane batched `vbatch` kernels* (`smalltide_attn_prep_rows_multi`, `smalltide_attn_prefill_wmma_split_multi` + `smalltide_attn_prefill_wmma_reduce_multi`, `smalltide_sconv_k4_rows_multi`, `smalltide_moe_post_sconv_rows_multi`, default fallback on `ComputeBackend` keeps HIP/CPU untouched): eliminates ~1,680 sequential per-lane launches/step at ×8 and runs all 8 lanes in parallel across 188 SMs.
+  - *`hstream` (`9..64` rows) pipelining + Split-K (`SK=8`)* (`smalltide_gemv_multi_bf16_hstream_sk` + `smalltide_splitk_reduce_f32`): replaces 18-way conditional mux with unrolled `GH_SPANS=8` double-buffered weight prefetch and splits `ctrl_down` across 192 blocks instead of 24.
+  - *Fused `smalltide_router_topk8_group_rows` extended to `1..=64` rows*: converts all 32 rows (`295 KB`) of `x → x16` in parallel across `rows` blocks instead of 1 SM in `moe_group_rows3`.
+  - *Double-buffered weight pipelining (`GM_PIPE=8`)* in `smalltide_gemv_multi_bf16_xstream` and *cross-block Split-K (`SK=8`)* (`smalltide_gemv_multi_bf16_xstream_sk` + deterministic `smalltide_splitk_reduce_f32`) for tiny-N, large-K projections (`ctrl_down`: 192 × 4608, 192 blocks across all 188 SMs instead of 24; `-1.23 ms/step` isolated A/B), plus inline `f32 -> bf16` (`smalltide_gemv_multi_bf16_xstream_f32`) for tiny-K (`max_k <= 256`, saves 48 `f32_to_bf16_multi` launches/step on `ctrl_gf`).
+  - *`cp.async` + wider SM grid* in `gemm_f32_rows_few` (64 blocks vs 8 on 128-expert router) & `gemv_multi_f32_few`.
+  - *Fused `smalltide_router_topk8_group_rows`* (`ComputeBackend::router_topk8_and_moe_rows_grouped`, default fallback keeps HIP clean): 512-thread single-pass top-8 + `uint64_t` bitmask + 4-warp parallel prefix scan + parallel per-row `x -> x16` across `rows` blocks (saves 48 graph nodes/step and `route` global round-trip on resident layers).
+  - *6-warp `float4` vectorization* of `smalltide_mix_rows` (192 threads vs 1024 scalar), `smalltide_ctrl_prep_multi` (single-pass register cache), `smalltide_ctrl_apply_norm_multi`, `smalltide_sconv_k4_rows_f32`, and `smalltide_gate_attn_sigmoid_mul_f32`; `#pragma unroll` on `mma_dot_k_mg` NVFP4 sub-blocks.
+  - *Expanded thinking-loop detector* in `crates/smalltide-cli/src/server.rs` (exact up to 1024 tok in thinking, 4096-tok fuzzy 8-gram window (`>=55%`, `>=24` distinct), conservative 5th-pass 6-gram spiral check (`>=55%`, `min_prior=4`, `>=48` distinct — avoids false-positives on structured code/Three.js arrays in thinking), conservative 5th-pass ToolJson loop guard (`n >= 1536`, `min_prior=4`, `>=75%`, `>=32` distinct — stops runaway malformed tool-call loops without hitting 2-copy diffs), tool-call-safe thinking-exit bridge, client-visible `[SmallTide: loop detected ...]` notice on Thinking/Text channels (`SMALLTIDE_LOOP_NOTICE=0` to disable), optional `SMALLTIDE_MAX_THINKING_TOKENS`, clean thinking→text window reset).
+  - *CUDA & ROCm/HIP precision parity fixes (vs official Transformers reference):*
+    - Flipped CUDA `SMALLTIDE_MOE_NATIVE` default from on to **opt-in** (`== "1"`) in `crates/smalltide-backend-cuda/src/backend.rs` (matching ROCm/HIP and official Transformers FP32/BF16 expert dequantization; cuts Layer 0 prefill error `10.6% → 0.03%` with zero decode speed loss).
+    - Added missing `__syncwarp()` after warp-private `rel_scr` shared-memory writes in `crates/smalltide-backend-cuda/kernels/attn_staged_ops.cuh` (Blackwell `sm_120a` independent thread scheduling).
+    - Fixed FP8 KV (`SMALLTIDE_KV_FMT=fp8`) WMMA prefill/verify attention underflow in **both** CUDA (`attn_staged_ops.cuh`, `prefill_ops.cuh`) and ROCm/HIP (`prefill_ops.hip`): folded `v_scales` (`~5e-3`) into the FP16 `V` tiles (`[-4, 4]`) instead of into FP16 softmax weights `P`, keeping `P` in `[0, 1]` without FP16 subnormal flushing on long contexts (`4,506`-tok prompt vs FP32 scalar attention: `pos 10 L23` `9.16% → 5.03%`, `pos 512 L23` `18.1% → 10.8%`, `pos 4096 L23` `80.5% → 51.8%`, `6/6` top-1 match; **`20,496`-tok `SMALLTIDE_VERIFY_SELFTEST=24`: `22/22` (`100%`) identical to FP32 plain decode, `first divergence at None`**).
+  - *Tried and not kept:* folding `f32 -> bf16` into `xstream` for large `K` (`+0.66 ms`), 256-K ping-pong inside `mma_dot_k_mg` (`+0.48 ms` register pressure), `SK=16` (`+0.26 ms` vs `SK=8`), `OPROJ_SK=2` (`+0.10 ms`), `SMALLTIDE_MOE_NATIVE_ROWS_MIN=16` at ×8 (`403.8` vs `461.9 tok/s` prose, `440.4` vs `500.4 tok/s` code+thinking — `wmma2` is faster and keeps FP16 inputs).
+  - *Checks:* `cargo test --offline --release --workspace` **68/68 passed** (0 warnings across all 8 crates incl. HIP/CPU/CUDA).
+* **BF16 goal, second stretch (2026-11-28, RTX PRO 6000 Max-Q, `.env.rtx-pro-6000`, nothing
+  committed). Prefill is within 5-13% of the competitor's 300 W figures, decode at ~70%.**
+  Steady-state prefill through the server (2nd request of a size; the first pays allocations and
+  graph builds): 5K tok **13.1K tok/s** (was 10.5K), 9.9K 12.7-12.9K (11.0K), 20K 12.1-12.4K
+  (10.8K), 38K 11.4-11.6K (9.75K), 77K 9.7-10.0K (8.35K), 153K 7.5-8.0K (6.6K). Their README:
+  ~14.7K / 13.6K / 12.9K / 12.1K / 10.6K / 8.6K at those sizes (interpolated; FP8 dense).
+  Decode, server, adaptive width: prose 157 tok/s greedy / 166 at temp 0.7, code 185 / 170 (was
+  153 / 161 / 179 / 168 the same day; theirs ~230). Aggregate 1-8 streams: 221 at 2, 278 at 4,
+  **346 at 8** (was 205 / 259 / 327).
+  Absolute numbers drift ~4% with GPU temperature over a session: compare with interleaved runs
+  (same binary, an env switch), which repeat to +-0.02 ms per verify step.
+  What changed, prefill:
+  - *Staged BF16 GEMM, tile per call* (`gemm_staged_ops.cuh`, `gemm_staged_tile` in backend.rs).
+    An SM holds one block (the accumulators fill its 65536-register file: 512 threads x 128), so
+    blocks run in waves of 188 and a part-filled wave idles SMs: 4096 x 3072 in 128 x 256 tiles is
+    384 blocks = 3 waves, 136 x 256 is 372 = 2. Rows / outputs per block are fitted per call, two
+    spans per stage. Bit-identical outputs at every chunk size; 436 -> 345 ms on a 20K prompt.
+  - *Relative bias inside the staged attention kernel* (`attn_staged_ops.cuh`). The table
+    [row-head][distance] was 403 MB per chunk and layer, written once (89 ms per 20K prefill) and
+    read once (109 ms). Now 3 mma per key tile from the rows' 16 coefficients and `rel_proj` as f16
+    (`rel16`, cached per layer), each row reading its distance columns through a warp-private
+    scratch. `PrefillAttnParams::rel_factors`, `prefill_attn_inline_rel`. Top-1 agreement with the
+    f32 scalar attention: 84.03% for both the old table kernels and this one.
+  - *Score warp + output warp per 16 query rows* (113 registers instead of 165, 16 warps per SM),
+    longest blocks first, and *key tiles pre-decoded in fragment order* (`smalltide_kv_tiles_frag`,
+    520 units of 16 bytes per tile and head: K and V as f16 plus scales; a lane reads one unit per
+    chunk, a block copies a tile with one cp.async per thread; `attn_tile_bytes_per_key`).
+    Attention 351 -> ~230 ms on a 20K prompt, more at long contexts.
+  - *Equal prefill chunks* (rounded up to 256 rows) and `SMALLTIDE_PREFILL_CHUNK=6144` in the
+    profile: 5019 tokens as one chunk 13.1K tok/s against 12.4K as 4096 + 923.
+  What changed, decode: attention splits of 2 key tiles instead of 8 (`SMALLTIDE_ATTN_SPLIT_TILES`,
+  verify step 13.74 -> 12.77 ms), the few-row projection kernel takes BF16 activations by cp.async
+  with one conversion launch per projection launch (13.69 -> 13.56 ms), mix kernel with one
+  reduction round (neutral).
+  Measured facts worth keeping: an mma costs ~1.7 ns of SM time (7 ns per sub-partition, 13 ns
+  latency per chain), a shared load ~0.45 ns, exp2 ~0.65 ns, simple ops 0.15-0.2 ns; the GPU runs
+  decode in P1 at 2287 MHz and ~206 W; a verify step at width 4 is ~13 ms = dense projections
+  ~4.5 + MoE ~3.5 + attention ~1.5 + a dozen small kernels ~3.5, against a memory floor of ~4.6 ms
+  (2.7 GB of BF16 dense + ~3.7 GB of experts per step); cost is ~9.1 ms + 0.9 ms per row.
+  `SMALLTIDE_GRAPH_KTIMING=1` times each kernel inside the replayed graph (event nodes, ~4.5 us
+  bias each); `SMALLTIDE_PREFILL_WARMUP=N` warms a profiled prefill.
+  Tried and not kept: 256 x 256 and larger GEMM tiles (register file), 24 / 32-warp GEMM blocks,
+  spreading an accumulator's two mma apart, a graph side branch prefetching the next layer's
+  projection weights (`SMALLTIDE_PREFETCH=1`, opt-in: 13.3 / 15.3 ms against 12.8 / 13.6), native
+  NVFP4 MoE for verify rows (+1.1 ms), unsplit verify attention (+3.3 ms), unconditional history
+  loads in the mix kernel. Duplicating a kernel's launches (`SMALLTIDE_DUP`) overstates small
+  kernels; use the graph timing or a standalone harness.
+  Next for decode, each a few percent: router logits + top-8 + grouping as two kernels (~47 us per
+  layer now), the mix kernel on fewer warps with 4-element loads, more than 16 attention splits
+  (bigger partial buffers), pipelined weight loads in the few-row projection kernel.
+  Checks at this state: workspace unit tests pass; `tools/test_prefix_cache.py` (exact rescue,
+  `SMALLTIDE_SPEC=0`) 5/5 identical; greedy output of a 5K-token prompt identical for chunk
+  6144 / 1024 / 64.
+* **Goal in progress, first stretch (2026-11-28, same card): exact BF16 dense (`SMALLTIDE_DENSE_FMT=bf16`, now the
+  profile's setting) and single-stream speed past a competitor's published 300 W figures (prefill
+  ~13K tok/s at 16K, decode ~230 tok/s prose; theirs use FP8 dense). Not there yet.**
+  Where BF16 stands (profile, greedy unless noted; later state of the same day): prefill 20K tok
+  **10,352 tok/s** (BF16 started at 8,324), 5K 8,194, 9.9K 9,649, 38K 9,588, 77K 8,378, 153K
+  6,631; decode prose **145 tok/s** / code **191 tok/s** (temp 0.7: 138 / 148; the drafts accepted
+  per step vary run to run), verify step 36.7 -> **12.9 ms** at width 4 (BF16 decode started at
+  60-78 tok/s); aggregate at 1 / 2 / 4 / 8 streams **163 / 205 / 259 / 327 tok/s** (started at
+  150 / 173 / 193 / 217).
+  - **Since the first write-up of this entry:** (a) 9..64 rows (several streams in one pass) had
+    fallen onto the old BF16 kernels: `gemv_multi_bf16_hstream` streams the weights per warp and
+    stages the rows' BF16 activations 8 spans at a time. An 8-stream pass (32 rows, 39 ms) is
+    expert MoE ~15 ms (near the memory floor: nearly every expert of a layer is read), dense
+    ~7-12 ms, attention ~4 ms. A 64 x 4608 loop-controller matrix cannot go below ~40 us there
+    without splitting K across SMs (each warp has to read all the activations; an SM reads
+    8.7 GB/s), which would change the sums. (b) The draft-width planner assumed 2.3 ms per extra
+    row and a 10..30 ms base (16 GB card numbers): `spec_cost.rs` fits base and per-draft cost
+    to the measured passes; a shared pass caps each stream at `SMALLTIDE_BATCH_SPEC_WIDTH` (4;
+    widths 2 / 3 / 4 / 5 / 6 / 8 gave 272 / 311 / 328 / 315 / 319 / 277 tok/s at 8 streams).
+    (c) Auto graphs key a run on its kernel sequence only; grids and block sizes are node
+    parameters. (d) f16 expert kernels for rows load a 512-input block's weights before decoding
+    the first sub-block (13.5 -> 12.9 ms; keeping a block in flight ahead was slower).
+    (e) `gemm_f32_rows_wide` (4 outputs per warp for chunked prefill: 105 -> 68 ms),
+    `gemm_f32_rows_few` / `gemv_multi_f32_few` (activations in shared memory).
+    Tried and not kept: several attention key tiles per barrier (2: 10.1K, 4: 9.8K against
+    10.3K tok/s), the fused mix kernel for prefill (`SMALLTIDE_PREFILL_FUSE_MIX=1`, 10.0K), the
+    native expert kernel for rows, a 64 x 64 staged GEMM tile for small batches.
+  - **Measured facts about this card that drive every kernel here** (standalone tests, see the
+    kernels' headers):
+    1. DRAM reads: a warp load whose lanes read <= 8 separate runs of >= 64 contiguous bytes gets
+       ~1.6 TB/s; 16+ runs (one 16-byte load per lane from 16 or 32 rows) gets ~0.5 TB/s. An SM
+       pulls about 8.7 GB/s, so a streaming kernel needs a block on every SM (188).
+    2. Loads do not block the warp until their value is used: issuing the next N loads first
+       hides a cold round trip (cold dense weights: 2 loads ahead 0.49, 8 ahead 1.04, 18 ahead
+       1.13 TB/s). A loop that loads and uses one chunk at a time pays a round trip per chunk.
+    3. Small kernels: 4-6 us each launched one by one (the launch call), 0.9 us replayed from a
+       CUDA graph, 0.2 us to update a node's arguments. Kernel variety, block shapes and shared
+       memory make no difference. A verify step has ~1,000 launches.
+    4. Tensor cores: every mma kind ~108 G mma/s (f16/bf16 k16 = 440, FP8 k32 = 890, NVFP4 k64 =
+       1,780 TFLOPS peak). Nothing here is bound by that; everything is bound by bytes moved.
+  - **Auto graphs** (`backend.rs`, "Auto graphs"; `SMALLTIDE_CUDA_GRAPH=0` off): launches are
+    collected per stream and issued when anything else touches the stream; a run whose shape was
+    seen before replays a cached graph after updating changed arguments (argument sizes are
+    looked up by pointer from `arg()`). ~290 kernels per replay, launch CPU time ~0. It removed
+    the launch cost but the step stayed GPU-bound (the kernels' own memory round trips).
+  - **BF16 dense, few rows** (`kernels/stream_ops.cuh`): `gemv_multi_bf16_xstream` (activations
+    rounded to BF16 into dynamic shared memory once per block, 8 weight rows x 64 contiguous
+    bytes per load, 18 loads in flight, two mma per load with permuted slots; block size chosen
+    so the grid covers every SM): q,k,v,r,gate 5-segment launch 19 us, at the memory floor.
+    `gemm_f32_rows_few` / `gemv_multi_f32_few`: same sums as the f32 kernels, activations in
+    shared memory, weight chunks 18 ahead.
+  - **BF16 dense, prefill** (`kernels/gemm_staged_ops.cuh`): staged 256 x 128 tiles with the
+    xstream's mma slots, so a row gets the same sums in a 4-row or a 4096-row chunk
+    (`test_prefix_cache.py`, exact, `SMALLTIDE_SPEC=0`: 5/5 identical with BF16). 919 -> 467 ms on
+    the 20K prompt. It is bound by operand traffic (2.6 GB per 4096-row layer pass).
+  - **Native MoE core v2** (`native_moe_ops.cuh`): stages two steps at a time (64 contiguous bytes
+    per row per copy) and weight scales 16 steps at a time: w13 0.90 -> 0.78 ms per 4096-row pass.
+    Decode / verify rows can use it (`SMALLTIDE_MOE_NATIVE_ROWS=1`) but it is slower there
+    (14.2 vs 13.5 ms): the f16 row kernels stay the default, so generated tokens still see
+    full-precision expert inputs and prompt tokens NVFP4 ones.
+  - **Verify step now (ablation at width 4, 13.5 ms):** BF16 dense ~4.3 ms (3.5 GB per step:
+    2.6 GB projections at 1.1 TB/s, lm_head 0.6 ms, loop controllers ~1 ms), expert MoE ~4.1 ms
+    (~930 experts x 4.5 MB at ~1 TB/s), attention ~1.3 ms, verify mixes ~1 ms, the rest ~3 ms.
+    Memory floor for the step at 1.6 TB/s: ~5 ms. Dev switches that gave these numbers:
+    `SMALLTIDE_SKIP=kernel,..` (drop kernels: true cost when results do not matter),
+    `SMALLTIDE_DUP=kernel,..` (launch twice: cost of a pure kernel with warm caches),
+    `SMALLTIDE_SPEC_WIDTH=4` (fixed width, comparable steps), `[CUDA graphs]` line in `run`.
+    KTIMING numbers for small kernels are the CPU's launch gap, not GPU time.
+  - **Next:** decode: loop-controller `down` matrices (64 x 4608, a serial chain: split K across
+    warps), a few-row NVFP4 expert kernel with contiguous weight loads, the dense stream at
+    4 rows x 128 bytes per load, fewer / fused verify mixes, drafter acceptance (1.1-1.6 drafts
+    per step). Prefill: MXFP8 layers native, the f32 router / sink / tap GEMMs (105 ms: 54 passes
+    over the activations), attention K / V bytes at long context, `attn_res_mix_rows` (110 ms).
+    Aggregate (multi-stream) throughput has not been measured on this card yet.
+* **CUDA prefill on the RTX PRO 6000 Blackwell (2026-11-28; Max-Q, 300 W, 96 GB, sm_120a, WDDM,
+  CUDA 13.5):** prefill of a 20K-token prompt 4,985 -> **9,716 tok/s**; 9.9K tok 9,468, 38K 9,323,
+  77K 8,420, 153K 6,547 tok/s (`.env.rtx-pro-6000.example`, `run --prompt-file`, greedy, DFlash 2).
+  What changed, in the order of what it bought:
+  - **Profile for a 96 GB card** (`.env.rtx-pro-6000.example`): `SMALLTIDE_PREFILL_CHUNK=4096`
+    (limit raised to 8192 on CUDA; HIP stays at 1024), V tiles for global layers too
+    (`SMALLTIDE_ATTN_VTILES=all`, cap `SMALLTIDE_ATTN_VTILES_MAX`), the whole KV pool allocated at
+    start. The 16 GB profile's elastic KV cost 5.3 s per growth step on a 77K prompt and evicted
+    experts. 20K prompt: chunk 1024 -> 5.1K, 2048 -> 6.1K, 4096 -> 6.7K tok/s.
+  - **Native NVFP4 MoE** (`kernels/native_moe_ops.cuh`, `CudaBackend::moe_grouped_nvf4`,
+    `SMALLTIDE_MOE_NATIVE=0` to turn off): `mma.sync ... m16n8k64 kind::mxf4nvf4 block_scale
+    scale_vec::4X` multiplies packed FP4 weights by NVFP4-quantized activations. Measured on the
+    card (operands in registers): every mma kind runs ~108 G mma/s, so f16 k16 = 440, FP8 k32 =
+    890, NVFP4 k64 = 1,780 TFLOPS peak. The checkpoint's `hf_quant_config.json` asks for these
+    activations (`required_activation_quantization`: nvfp4_e2m1, block 16, E4M3 scales, per-token
+    amax, four-over-six by MAE; MXFP8 layers: mxfp8_e4m3, block 32) and the engine had ignored it.
+    The quantizer (`smalltide_nvfp4_quant_rows`) is written from the public NVFP4 definition
+    (outer scale amax / 2688 as the weights' `outer_scale_denominator`), not from a reference
+    implementation. MoE per 4096-row layer pass 4.7 -> 1.7 ms. Top-1 agreement with the
+    f16-activation prefill, teacher-forced, 768 positions: 95.8% single steps (same config: 100%),
+    94.7% verify passes (same config: 97.3%). MXFP8 layers (20-23) still use the f16 kernels.
+  - **Staged attention** (`kernels/attn_staged_ops.cuh`, `SMALLTIDE_ATTN_STAGED=0` to turn off):
+    128 query rows share each key / value tile, staged in shared memory with cp.async, and the
+    relative-bias values are loaded one tile ahead. The second part is what paid: attention
+    559 -> 356 ms on the 20K prompt. `smalltide_rel_table_f32` restructured (154 -> 85 ms).
+  - Kernel lessons from this card: (1) a load inside the hot loop from a buffer too big for the
+    cache stalls the warp for a DRAM round trip (~1.5 us); issue it a step ahead or stage it.
+    (2) DRAM reads top out near 0.7 TB/s, L2-resident traffic near 2 TB/s: the native MoE and the
+    global attention at long context are bound by bytes moved, not by tensor-core rate.
+    (3) E4M3 scale code 0x7F is NaN to the block-scale mma. (4) More prefetch depth or
+    software-prefetching the dense FP8 GEMM did not help (it already hides latency with many
+    small warps).
+  - **Checks:** workspace unit tests 65/65; `tools/test_prefix_cache.py` (exact rescue,
+    `SMALLTIDE_SPEC=0`): 5/5 warm == cold with the new kernels; with the new kernels off the
+    ported f16 CUDA kernels fail 1 of 5 (q3), and with `SMALLTIDE_SPEC=1` the test fails either
+    way (verify passes and single steps do not round the same, and the drafter state differs
+    between a warm and a cold request). Neither is fixed.
+  - **Next (prefill):** dense FP8 GEMMs in a staged kernel (now the largest part, ~555 of
+    1,900 ms on the 20K prompt), MXFP8 layers on `kind::mxf8f6f4`, f16 `mid` / `tmp` for the MoE,
+    fewer K / V bytes per query row for global attention past 64K. **Decode is untouched** (the
+    rows path still uses f32 activations; the 1-token prefill fast path therefore reads the last
+    prompt token with different expert-input precision than a cold prefill).
 * **Active Phase (2026-11-21, end of review follow-up session):** R1-R4c done (Tide race fixes +
   transformers reference harness, prefix cache, exact tokenizer, tool calls, batched prefill,
   decode profiling/fixes, host-mapped MXFP8 pool). Decode **~27 tok/s exact** (37 ms/tok), prefill

@@ -6,12 +6,13 @@ members = [
     "crates/smalltide-tide",
     "crates/smalltide-model-inkling2",
     "crates/smalltide-backend-hip",
+    "crates/smalltide-backend-cuda",
     "crates/smalltide-backend-cpu",
     "crates/smalltide-cli",
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 

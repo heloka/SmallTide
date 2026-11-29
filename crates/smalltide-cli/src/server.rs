@@ -11,11 +11,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use smalltide_backend_hip::HipBackend;
+use crate::gpu::GpuBackend;
 use smalltide_core::{ComputeBackend, RescuePolicy};
 use smalltide_io::tokenizer::BpeTokenizer;
 use crate::chat_format::{self, AnswerEvent, AnswerParser, OJson, StopMatcher};
-use crate::prefix_cache::{PrefixCache, PrefixPlan};
+use crate::prefix_cache::{PrefixCache, PrefixPlan, SnapKind};
+use crate::prefix_disk::{DiskCacheMode, DiskPrefixStore};
 use smalltide_io::tokenizer::Utf8Stream;
 use smalltide_model_inkling2::engine::{Inkling2Engine, SamplingParams, SeqSnapshot};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -449,8 +450,45 @@ pub fn run_serve(args: &[String]) {
 enum LoopHit {
     /// Exact repeating suffix of `period` tokens repeated `repeats` consecutive times.
     Exact { period: usize, repeats: usize },
-    /// Fuzzy paragraph loop: `pct`% of 8-grams in the last 256 tokens appeared in the prior 768.
-    Fuzzy { pct: usize },
+    /// Fuzzy paragraph/spiral loop: `pct`% of `ngram`-grams in the last 256 tokens appeared
+    /// `>= min_prior` times in the prior window.
+    Fuzzy { pct: usize, ngram: usize, min_prior: u16 },
+    /// Thinking block reached the configured `SMALLTIDE_MAX_THINKING_TOKENS` soft cap.
+    ThinkingBudget { tokens: usize },
+}
+
+impl LoopHit {
+    /// Human-readable notice streamed to the client when loop detection intervenes.
+    fn notice(&self, in_thinking: bool, generated_tokens: usize) -> String {
+        let action = if in_thinking { "exiting thinking" } else { "generation stopped" };
+        let detail = match *self {
+            LoopHit::Exact { period, repeats } => {
+                format!("loop detected: exact {period}-tok x {repeats} at {generated_tokens} tok")
+            }
+            LoopHit::Fuzzy { pct, ngram, min_prior } => format!(
+                "loop detected: {pct}% {ngram}-gram repeat ({}+ pass) at {generated_tokens} tok",
+                min_prior + 1
+            ),
+            LoopHit::ThinkingBudget { tokens } => {
+                format!("thinking limit reached ({tokens} tok)")
+            }
+        };
+        if in_thinking {
+            format!("\n\n[SmallTide: {detail} — {action}]\n")
+        } else {
+            format!("\n\n[SmallTide: {detail} — {action}]")
+        }
+    }
+}
+
+/// `top_k` of a request: 40 when absent; 0 means "no top-k limit" (the convention of llama.cpp and
+/// the clients built on it), not "keep one token" - which would decode greedily and loop.
+fn request_top_k(top_k: Option<usize>) -> usize {
+    match top_k {
+        None => 40,
+        Some(0) => usize::MAX,
+        Some(k) => k,
+    }
 }
 
 fn loop_detect_enabled() -> bool {
@@ -459,21 +497,60 @@ fn loop_detect_enabled() -> bool {
             let t = v.trim();
             t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
         })
+        .unwrap_or(false)
+}
+
+fn thinking_loop_detect_enabled() -> bool {
+    std::env::var("SMALLTIDE_THINKING_LOOP_DETECT")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(false)
+}
+
+fn loop_notice_enabled() -> bool {
+    std::env::var("SMALLTIDE_LOOP_NOTICE")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
+        })
         .unwrap_or(true)
 }
 
-/// Checks the tail of `tokens` for either an exact periodic loop (`1..=256` tokens, covering
-/// single-token spam up to 1-paragraph repeats) or (outside tool-call JSON) a fuzzy near-exact
-/// paragraph loop (8-grams in the trailing 256 tokens that already appeared >= 2 times in the
-/// preceding 768 tokens, so 2-copy before/after diffs never false-positive).
+fn max_thinking_tokens() -> Option<usize> {
+    std::env::var("SMALLTIDE_MAX_THINKING_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+#[inline]
+fn hash_ngram(w: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in w {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Checks the tail of `tokens` for:
+/// 1. Exact consecutive periodic repeats (`1..=1024` tokens inside thinking, `1..=512` outside).
+/// 2. Fuzzy 8-gram paragraph loops (outside tool-call JSON): 8-grams in the trailing 256 tokens
+///    that already appeared `>= 2` times in the prior window (`4096` tokens in thinking, `1024`
+///    outside — catching cycles up to ~2000 tokens in thinking while keeping 2-copy diffs at 0%).
+/// 3. Fuzzy 6-gram paraphrased spirals (thinking-only, `n >= 1536`): catches genuine 5th+ pass
+///    reasoning spirals (`>= 55%` of 6-grams appearing `>= 4` times prior, `>= 48` distinct)
+///    without false-positiving on repetitive code syntax/coordinate tables inside thinking.
 fn detect_loop(tokens: &[u32], in_thinking: bool, in_tool_call: bool) -> Option<LoopHit> {
     let n = tokens.len();
     if n < 16 {
         return None;
     }
     let last = tokens[n - 1];
-    // 1. Exact consecutive periodic repeats up to 256 tokens (covers 1-paragraph loops).
-    let max_p = (n / 3).min(256);
+    // 1. Exact consecutive periodic repeats (up to 1024 tokens inside thinking, 512 outside).
+    let max_p = (n / 3).min(if in_thinking { 1024 } else { 512 });
     for p in 1..=max_p {
         let need = match p {
             1 => 24,
@@ -489,43 +566,67 @@ fn detect_loop(tokens: &[u32], in_thinking: bool, in_tool_call: bool) -> Option<
             return Some(LoopHit::Exact { period: p, repeats: need });
         }
     }
-    // 2. Fuzzy paragraph loop: skip inside ToolJson (edit_file / python replace calls legitimately
-    // emit near-identical old_text/new_text blocks and repetitive HTML/code tables). Elsewhere,
-    // require each matched 8-gram to have appeared >= 2 times in the prior window (i.e. 3rd+ pass)
-    // so before/after code diffs never false-positive.
-    if !in_tool_call && n >= 512 && n % 16 == 0 {
+    // 2. Fuzzy 8-gram paragraph loop:
+    // - Outside ToolJson: require >= 2 prior occurrences (3rd+ pass) so before/after diffs never
+    //   false-positive.
+    // - Inside ToolJson: only trigger on extreme 5th+ pass loops (`n >= 1536`, `min_prior >= 4`,
+    //   `>= 75%`, `>= 32` distinct) so legitimate 2-copy edit_file diffs never trip, while runaway
+    //   malformed tool-call loops cannot burn 80K+ tokens.
+    if n >= 512 && n % 16 == 0 && (!in_tool_call || n >= 1536) {
         const TAIL: usize = 256;
-        const NG: usize = 8;
-        let prior_start = n.saturating_sub(1024);
+        const NG8: usize = 8;
+        let prior_cap = if in_thinking { 4096 } else if in_tool_call { 4096 } else { 1024 };
+        let prior_start = (n - TAIL).saturating_sub(prior_cap);
         let prior = &tokens[prior_start..n - TAIL];
         let tail = &tokens[n - TAIL..n];
-        let hash8 = |w: &[u32]| -> u64 {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &x in w {
-                h ^= x as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h
-        };
         let mut prior_counts: std::collections::HashMap<u64, u16> =
             std::collections::HashMap::with_capacity(prior.len());
-        for w in prior.windows(NG) {
-            *prior_counts.entry(hash8(w)).or_insert(0) += 1;
+        for w in prior.windows(NG8) {
+            let e = prior_counts.entry(hash_ngram(w)).or_insert(0);
+            *e = e.saturating_add(1);
         }
+        let min_prior: u16 = if in_tool_call { 4 } else if in_thinking { 3 } else { 2 };
         let mut matched = 0usize;
         let mut distinct = std::collections::HashSet::new();
-        for w in tail.windows(NG) {
-            let h = hash8(w);
-            if prior_counts.get(&h).copied().unwrap_or(0) >= 2 {
+        for w in tail.windows(NG8) {
+            let h = hash_ngram(w);
+            if prior_counts.get(&h).copied().unwrap_or(0) >= min_prior {
                 matched += 1;
                 distinct.insert(h);
             }
         }
-        let total = TAIL - NG + 1;
+        let total = TAIL - NG8 + 1;
         let pct = (matched * 100) / total;
         let thresh = if in_thinking { 60 } else { 75 };
-        if pct >= thresh && distinct.len() >= 16 {
-            return Some(LoopHit::Fuzzy { pct });
+        let min_distinct = if in_tool_call { 32 } else if in_thinking { 24 } else { 16 };
+        if pct >= thresh && distinct.len() >= min_distinct {
+            return Some(LoopHit::Fuzzy { pct, ngram: NG8, min_prior });
+        }
+        // 3. Thinking-only 6-gram check for genuine 5th+ pass paraphrased reasoning spirals
+        // that break too many 8-grams. High distinct + min_prior=4 thresholds ensure repetitive
+        // code syntax (e.g. Three.js Vector2 arrays or CSS/JSON blocks) never false-positives.
+        if !in_tool_call && in_thinking && n >= 1536 && n % 32 == 0 {
+            const NG6: usize = 6;
+            let mut prior6: std::collections::HashMap<u64, u16> =
+                std::collections::HashMap::with_capacity(prior.len());
+            for w in prior.windows(NG6) {
+                let e = prior6.entry(hash_ngram(w)).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+            let mut matched4 = 0usize;
+            let mut distinct4 = std::collections::HashSet::new();
+            for w in tail.windows(NG6) {
+                let h = hash_ngram(w);
+                if prior6.get(&h).copied().unwrap_or(0) >= 4 {
+                    matched4 += 1;
+                    distinct4.insert(h);
+                }
+            }
+            let total6 = TAIL - NG6 + 1;
+            let pct4 = (matched4 * 100) / total6;
+            if pct4 >= 55 && distinct4.len() >= 48 {
+                return Some(LoopHit::Fuzzy { pct: pct4, ngram: NG6, min_prior: 4 });
+            }
         }
     }
     None
@@ -573,11 +674,17 @@ struct ActiveReq {
     log_w0: (f64, f64),
     /// (sync rescues, skipped misses, disk reads) telemetry at admission.
     log_c0: (u64, u64, u64),
-    /// Loop detection state (exact 1..=256 period + fuzzy 8-gram paragraph overlap).
+    /// Loop detection state (exact 1..=1024 period + fuzzy 8-gram/6-gram overlap + optional
+    /// thinking-token budget).
     loop_detect: bool,
+    thinking_loop_detect: bool,
+    loop_notice: bool,
     loop_scan_start: usize,
+    thinking_tokens: usize,
+    max_thinking_tokens: Option<usize>,
     thinking_loop_exited: bool,
     pending_thinking_exit: Option<LoopHit>,
+    loop_stopped_notice: Option<String>,
 }
 
 impl ActiveReq {
@@ -655,6 +762,7 @@ impl ActiveReq {
             return false;
         }
         self.generated.push(t);
+        let was_thinking = self.is_chat && self.parser.in_thinking();
         let bytes = tok.token_bytes(t);
         let evs = if self.is_chat {
             self.parser.feed(t, bytes, tok.is_special(t))
@@ -665,20 +773,38 @@ impl ActiveReq {
         if !self.emit(evs) {
             return false;
         }
-        if self.loop_detect && self.pending_thinking_exit.is_none() {
-            let in_thinking = self.is_chat && self.parser.in_thinking();
-            let in_tool_call = self.is_chat && self.parser.in_tool_call();
-            if let Some(hit) = detect_loop(&self.generated[self.loop_scan_start..], in_thinking, in_tool_call) {
-                if in_thinking && !self.thinking_loop_exited {
-                    self.pending_thinking_exit = Some(hit);
-                } else {
-                    eprintln!(
-                        "[loop-detect] lane {}: stopped on {hit:?} at {} generated tokens",
-                        self.lane,
-                        self.generated.len()
-                    );
-                    self.finish_reason = "stop";
-                    return false;
+        let in_thinking = self.is_chat && self.parser.in_thinking();
+        if was_thinking && !in_thinking {
+            // Clean natural exit from thinking into answer/tool output: start a fresh loop-scan
+            // window so restating the planned answer cannot false-positive against thinking text.
+            self.loop_scan_start = self.generated.len();
+        }
+        if in_thinking {
+            self.thinking_tokens += 1;
+        }
+        if self.pending_thinking_exit.is_none() {
+            if in_thinking
+                && !self.thinking_loop_exited
+                && self.max_thinking_tokens.is_some_and(|cap| self.thinking_tokens >= cap)
+            {
+                self.pending_thinking_exit = Some(LoopHit::ThinkingBudget { tokens: self.thinking_tokens });
+            } else if self.loop_detect && (!in_thinking || self.thinking_loop_detect) {
+                let in_tool_call = self.is_chat && self.parser.in_tool_call();
+                if let Some(hit) = detect_loop(&self.generated[self.loop_scan_start..], in_thinking, in_tool_call) {
+                    if in_thinking && !self.thinking_loop_exited {
+                        self.pending_thinking_exit = Some(hit);
+                    } else {
+                        eprintln!(
+                            "[loop-detect] lane {}: stopped on {hit:?} at {} generated tokens",
+                            self.lane,
+                            self.generated.len()
+                        );
+                        if self.loop_notice {
+                            self.loop_stopped_notice = Some(hit.notice(false, self.generated.len()));
+                        }
+                        self.finish_reason = "stop";
+                        return false;
+                    }
                 }
             }
         }
@@ -705,6 +831,12 @@ impl ActiveReq {
                 let _ = self.event_tx.send(StreamEvent::Delta { channel: OutputChannel::Text, text: held });
             }
         }
+        if tail_ok {
+            if let Some(notice) = self.loop_stopped_notice.take() {
+                self.log_out(&notice, false);
+                let _ = self.event_tx.send(StreamEvent::Delta { channel: OutputChannel::Text, text: notice });
+            }
+        }
         if self.n_tool_calls > 0 && self.finish_reason == "stop" {
             self.finish_reason = "tool_calls";
         }
@@ -726,7 +858,7 @@ impl ActiveReq {
 /// expected routing: on its lane (next turn extends it) and on its prompt's end snapshot (next
 /// turn restores it, possibly on another lane).
 fn finish_req(
-    engine: &mut Inkling2Engine<HipBackend>,
+    engine: &mut Inkling2Engine<GpuBackend>,
     pc: &mut PrefixCache<SeqSnapshot>,
     lane_demand: &mut [Option<Vec<f32>>],
     req: ActiveReq,
@@ -831,13 +963,13 @@ fn finish_req(
 /// one token. Lanes are independent sequences (own KV caches and short-conv state); the prefix
 /// cache's snapshots are shared by all lanes.
 fn engine_worker_loop(
-    mut engine: Inkling2Engine<HipBackend>,
+    mut engine: Inkling2Engine<GpuBackend>,
     tok: Arc<BpeTokenizer>,
     cmd_rx: Receiver<EngineCommand>,
 ) {
     // The fault report reads the engine through a raw pointer: on this thread only, between
     // engine calls, and `engine` stays in this frame until the thread ends.
-    let engine_ptr: *const Inkling2Engine<HipBackend> = std::ptr::addr_of!(engine);
+    let engine_ptr: *const Inkling2Engine<GpuBackend> = std::ptr::addr_of!(engine);
     FAULT_REPORT.with(|f| *f.borrow_mut() = Some(Box::new(move || unsafe { (*engine_ptr).rescue_state_report() })));
     let n_lanes = engine.num_lanes();
     let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(d);
@@ -846,6 +978,42 @@ fn engine_worker_loop(
         env_usize("SMALLTIDE_PREFIX_SNAPSHOTS", 12),
         env_usize("SMALLTIDE_PREFIX_TOKENS", 65_536),
     );
+    // Optional SSD-backed prefix cache: strictly opt-in (`SMALLTIDE_PREFIX_DISK_DIR`) so default
+    // installations cause zero SSD wear.
+    let mut disk_cache: Option<DiskPrefixStore> = std::env::var("SMALLTIDE_PREFIX_DISK_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off") && s != "0")
+        .and_then(|dir| {
+            let gb: f64 = std::env::var("SMALLTIDE_PREFIX_DISK_GB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(16.0);
+            let max_bytes = (gb.max(0.25) * 1024.0 * 1024.0 * 1024.0) as u64;
+            let min_tokens = env_usize("SMALLTIDE_PREFIX_DISK_MIN_TOKENS", 2048);
+            let mode = std::env::var("SMALLTIDE_PREFIX_DISK_MODE")
+                .map(|v| DiskCacheMode::parse(&v))
+                .unwrap_or(DiskCacheMode::Evict);
+            let layout_tag = engine.snapshot_layout_tag();
+            match DiskPrefixStore::open(std::path::PathBuf::from(&dir), layout_tag, max_bytes, min_tokens, mode) {
+                Ok(store) => {
+                    println!(
+                        "[prefix-disk] enabled at {} (mode={}, budget={:.1} GiB, min_tokens={}, indexed={} snapshots / {:.1} MiB)",
+                        store.dir().display(),
+                        store.mode().as_str(),
+                        max_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        min_tokens,
+                        store.count(),
+                        store.total_bytes() as f64 / (1024.0 * 1024.0),
+                    );
+                    Some(store)
+                }
+                Err(e) => {
+                    eprintln!("[prefix-disk] disabled (could not open {dir:?}): {e}");
+                    None
+                }
+            }
+        });
     // Image input: the vision tower's tensors are located in the checkpoint now and read only
     // while an image is encoded (nothing of it stays in RAM or VRAM).
     let vision: Option<smalltide_model_inkling2::vision::VisionTower> = vision_enabled()
@@ -872,6 +1040,7 @@ fn engine_worker_loop(
     let mut last_prefill_info: Option<(usize, f64, f64)> = None;
     let max_lane_ctx = (0..n_lanes).map(|l| engine.lane_max_seq(l)).max().unwrap_or(0);
     let batch_decode = std::env::var("SMALLTIDE_BATCH_DECODE").map(|v| v != "0").unwrap_or(true);
+    let batch_spec_width: usize = std::env::var("SMALLTIDE_BATCH_SPEC_WIDTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize).clamp(2, 8);
     let fixed_spec_width = std::env::var("SMALLTIDE_SPEC_WIDTH")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -894,7 +1063,7 @@ fn engine_worker_loop(
     let mut spec_pred_ema = 3.0f64;
     let mut spec_obs_ema = 2.0f64;
     let mut spec_draft_ema = 3.0f64;
-    let mut spec_vbase_ema = 16.0f64;
+    let mut spec_verify_cost = crate::spec_cost::VerifyCost::new(12.0, 1.0);
     let batch_spec = std::env::var("SMALLTIDE_BATCH_SPEC").map(|v| v != "0").unwrap_or(true);
     let mut batch_spec_rr: usize = 0;
     // Idle-only elastic KV shrink: when the engine has been completely idle for this many seconds
@@ -948,12 +1117,13 @@ fn engine_worker_loop(
                         if !saved_or_ok {
                             engine.select_lane(l);
                             let coherent = drafter_pos[l] == Some(pos);
-                            let mut slot = pc.take_payload(pos);
-                            let _ = engine.free_snapshots(pc.drain_pool());
+                            let mut slot = take_slot_with_spill(&mut engine, &mut pc, disk_cache.as_mut(), pos);
                             match engine.snapshot_state_opt(pos, &mut slot, coherent) {
                                 Ok(()) => {
                                     let toks = pc.live[l].clone();
-                                    pc.insert_as(l, pos, slot.unwrap(), crate::prefix_cache::SnapKind::Turn);
+                                    let sn = slot.unwrap();
+                                    maybe_save_to_disk(&engine, disk_cache.as_mut(), &toks, SnapKind::Turn, &sn);
+                                    pc.insert_as(l, pos, sn, SnapKind::Turn);
                                     if let Some(ref d) = lane_demand[l] {
                                         pc.set_demand(&toks, d);
                                     }
@@ -1021,6 +1191,35 @@ fn engine_worker_loop(
                         let tot = h + m;
                         if tot == 0 { 100.0 } else { (h as f64 / tot as f64) * 100.0 }
                     };
+                    let disk_json = disk_cache.as_ref().map(|d| {
+                        json!({
+                            "enabled": true,
+                            "mode": d.mode().as_str(),
+                            "snapshots": d.count(),
+                            "disk_mib": d.total_bytes() as f64 / (1024.0 * 1024.0),
+                            "hits": d.stats.hits,
+                            "writes_queued": d.stats.writes_queued,
+                            "writes_skipped_dup": d.stats.writes_skipped_dup,
+                            "evictions": d.stats.evictions,
+                            "session_written_mib": d.bytes_written_session() as f64 / (1024.0 * 1024.0),
+                        })
+                    });
+                    let prefix_json = json!({
+                        "requests": pc.stats.requests,
+                        "extend_hits": pc.stats.extend_hits,
+                        "restore_hits": pc.stats.restore_hits,
+                        "cross_restores": pc.stats.cross_restores,
+                        "evictions": pc.stats.evictions,
+                        "snapshot_tokens": pc.snapshot_tokens(),
+                        "misses": pc.stats.misses,
+                        "reused_tokens": pc.stats.reused_tokens,
+                        "prefilled_tokens": pc.stats.prefilled_tokens,
+                        "snapshots_taken": pc.stats.snapshots_taken,
+                        "snapshot_positions": pc.snapshot_positions(),
+                        "live_tokens": pc.live.iter().map(|l| l.len()).collect::<Vec<_>>(),
+                        "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
+                        "disk": disk_json,
+                    });
                     let stats = json!({
                         "model": SERVED_MODEL_NAME,
                         "rescue_policy": format!("{:?}", engine.tide.scheduler.tide_cfg.rescue_policy),
@@ -1063,21 +1262,7 @@ fn engine_worker_loop(
                         },
                         "rescue": crate::expert_map::rescue_json(&engine.tide.scheduler.rescue_snapshot()),
                         "kv_pool": engine.kv_pool_info().map(|(pages, free, per, _)| json!({"pages": pages, "free": free, "positions_per_page": per})),
-                        "prefix_cache": {
-                            "requests": pc.stats.requests,
-                            "extend_hits": pc.stats.extend_hits,
-                            "restore_hits": pc.stats.restore_hits,
-                            "cross_restores": pc.stats.cross_restores,
-                            "evictions": pc.stats.evictions,
-                            "snapshot_tokens": pc.snapshot_tokens(),
-                            "misses": pc.stats.misses,
-                            "reused_tokens": pc.stats.reused_tokens,
-                            "prefilled_tokens": pc.stats.prefilled_tokens,
-                            "snapshots_taken": pc.stats.snapshots_taken,
-                            "snapshot_positions": pc.snapshot_positions(),
-                            "live_tokens": pc.live.iter().map(|l| l.len()).collect::<Vec<_>>(),
-                            "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
-                        },
+                        "prefix_cache": prefix_json,
                         "drafter": engine.drafter.as_ref().map(|d| d.kind_name()),
                         "kv_max_ctx": max_lane_ctx,
                         "kv_vram_gib": engine.kv_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1221,6 +1406,41 @@ fn engine_worker_loop(
                         } else {
                             (fits[0], PrefixPlan::Reset)
                         };
+                        // Optional SSD prefix cache lookup: if disk holds a strictly longer matching
+                        // prefix than live/RAM, warm it into RAM and restore from it.
+                        if cache_prompt {
+                            let have = PrefixCache::<SeqSnapshot>::plan_reuse(&plan);
+                            if let Some(d_idx) = disk_cache.as_ref().and_then(|d| d.find_best_match(&prompt_ids, have, false)) {
+                                let t_dl = Instant::now();
+                                if let Some(store) = disk_cache.as_mut() {
+                                    match store.load_entry(d_idx) {
+                                        Ok((d_toks, d_kind, d_drafter, d_bytes)) => {
+                                            let d_pos = d_toks.len();
+                                            let d_mib = d_bytes.len() as f64 / (1024.0 * 1024.0);
+                                            let mut slot = take_slot_with_spill(&mut engine, &mut pc, Some(store), d_pos);
+                                            match engine.load_snapshot_from_bytes(d_pos, d_drafter, &d_bytes, &mut slot) {
+                                                Ok(()) => {
+                                                    let snap_idx = pc.insert_tokens_as(d_toks, slot.unwrap(), d_kind);
+                                                    let _ = engine.free_snapshots(pc.drain_pool());
+                                                    plan = PrefixPlan::Restore { snap_idx, pos: d_pos, global: true };
+                                                    eprintln!(
+                                                        "[prefix-disk] loaded {d_pos}-token snapshot from disk in {:.0} ms ({d_mib:.1} MiB)",
+                                                        t_dl.elapsed().as_secs_f64() * 1000.0
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    if let Some(sn) = slot {
+                                                        let _ = engine.free_snapshot(sn);
+                                                    }
+                                                    eprintln!("[prefix-disk] failed loading {d_pos}-token snapshot into pinned RAM: {e}");
+                                                }
+                                            }
+                                        }
+                                        Err(e) => eprintln!("[prefix-disk] read failed: {e}"),
+                                    }
+                                }
+                            }
+                        }
                         // The drafter holds one conversation's state. If another request ran in
                         // between (or two decoded at once), it is out of step with this lane, the
                         // whole request would decode a token at a time, and so would every later
@@ -1269,7 +1489,7 @@ fn engine_worker_loop(
                             };
                         let _ = event_tx.send(StreamEvent::Admitted);
                         if let Some(req) = admit(
-                            &mut engine, &tok, &mut pc, lane, plan, prompt_ids, is_chat, forced_tool,
+                            &mut engine, &tok, &mut pc, disk_cache.as_mut(), lane, plan, prompt_ids, is_chat, forced_tool,
                             single_tool_call, max_tokens, sampling, stop_strings, cache_prompt, learn_routing,
                             drafter_coherent_in, event_tx, &mut last_prefill_tok_s, &mut last_prefill_info,
                             vision.as_ref(), &images, &image_starts,
@@ -1314,11 +1534,17 @@ fn engine_worker_loop(
                 continue;
             };
             let req = active[l].as_mut().unwrap();
+            if !req.parser.in_thinking() {
+                // Model already exited thinking on a subsequent token accepted in the same spec batch.
+                continue;
+            }
+            // Close thinking and open the next model message without forcing `<|content_text|>` so
+            // agentic turns can emit a tool call directly; if the model tries to re-enter thinking
+            // on the very next token, redirect it to `<|content_text|>`.
             let bridge = [
                 req.next_tok,
                 chat_format::TOK_END_MESSAGE,
                 chat_format::TOK_MESSAGE_MODEL,
-                chat_format::TOK_CONTENT_TEXT,
             ];
             let end_pos = req.pos + bridge.len();
             eprintln!(
@@ -1327,7 +1553,8 @@ fn engine_worker_loop(
             );
             req.thinking_loop_exited = true;
             req.loop_scan_start = req.generated.len();
-            req.sampling.repetition_penalty = req.sampling.repetition_penalty.max(1.12);
+            // Do NOT force repetition_penalty > 1.0 here: penalizing tokens seen during thinking
+            // (like `"`, `:`, `,`, `}`, `args`, variable names) corrupts JSON tool calls and code.
             drafter_pos[l] = None;
             let ok_kv = end_pos < engine.lane_max_seq(l)
                 && matches!(engine.kv_reserve(l, end_pos), Ok(true));
@@ -1342,6 +1569,20 @@ fn engine_worker_loop(
                         done = true;
                         break;
                     }
+                    // Emit the client-visible notice right after TOK_END_MESSAGE flushes the last
+                    // thinking bytes, still on the Thinking channel so it never breaks answer/tool JSON.
+                    if ctl == chat_format::TOK_END_MESSAGE && req.loop_notice {
+                        let notice = hit.notice(true, req.generated.len());
+                        req.log_out(&notice, true);
+                        if req
+                            .event_tx
+                            .send(StreamEvent::Delta { channel: OutputChannel::Thinking, text: notice })
+                            .is_err()
+                        {
+                            done = true;
+                            break;
+                        }
+                    }
                 }
             }
             if !done {
@@ -1355,7 +1596,11 @@ fn engine_worker_loop(
                     req.pos = end_pos;
                     match engine.sample_next_token(&req.sampling, &req.generated) {
                         Ok(t) => {
-                            req.next_tok = t;
+                            req.next_tok = if t == chat_format::TOK_CONTENT_THINKING {
+                                chat_format::TOK_CONTENT_TEXT
+                            } else {
+                                t
+                            };
                             if !req.accept(&tok, engine.lane_max_seq(l)) {
                                 done = true;
                             }
@@ -1431,7 +1676,12 @@ fn engine_worker_loop(
                     drafter_pos[l] == Some(r.pos) && r.pos + 2 <= engine.lane_max_seq(l)
                 })
                 .collect();
-            let max_w_cap = fixed_spec_width.unwrap_or(8).min(8);
+            // Rows per stream in a shared pass. The pass is dominated by what does not depend on
+            // the rows (with 8 streams nearly every expert of a layer is read whatever the
+            // widths), but later drafts are accepted less often and every row costs projection
+            // and attention time: measured at 8 streams on an RTX PRO 6000, widths 2 / 3 / 4 / 5 /
+            // 6 / 8 gave 272 / 311 / 328 / 315 / 319 / 277 tok/s (`SMALLTIDE_BATCH_SPEC_WIDTH`).
+            let max_w_cap = fixed_spec_width.unwrap_or(batch_spec_width).min(8);
             let mut rr = batch_spec_rr % spec_indices.len().max(1);
             batch_spec_rr = batch_spec_rr.wrapping_add(1);
             while budget > 0 {
@@ -1747,7 +1997,7 @@ fn engine_worker_loop(
                                 for w in 2..=max_w {
                                     surv *= probs[w - 2];
                                     exp_toks += surv;
-                                    let cost = spec_draft_ema + spec_vbase_ema + 2.3 * (w - 1) as f64;
+                                    let cost = spec_draft_ema + spec_verify_cost.ms(w - 1);
                                     let rate = exp_toks / cost;
                                     if rate > best_rate {
                                         best_rate = rate;
@@ -1798,7 +2048,7 @@ fn engine_worker_loop(
                                     } else {
                                         let dt_v = tv.elapsed().as_secs_f64() * 1000.0;
                                         req.t_steps = (req.t_steps.0 + 1, req.t_steps.1 + dt_d, req.t_steps.2 + dt_v);
-                                        spec_vbase_ema = 0.85 * spec_vbase_ema + 0.15 * (dt_v - 2.3 * n as f64).clamp(10.0, 30.0);
+                                        spec_verify_cost.observe(n, dt_v);
                                         let eval_n = (c + 1).min(n);
                                         let pred_sum: f64 = (0..eval_n)
                                             .map(|k| 1.0 / (1.0 + (-(draft_props[k].margin as f64)).exp()))
@@ -1878,13 +2128,56 @@ fn engine_worker_loop(
     }
 }
 
+/// Evicts RAM snapshots needed to fit `pos` tokens, optionally spilling evicted snapshots to the
+/// disk cache before recycling one buffer and freeing any extras.
+fn take_slot_with_spill<B: ComputeBackend>(
+    engine: &mut Inkling2Engine<B>,
+    pc: &mut PrefixCache<SeqSnapshot>,
+    mut disk: Option<&mut DiskPrefixStore>,
+    pos: usize,
+) -> Option<SeqSnapshot> {
+    let mut evicted = pc.evict_for(pos);
+    if let Some(store) = disk.as_deref_mut() {
+        for (ev_toks, ev_kind, ev_sn) in &evicted {
+            if store.should_save_on_evict(ev_toks.len()) && !store.has_prefix(ev_toks) {
+                if let Ok(bytes) = engine.snapshot_copy_bytes(ev_sn) {
+                    store.queue_save(ev_toks.clone(), *ev_kind, ev_sn.drafter_valid, bytes);
+                }
+            }
+        }
+    }
+    let recycle = evicted.pop().map(|(_, _, sn)| sn);
+    let mut extras: Vec<SeqSnapshot> = evicted.into_iter().map(|(_, _, sn)| sn).collect();
+    extras.extend(pc.drain_pool());
+    let _ = engine.free_snapshots(extras);
+    recycle
+}
+
+/// Optionally queues a freshly captured RAM snapshot for background disk persistence (no-op when
+/// disk cache is disabled, below `min_tokens`, filtered by mode, or already present on disk).
+fn maybe_save_to_disk<B: ComputeBackend>(
+    engine: &Inkling2Engine<B>,
+    disk: Option<&mut DiskPrefixStore>,
+    tokens: &[u32],
+    kind: SnapKind,
+    sn: &SeqSnapshot,
+) {
+    let Some(store) = disk else { return };
+    if store.should_save_on_capture(kind, tokens.len()) && !store.has_prefix(tokens) {
+        if let Ok(bytes) = engine.snapshot_copy_bytes(sn) {
+            store.queue_save(tokens.to_vec(), kind, sn.drafter_valid, bytes);
+        }
+    }
+}
+
 /// Prefills a request's prompt on `lane` (reusing the prefix cache per `plan`) and samples its
 /// first token. `None` if it failed (the error was sent to the client).
 #[allow(clippy::too_many_arguments)]
 fn admit(
-    engine: &mut Inkling2Engine<HipBackend>,
+    engine: &mut Inkling2Engine<GpuBackend>,
     tok: &BpeTokenizer,
     pc: &mut PrefixCache<SeqSnapshot>,
+    mut disk_cache: Option<&mut DiskPrefixStore>,
     lane: usize,
     plan: PrefixPlan,
     prompt_ids: Vec<u32>,
@@ -2032,18 +2325,19 @@ fn admit(
         }
         if cache_prompt && points.contains(&a) && !pc.has_snapshot_of(&prompt_ids[..a]) {
             let t_snap = Instant::now();
-            let mut slot = pc.take_payload(a);
-            let _ = engine.free_snapshots(pc.drain_pool());
+            let mut slot = take_slot_with_spill(engine, pc, disk_cache.as_deref_mut(), a);
             match engine.snapshot_state_opt(a, &mut slot, drafter_coherent) {
                 Ok(()) => {
                     let kind = if Some(a) == shared_point {
-                        crate::prefix_cache::SnapKind::Shared
+                        SnapKind::Shared
                     } else if Some(a) == anchor_point {
-                        crate::prefix_cache::SnapKind::Anchor
+                        SnapKind::Anchor
                     } else {
-                        crate::prefix_cache::SnapKind::Turn
+                        SnapKind::Turn
                     };
-                    pc.insert_as(lane, a, slot.unwrap(), kind);
+                    let sn = slot.unwrap();
+                    maybe_save_to_disk(engine, disk_cache.as_deref_mut(), &prompt_ids[..a], kind, &sn);
+                    pc.insert_as(lane, a, sn, kind);
                     let _ = engine.free_snapshots(pc.drain_pool());
                     snap_cnt += 1;
                 }
@@ -2130,9 +2424,14 @@ fn admit(
             (t.stage1_sync_rescues, t.stage1_skipped_tail_misses, t.rescue_disk_reads)
         },
         loop_detect: loop_detect_enabled(),
+        thinking_loop_detect: thinking_loop_detect_enabled(),
+        loop_notice: loop_notice_enabled(),
         loop_scan_start: 0,
+        thinking_tokens: 0,
+        max_thinking_tokens: max_thinking_tokens(),
         thinking_loop_exited: false,
         pending_thinking_exit: None,
+        loop_stopped_notice: None,
     })
 }
 
@@ -2379,7 +2678,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             let sampling = SamplingParams {
                 temperature: req.temperature.unwrap_or(0.6),
                 top_p: req.top_p.unwrap_or(0.95),
-                top_k: req.top_k.unwrap_or(40),
+                top_k: request_top_k(req.top_k),
                 repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
@@ -2665,7 +2964,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             let sampling = SamplingParams {
                 temperature: req.temperature.unwrap_or(0.6),
                 top_p: req.top_p.unwrap_or(0.95),
-                top_k: req.top_k.unwrap_or(40),
+                top_k: request_top_k(req.top_k),
                 repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
@@ -2877,7 +3176,14 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
 
 #[cfg(test)]
 mod loop_detect_tests {
-    use super::{detect_loop, LoopHit};
+    use super::{detect_loop, request_top_k, LoopHit};
+
+    #[test]
+    fn top_k_zero_means_no_limit() {
+        assert_eq!(request_top_k(None), 40);
+        assert_eq!(request_top_k(Some(0)), usize::MAX);
+        assert_eq!(request_top_k(Some(64)), 64);
+    }
 
     #[test]
     fn catches_single_token_and_short_phrase_loops() {
@@ -2921,22 +3227,100 @@ mod loop_detect_tests {
         // Align length to a multiple of 16 (>= 512) where fuzzy check runs.
         let n = (seq.len() / 16) * 16;
         let hit = detect_loop(&seq[..n], true, false);
-        assert!(matches!(hit, Some(LoopHit::Fuzzy { pct }) if pct >= 60), "got {hit:?}");
+        assert!(matches!(hit, Some(LoopHit::Fuzzy { pct, .. }) if pct >= 50), "got {hit:?}");
         // Inside ToolJson, fuzzy check is disabled so repetitive HTML/code edits aren't cut off.
         assert_eq!(detect_loop(&seq[..n], false, true), None);
 
-        // A 2-copy before/after diff (e.g. old_text + new_text of 260 tokens) must NOT trigger fuzzy.
-        let mut diff: Vec<u32> = (2000..2260).collect();
-        let mut after = diff.clone();
-        after[130] = 99_999;
-        diff.extend_from_slice(&after);
-        let dn = (diff.len() / 16) * 16;
-        assert_eq!(detect_loop(&diff[..dn], false, false), None);
-        assert_eq!(detect_loop(&diff[..dn], true, false), None);
+        // A 2-copy before/after diff (e.g. old_text + new_text of 260 or 600 tokens) must NOT trigger fuzzy.
+        for len in [260u32, 600u32] {
+            let mut diff: Vec<u32> = (2000..2000 + len).collect();
+            let mut after = diff.clone();
+            after[(len / 2) as usize] = 99_999;
+            diff.extend_from_slice(&after);
+            let dn = (diff.len() / 32) * 32;
+            assert_eq!(detect_loop(&diff[..dn], false, false), None);
+            assert_eq!(detect_loop(&diff[..dn], true, false), None);
+        }
 
         // Distinct non-repeating tokens must never trigger.
-        let normal: Vec<u32> = (0..1024).collect();
+        let normal: Vec<u32> = (0..2048).collect();
         assert_eq!(detect_loop(&normal, true, false), None);
         assert_eq!(detect_loop(&normal, false, false), None);
+    }
+
+    #[test]
+    fn catches_long_period_and_paraphrased_thinking_loops() {
+        // 1. Exact long-period thinking loop (600 tokens x 3).
+        let long_block: Vec<u32> = (10_000..10_600).collect();
+        let mut exact_long = vec![1, 2, 3];
+        exact_long.extend_from_slice(&long_block);
+        exact_long.extend_from_slice(&long_block);
+        assert_eq!(detect_loop(&exact_long, true, false), None); // 2 copies: not yet
+        exact_long.extend_from_slice(&long_block);
+        assert_eq!(detect_loop(&exact_long, true, false), Some(LoopHit::Exact { period: 600, repeats: 3 }));
+
+        // 2. Long-period fuzzy thinking loop (520 tokens, mutated every pass; previously missed by 768-tok prior).
+        let base520: Vec<u32> = (20_000..20_520).collect();
+        let mut fuzzy_long = Vec::new();
+        for rep in 0..4u32 {
+            let mut p = base520.clone();
+            for j in (0..p.len()).step_by(40) {
+                p[j] = 80_000 + rep * 100 + j as u32;
+            }
+            fuzzy_long.extend_from_slice(&p);
+        }
+        let n_long = (fuzzy_long.len() / 32) * 32;
+        let hit_long = detect_loop(&fuzzy_long[..n_long], true, false);
+        assert!(matches!(hit_long, Some(LoopHit::Fuzzy { .. })), "got {hit_long:?}");
+
+        // 3. Heavily paraphrased thinking spiral (5+ passes): mutate 1 token every 14 tokens each
+        // pass so 8-grams drop below 55% (~43%), while 6-grams (~57%) catch the 5th+ pass.
+        let core: Vec<u32> = (30_000..30_352).collect();
+        let mut para = Vec::new();
+        for rep in 0..6u32 {
+            let mut p = core.clone();
+            for j in (0..p.len()).step_by(14) {
+                p[j] = 120_000 + rep * 1000 + j as u32;
+            }
+            para.extend_from_slice(&p);
+        }
+        let n_para = (para.len() / 32) * 32;
+        let hit_para = detect_loop(&para[..n_para], true, false);
+        assert!(
+            matches!(hit_para, Some(LoopHit::Fuzzy { ngram: 6, min_prior: 4, .. })),
+            "expected 6-gram fuzzy hit, got {hit_para:?}"
+        );
+        // Outside thinking, the 6-gram spiral detector must NOT fire on paraphrased text.
+        assert_eq!(detect_loop(&para[..n_para], false, false), None);
+
+        // 4. Legitimate long structured thinking with repetitive code boilerplate (e.g. Three.js
+        // `new THREE.Vector2(r, y), // comment` LatheGeometry arrays revised twice) must NOT fire.
+        let mut code_plan = Vec::new();
+        let prefix7 = [700u32, 701, 702, 703, 704, 705, 706]; // e.g. "\n  new THREE.Vector2("
+        let suffix4 = [710u32, 711, 712, 713]; // e.g. "), // "
+        for revision in 0..2u32 {
+            // 40 distinct geometry lines per revision + prose between revisions.
+            for k in 0..120u32 {
+                code_plan.push(40_000 + revision * 10_000 + k);
+            }
+            for row in 0..40u32 {
+                code_plan.extend_from_slice(&prefix7);
+                code_plan.push(50_000 + revision * 1000 + row * 2);
+                code_plan.push(708); // ", "
+                code_plan.push(50_001 + revision * 1000 + row * 2);
+                code_plan.extend_from_slice(&suffix4);
+                code_plan.push(60_000 + row); // short comment token
+                code_plan.push(61_000 + revision * 100 + row);
+            }
+        }
+        for len in (512..=code_plan.len()).step_by(16) {
+            assert_eq!(detect_loop(&code_plan[..len], true, false), None, "false positive at len={len}");
+        }
+
+        // 5. User-facing loop notices clearly distinguish thinking exit vs generation stop.
+        let n_think = LoopHit::Fuzzy { pct: 58, ngram: 8, min_prior: 2 }.notice(true, 8753);
+        assert!(n_think.contains("[SmallTide:") && n_think.contains("exiting thinking"), "got {n_think}");
+        let n_stop = LoopHit::Exact { period: 120, repeats: 3 }.notice(false, 2000);
+        assert!(n_stop.contains("[SmallTide:") && n_stop.contains("generation stopped"), "got {n_stop}");
     }
 }
