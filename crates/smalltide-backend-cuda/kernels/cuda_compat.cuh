@@ -416,6 +416,10 @@ __device__ __forceinline__ void st_cp_async16(void* smem_dst, const void* src) {
     uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src) : "memory");
 }
+__device__ __forceinline__ void st_cp_async16_z(void* smem_dst, const void* src, uint32_t src_bytes) {
+    uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(d), "l"(src), "r"(src_bytes) : "memory");
+}
 __device__ __forceinline__ void st_cp_async4(void* smem_dst, const void* src) {
     uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(d), "l"(src) : "memory");
