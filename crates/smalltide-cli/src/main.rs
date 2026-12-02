@@ -1,3 +1,4 @@
+mod auto_profile;
 mod chat_format;
 mod expert_map;
 mod gpu;
@@ -88,6 +89,7 @@ fn main() {
     }
     match args.get(1).map(String::as_str) {
         Some("probe") => run_probe(),
+        Some("auto-profile") => auto_profile::run_auto_profile(&args[2..]),
         Some("vision-check") => run_vision_check(&args[2..]),
         Some("vram-probe") => run_vram_probe(),
         Some("bench-gpu") => run_bench_gpu(),
@@ -176,7 +178,8 @@ fn main() {
         _ => {
             println!("SmallTide CLI");
             println!("Commands:");
-            println!("  probe                         Probe AMD HIP GPU + Stage 1 H2D DMA microbenchmark");
+            println!("  probe                         Probe GPU (CUDA / HIP) + H2D DMA microbenchmark");
+            println!("  auto-profile [--out .env]     Detect GPU, free VRAM & RAM and generate an optimal .env");
             println!("  bench-gpu                     Verify GPU kernels vs CPU + benchmark BW / hipGraph / overlap");
             println!("  bench-nvme                    Run Stage 2 Win32 NO_BUFFERING random expert read benchmark");
             println!("  pack <in.safetensors> <out.stide>  Pack 3,072 experts into 4KB-aligned .stide store");

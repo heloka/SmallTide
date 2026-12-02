@@ -1,0 +1,603 @@
+//! Hardware-aware `.env` profile generator for Inkling-2-Mini (`smalltide-cli auto-profile`).
+//!
+//! Probes the active GPU (NVIDIA CUDA or AMD HIP), total & remaining resident VRAM (via DXGI
+//! WDDM budget on Windows or runtime/sysfs free VRAM on Linux — automatically distinguishing
+//! headless vs monitor-attached GPUs), and available host RAM, then emits an optimal `.env`.
+
+use crate::gpu::GpuBackend;
+use smalltide_core::ComputeBackend;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Cuda,
+    Hip,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Hip => "hip",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareSpec {
+    pub backend: BackendKind,
+    pub gpu_name: String,
+    pub total_vram_bytes: u64,
+    pub usable_vram_bytes: u64,
+    pub total_ram_bytes: u64,
+    pub avail_ram_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct InklingProfile {
+    pub tier_label: &'static str,
+    pub backend: BackendKind,
+    pub model_dir: String,
+    pub loop_detect: bool,
+    pub max_ctx: usize,
+    pub kv_initial_tokens: usize,
+    pub kv_fmt: &'static str,
+    pub dense_fmt: &'static str,
+    pub lanes: usize,
+    pub ram_gb: usize,
+    pub prefill_chunk: usize,
+    pub attn_vtiles: &'static str,
+    pub attn_vtiles_max: Option<usize>,
+    pub prefix_snapshots: usize,
+    pub prefix_tokens: usize,
+    pub rescue_threshold: &'static str,
+    pub rescue_threshold_core: &'static str,
+    pub rescue_auto_min: &'static str,
+    pub rescue_budgets: (usize, usize, usize),
+    pub swap_hysteresis: Option<&'static str>,
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Reads `(total_ram_bytes, available_ram_bytes)` from the OS without external crates.
+pub fn query_system_ram() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 && st.ull_total_phys > 0 {
+            return (st.ull_total_phys, st.ull_avail_phys);
+        }
+        (32 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut total = 0u64;
+        let mut avail = 0u64;
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        total = kb * 1024;
+                    }
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        avail = kb * 1024;
+                    }
+                }
+            }
+        }
+        if total == 0 {
+            total = 32 * 1024 * 1024 * 1024;
+        }
+        if avail == 0 {
+            avail = total / 2;
+        }
+        (total, avail)
+    }
+}
+
+/// Probes the active GPU and host memory to build a `HardwareSpec`.
+pub fn probe_hardware() -> smalltide_core::Result<HardwareSpec> {
+    let gpu = GpuBackend::new_auto()?;
+    let backend = match &gpu {
+        GpuBackend::Cuda(_) => BackendKind::Cuda,
+        GpuBackend::Hip(_) => BackendKind::Hip,
+    };
+    let info = gpu.device_info()?;
+    let total_vram_bytes = info.total_vram_bytes as u64;
+    let usable_vram_bytes = gpu
+        .resident_vram_info()
+        .map(|(used, cap)| cap.saturating_sub(used))
+        .unwrap_or(info.free_vram_bytes as u64)
+        .min(total_vram_bytes);
+    let (total_ram_bytes, avail_ram_bytes) = query_system_ram();
+    Ok(HardwareSpec {
+        backend,
+        gpu_name: info.device_name,
+        total_vram_bytes,
+        usable_vram_bytes,
+        total_ram_bytes,
+        avail_ram_bytes,
+    })
+}
+
+fn safe_ram_gb(avail_ram_gib: f64, reserve_gib: f64, min_gb: usize, max_gb: usize) -> usize {
+    let budget = (avail_ram_gib - reserve_gib).floor();
+    if budget <= min_gb as f64 {
+        min_gb
+    } else {
+        (budget as usize).min(max_gb)
+    }
+}
+
+/// Pure profile planner: maps detected GPU/VRAM/RAM to the best Inkling-2-Mini settings.
+pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -> InklingProfile {
+    let usable_gib = hw.usable_vram_bytes as f64 / GIB;
+    let avail_ram_gib = hw.avail_ram_bytes as f64 / GIB;
+    let is_cuda = hw.backend == BackendKind::Cuda;
+    let loop_detect = stock || !model_dir.to_ascii_lowercase().contains("noloop");
+
+    if usable_gib >= 40.0 {
+        let max_ctx = if usable_gib >= 64.0 { 524_288 } else { 262_144 };
+        let lanes = if usable_gib >= 64.0 { 8 } else { 4 };
+        InklingProfile {
+            tier_label: "48-96 GB workstation (100% resident, BF16 dense, upfront FP8 KV)",
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx,
+            kv_initial_tokens: max_ctx,
+            kv_fmt: "fp8",
+            dense_fmt: "bf16",
+            lanes,
+            ram_gb: safe_ram_gb(avail_ram_gib, 6.0, 2, 4),
+            prefill_chunk: if is_cuda { 6144 } else { 1024 },
+            attn_vtiles: "all",
+            attn_vtiles_max: Some(max_ctx),
+            prefix_snapshots: if avail_ram_gib < 16.0 { 2 } else { 4 },
+            prefix_tokens: max_ctx.min(262_144),
+            rescue_threshold: "0.10",
+            rescue_threshold_core: "0.10",
+            rescue_auto_min: "0.10",
+            rescue_budgets: (25, 24, 30),
+            swap_hysteresis: None,
+        }
+    } else if usable_gib >= 25.0 {
+        let prefill_chunk = if is_cuda {
+            if usable_gib >= 29.0 { 4096 } else { 2048 }
+        } else {
+            1024
+        };
+        InklingProfile {
+            tier_label: "32 GB class (100% resident, BF16 dense, elastic 64K->256K FP8 KV)",
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx: 262_144,
+            kv_initial_tokens: 65_536,
+            kv_fmt: "fp8",
+            dense_fmt: "bf16",
+            lanes: 4,
+            ram_gb: safe_ram_gb(avail_ram_gib, 6.0, 2, 6),
+            prefill_chunk,
+            attn_vtiles: "all",
+            attn_vtiles_max: Some(131_072),
+            prefix_snapshots: if avail_ram_gib < 16.0 { 2 } else { 4 },
+            prefix_tokens: 131_072,
+            rescue_threshold: "0.08",
+            rescue_threshold_core: "0.07",
+            rescue_auto_min: "0.09",
+            rescue_budgets: (25, 24, 30),
+            swap_hysteresis: None,
+        }
+    } else if usable_gib >= 18.5 {
+        let dense_fmt = if usable_gib >= 21.5 { "bf16" } else { "fp8" };
+        InklingProfile {
+            tier_label: if dense_fmt == "bf16" {
+                "24 GB headless class (~100% resident, BF16 dense, elastic 32K->192K FP8 KV)"
+            } else {
+                "24 GB display class (~98-100% resident, FP8 dense, elastic 32K->192K FP8 KV)"
+            },
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx: 196_608,
+            kv_initial_tokens: 32_768,
+            kv_fmt: "fp8",
+            dense_fmt,
+            lanes: 4,
+            ram_gb: safe_ram_gb(avail_ram_gib, 6.0, 2, 10),
+            prefill_chunk: 1024,
+            attn_vtiles: "local",
+            attn_vtiles_max: None,
+            prefix_snapshots: if avail_ram_gib < 14.0 { 2 } else { 4 },
+            prefix_tokens: 196_608,
+            rescue_threshold: "0.07",
+            rescue_threshold_core: "0.07",
+            rescue_auto_min: "0.09",
+            rescue_budgets: (25, 24, 30),
+            swap_hysteresis: None,
+        }
+    } else if usable_gib >= 13.7 {
+        let prefill_chunk = if !is_cuda && usable_gib >= 14.3 { 1024 } else { 512 };
+        InklingProfile {
+            tier_label: "16 GB headless class (TideLM adaptive residency, FP8 dense, elastic 32K->192K k8v4 KV)",
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx: 196_608,
+            kv_initial_tokens: 32_768,
+            kv_fmt: "k8v4",
+            dense_fmt: "fp8",
+            lanes: 4,
+            ram_gb: safe_ram_gb(avail_ram_gib, 5.0, 2, 12),
+            prefill_chunk,
+            attn_vtiles: "local",
+            attn_vtiles_max: None,
+            prefix_snapshots: if avail_ram_gib < 14.0 { 2 } else { 4 },
+            prefix_tokens: 196_608,
+            rescue_threshold: "0.07",
+            rescue_threshold_core: "0.07",
+            rescue_auto_min: "0.09",
+            rescue_budgets: (25, 24, 30),
+            swap_hysteresis: None,
+        }
+    } else {
+        let max_ctx = if usable_gib >= 11.5 { 131_072 } else { 65_536 };
+        let kv_initial = if usable_gib >= 11.5 { 32_768 } else { 16_384 };
+        let lanes = if usable_gib >= 12.5 { 4 } else { 2 };
+        InklingProfile {
+            tier_label: if usable_gib >= 11.5 {
+                "16 GB display-attached class (TideLM adaptive residency, FP8 dense, elastic 32K->128K k8v4 KV)"
+            } else {
+                "12 GB / constrained VRAM class (TideLM adaptive residency, FP8 dense, elastic 16K->64K k8v4 KV)"
+            },
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx,
+            kv_initial_tokens: kv_initial,
+            kv_fmt: "k8v4",
+            dense_fmt: "fp8",
+            lanes,
+            ram_gb: safe_ram_gb(avail_ram_gib, 5.0, 2, 12),
+            prefill_chunk: 512,
+            attn_vtiles: "local",
+            attn_vtiles_max: None,
+            prefix_snapshots: if avail_ram_gib < 14.0 { 2 } else { 4 },
+            prefix_tokens: max_ctx,
+            rescue_threshold: "0.10",
+            rescue_threshold_core: "0.08",
+            rescue_auto_min: "0.10",
+            rescue_budgets: (18, 18, 22),
+            swap_hysteresis: Some("1.05"),
+        }
+    }
+}
+
+pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
+    let mut s = String::with_capacity(2048);
+    let _ = writeln!(s, "# SmallTide auto-generated configuration for Inkling-2-Mini");
+    let _ = writeln!(s, "# Detected GPU  : {} ({})", hw.gpu_name, p.backend.as_str());
+    let _ = writeln!(
+        s,
+        "# Detected VRAM : {:.2} GiB usable / {:.2} GiB total",
+        hw.usable_vram_bytes as f64 / GIB,
+        hw.total_vram_bytes as f64 / GIB
+    );
+    let _ = writeln!(
+        s,
+        "# Detected RAM  : {:.1} GiB available / {:.1} GiB total",
+        hw.avail_ram_bytes as f64 / GIB,
+        hw.total_ram_bytes as f64 / GIB
+    );
+    let _ = writeln!(s, "# Profile tier  : {}", p.tier_label);
+    let _ = writeln!(s, "# Re-run `smalltide-cli auto-profile --force` anytime to regenerate.");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Backend ----------------------------------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_BACKEND={}", p.backend.as_str());
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Model & context --------------------------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_MODEL_DIR={}", p.model_dir);
+    let _ = writeln!(s, "SMALLTIDE_MAX_CTX={}", p.max_ctx);
+    let _ = writeln!(s, "SMALLTIDE_MAX_TOKENS={}", p.max_ctx);
+    let _ = writeln!(s, "SMALLTIDE_KV_TOKENS={}", p.max_ctx);
+    let _ = writeln!(s, "SMALLTIDE_KV_INITIAL_TOKENS={}", p.kv_initial_tokens);
+    let _ = writeln!(s, "SMALLTIDE_KV_FMT={}", p.kv_fmt);
+    let _ = writeln!(s, "SMALLTIDE_DENSE_FMT={}", p.dense_fmt);
+    let _ = writeln!(s, "SMALLTIDE_LANES={}", p.lanes);
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Expert residency (TideLM) ----------------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_NVFP4_SLOTS=auto");
+    let _ = writeln!(s, "SMALLTIDE_MXFP8_SLOTS=auto");
+    let _ = writeln!(s, "SMALLTIDE_MXFP8_HOST=off");
+    let _ = writeln!(s, "SMALLTIDE_POOL_BUDGET=resident");
+    let _ = writeln!(s, "SMALLTIDE_RESIDENT_MARGIN_MB=768");
+    let _ = writeln!(s, "SMALLTIDE_RESIDENT_TAIL_MB=512");
+    let _ = writeln!(s, "SMALLTIDE_RAM_GB={}", p.ram_gb);
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Inline miss rescue & swap tuning ---------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_THRESHOLD={}", p.rescue_threshold);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_THRESHOLD_CORE={}", p.rescue_threshold_core);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_MUST_THRESHOLD=0.25");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_WAIT=spin");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_AUTO_GATE=1");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_AUTO_MIN={}", p.rescue_auto_min);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_BUDGET_PRELUDE={}", p.rescue_budgets.0);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_BUDGET_CORE={}", p.rescue_budgets.1);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_BUDGET_CODA={}", p.rescue_budgets.2);
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_RING_MXFP8=8");
+    let _ = writeln!(s, "SMALLTIDE_RESCUE_RING_NVFP4=8");
+    if let Some(hyst) = p.swap_hysteresis {
+        let _ = writeln!(s, "SMALLTIDE_SWAP_HYSTERESIS={hyst}");
+        let _ = writeln!(s, "SMALLTIDE_SPEC_ROW_DECAY=0");
+        let _ = writeln!(s, "SMALLTIDE_ASYNC_PER_TOKEN=0");
+        let _ = writeln!(s, "SMALLTIDE_PERIODIC_REBALANCE_SWAPS=0");
+    }
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Prefill ----------------------------------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_PREFILL=batched");
+    let _ = writeln!(s, "SMALLTIDE_PREFILL_CHUNK={}", p.prefill_chunk);
+    let _ = writeln!(s, "SMALLTIDE_ATTN_VTILES={}", p.attn_vtiles);
+    if let Some(v_max) = p.attn_vtiles_max {
+        let _ = writeln!(s, "SMALLTIDE_ATTN_VTILES_MAX={v_max}");
+    }
+    let _ = writeln!(s, "SMALLTIDE_MOE_NATIVE=0");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Speculative decoding & prefix cache ------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_SPEC=1");
+    let _ = writeln!(s, "SMALLTIDE_DRAFTER=auto");
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_SNAPSHOTS={}", p.prefix_snapshots);
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_TOKENS={}", p.prefix_tokens);
+    let _ = writeln!(s);
+    let _ = writeln!(s, "# --- Server -----------------------------------------------------------------------------------");
+    let _ = writeln!(s, "SMALLTIDE_HOST=0.0.0.0");
+    let _ = writeln!(s, "SMALLTIDE_PORT=8000");
+    let _ = writeln!(s, "SMALLTIDE_LOOP_DETECT={}", if p.loop_detect { 1 } else { 0 });
+    s
+}
+
+pub fn run_auto_profile(args: &[String]) {
+    let mut out_path = PathBuf::from(".env");
+    let mut force = false;
+    let mut dry_run = false;
+    let mut stock = false;
+    let mut model_dir: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: --out requires a file path");
+                    std::process::exit(2);
+                };
+                out_path = PathBuf::from(p);
+            }
+            "--force" | "-f" => force = true,
+            "--dry-run" => dry_run = true,
+            "--stock" => stock = true,
+            "--model-dir" => {
+                i += 1;
+                let Some(d) = args.get(i) else {
+                    eprintln!("error: --model-dir requires a path");
+                    std::process::exit(2);
+                };
+                model_dir = Some(d.clone());
+            }
+            "--help" | "-h" => {
+                println!("Usage: smalltide-cli auto-profile [--out <path>] [--force] [--dry-run] [--stock] [--model-dir <dir>]");
+                println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini.");
+                return;
+            }
+            other => {
+                eprintln!("error: unknown option {other:?} for auto-profile");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let hw = match probe_hardware() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[auto-profile] GPU probe failed: {e}");
+            eprintln!("SmallTide requires a supported 16 GB+ NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO) or AMD Radeon RDNA 4 GPU.");
+            std::process::exit(1);
+        }
+    };
+
+    let usable_gib = hw.usable_vram_bytes as f64 / GIB;
+    if usable_gib < 10.0 {
+        eprintln!(
+            "[auto-profile] WARNING: only {:.2} GiB of usable resident VRAM detected on {} ({:.2} GiB total). Inkling-2-Mini requires ~12-16 GB+ VRAM.",
+            usable_gib,
+            hw.gpu_name,
+            hw.total_vram_bytes as f64 / GIB
+        );
+    }
+
+    let resolved_model_dir = model_dir.unwrap_or_else(|| {
+        if stock {
+            "models/Inkling-2-Mini".to_string()
+        } else {
+            "models/Inkling-2-Mini-Unbound-noloop".to_string()
+        }
+    });
+
+    let profile = plan_inkling_profile(&hw, resolved_model_dir, stock);
+    let content = render_dotenv(&hw, &profile);
+
+    println!(
+        "[auto-profile] GPU: {} ({}) | VRAM: {:.2} GiB usable / {:.2} GiB total | RAM: {:.1} GiB avail / {:.1} GiB total",
+        hw.gpu_name,
+        profile.backend.as_str(),
+        hw.usable_vram_bytes as f64 / GIB,
+        hw.total_vram_bytes as f64 / GIB,
+        hw.avail_ram_bytes as f64 / GIB,
+        hw.total_ram_bytes as f64 / GIB,
+    );
+    println!("[auto-profile] Selected tier: {}", profile.tier_label);
+
+    if dry_run {
+        println!();
+        print!("{content}");
+        return;
+    }
+
+    if Path::new(&out_path).exists() && !force {
+        println!(
+            "[auto-profile] Keeping existing {} (pass --force to overwrite)",
+            out_path.display()
+        );
+        return;
+    }
+
+    if let Err(e) = std::fs::write(&out_path, &content) {
+        eprintln!("[auto-profile] failed to write {}: {e}", out_path.display());
+        std::process::exit(1);
+    }
+    println!("[auto-profile] Wrote {}", out_path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gb(n: f64) -> u64 {
+        (n * GIB) as u64
+    }
+
+    #[test]
+    fn plans_expected_tiers_across_gpus_and_ram() {
+        let model = "models/Inkling-2-Mini-Unbound-noloop".to_string();
+
+        // 96 GB RTX PRO 6000
+        let p96 = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX PRO 6000".into(),
+                total_vram_bytes: gb(96.0),
+                usable_vram_bytes: gb(90.0),
+                total_ram_bytes: gb(64.0),
+                avail_ram_bytes: gb(48.0),
+            },
+            model.clone(),
+            false,
+        );
+        assert_eq!(p96.dense_fmt, "bf16");
+        assert_eq!(p96.kv_fmt, "fp8");
+        assert_eq!(p96.max_ctx, 524_288);
+        assert_eq!(p96.kv_initial_tokens, 524_288);
+        assert_eq!(p96.prefill_chunk, 6144);
+        assert_eq!(p96.lanes, 8);
+        assert_eq!(p96.ram_gb, 4);
+
+        // 32 GB RTX 5090 (monitor attached ~27.5 GiB usable)
+        let p32 = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX 5090".into(),
+                total_vram_bytes: gb(32.0),
+                usable_vram_bytes: gb(27.5),
+                total_ram_bytes: gb(64.0),
+                avail_ram_bytes: gb(40.0),
+            },
+            model.clone(),
+            false,
+        );
+        assert_eq!(p32.dense_fmt, "bf16");
+        assert_eq!(p32.kv_fmt, "fp8");
+        assert_eq!(p32.max_ctx, 262_144);
+        assert_eq!(p32.kv_initial_tokens, 65_536);
+        assert_eq!(p32.prefill_chunk, 2048);
+
+        // 24 GB RTX 4090 (display attached ~20.5 GiB usable)
+        let p24 = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX 4090".into(),
+                total_vram_bytes: gb(24.0),
+                usable_vram_bytes: gb(20.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(20.0),
+            },
+            model.clone(),
+            false,
+        );
+        assert_eq!(p24.dense_fmt, "fp8");
+        assert_eq!(p24.kv_fmt, "fp8");
+        assert_eq!(p24.max_ctx, 196_608);
+        assert_eq!(p24.ram_gb, 10);
+
+        // 16 GB RTX 5080 headless (~14.5 GiB usable)
+        let p16h = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX 5080".into(),
+                total_vram_bytes: gb(16.0),
+                usable_vram_bytes: gb(14.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(22.0),
+            },
+            model.clone(),
+            false,
+        );
+        assert_eq!(p16h.dense_fmt, "fp8");
+        assert_eq!(p16h.kv_fmt, "k8v4");
+        assert_eq!(p16h.max_ctx, 196_608);
+        assert_eq!(p16h.rescue_threshold, "0.07");
+        assert_eq!(p16h.ram_gb, 12);
+
+        // 16 GB RX 9070 XT monitor-attached on a 16 GB RAM PC (~12.8 GiB VRAM, 9.5 GiB RAM free)
+        let p16m = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Hip,
+                gpu_name: "RX 9070 XT".into(),
+                total_vram_bytes: gb(16.0),
+                usable_vram_bytes: gb(12.8),
+                total_ram_bytes: gb(16.0),
+                avail_ram_bytes: gb(9.5),
+            },
+            "models/Inkling-2-Mini".to_string(),
+            true,
+        );
+        assert_eq!(p16m.backend, BackendKind::Hip);
+        assert_eq!(p16m.max_ctx, 131_072);
+        assert_eq!(p16m.rescue_threshold, "0.10");
+        assert_eq!(p16m.ram_gb, 4);
+        assert_eq!(p16m.prefix_snapshots, 2);
+        assert!(p16m.loop_detect);
+    }
+}

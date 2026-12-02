@@ -93,8 +93,9 @@ SmallTide - Adaptive native-weight MoE inference for Inkling-2-Mini (NVIDIA CUDA
 Usage: ./smalltide.sh <command> [args...]
 
 Commands:
-  setup       Create .env profiles, verify GPU (CUDA / HIP), download Inkling-2-Mini-Unbound-noloop (~20.2 GB), pack experts.stide
-  serve       Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
+  setup [--serve] [--force] [--stock]  Auto-detect GPU/VRAM/RAM -> .env, download checkpoint if missing, pack experts.stide
+  auto-profile [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env for Inkling-2-Mini
+  serve [env-file]                     Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
   probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth
   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
@@ -106,59 +107,59 @@ EOF
 }
 
 cmd_setup() {
-    local exe probe_out is_cuda=0
+    local exe serve_after=0 force_profile=0 use_stock=0 custom_repo=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --serve) serve_after=1 ;;
+            --force) force_profile=1 ;;
+            --stock) use_stock=1 ;;
+            --repo)  shift; custom_repo="${1:-}" ;;
+            *) die "unknown setup option: $1" ;;
+        esac
+        shift
+    done
+
     exe="$(resolve_exe)"
     echo
-    echo "[setup] 1/3 Probing GPU (NVIDIA CUDA / AMD HIP)..."
-    probe_out="$("$exe" probe 2>&1)" || {
-        printf '%s\n' "$probe_out"
-        die "GPU probe failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
-    }
-    printf '%s\n' "$probe_out"
-    if grep -qiE 'CUDA|NVIDIA|GeForce|sm_[0-9]+' <<<"$probe_out"; then
-        is_cuda=1
-    fi
+    echo "[setup] 1/3 Probing GPU, free VRAM, and host RAM to generate .env..."
+    local ap_args=(auto-profile --out "$ROOT/.env")
+    [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
+    [[ "$use_stock" -eq 1 ]] && ap_args+=(--stock)
+    "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
 
-    local src dst label
-    while read -r src dst label; do
-        if [[ ! -e "$ROOT/$dst" ]]; then
-            if [[ -f "$ROOT/$src" ]]; then
-                cp "$ROOT/$src" "$ROOT/$dst"
-                echo "[setup] Created $label from $src"
-            fi
-        else
-            echo "[setup] Keeping existing $label"
-        fi
-    done <<'EOF'
-.env.cuda-16gb-headless.example .env.cuda-16gb-headless .env.cuda-16gb-headless
-.env.cuda-16gb-monitor.example .env.cuda-16gb-monitor .env.cuda-16gb-monitor
-.env.cuda-24gb.example .env.cuda-24gb .env.cuda-24gb
-.env.rtx-5090.example .env.rtx-5090 .env.rtx-5090
-.env.rtx-pro-6000.example .env.rtx-pro-6000 .env.rtx-pro-6000
-.env.headless.example .env.headless .env.headless
-.env.monitor.example .env.monitor .env.monitor
-EOF
-
-    if [[ ! -e "$ROOT/.env" ]]; then
-        local default_src=".env.headless.example"
-        if [[ "$is_cuda" -eq 1 && -f "$ROOT/.env.cuda-16gb-monitor.example" ]]; then
-            default_src=".env.cuda-16gb-monitor.example"
-        fi
-        if [[ -f "$ROOT/$default_src" ]]; then
-            cp "$ROOT/$default_src" "$ROOT/.env"
-            echo "[setup] Created .env from $default_src"
-        fi
-    else
-        echo "[setup] Keeping existing .env"
-    fi
-
-    local model_dir
+    local model_dir dflash2_dir st_path tok_path df_path
     model_dir="$(resolve_model_dir)"
-    echo
-    echo "[setup] 2/3 Downloading Inkling-2-Mini-Unbound-noloop weights into $model_dir ..."
-    "$ROOT/scripts/download_inkling2.sh" --out-dir "$model_dir" || die "Download failed"
+    if [[ -n "${SMALLTIDE_DFLASH2_DIR:-}" ]]; then
+        if [[ "$SMALLTIDE_DFLASH2_DIR" == /* ]]; then dflash2_dir="$SMALLTIDE_DFLASH2_DIR"; else dflash2_dir="$ROOT/$SMALLTIDE_DFLASH2_DIR"; fi
+    else
+        dflash2_dir="$(dirname "$model_dir")/Inkling-2-Mini-DFlash2"
+    fi
 
-    local st_path="$model_dir/model-00001-of-00001.safetensors"
+    st_path="$model_dir/model-00001-of-00001.safetensors"
+    tok_path="$model_dir/tokenizer.json"
+    df_path="$dflash2_dir/model.safetensors"
+    local have_base=0 have_df=0
+    if [[ -f "$st_path" && -f "$tok_path" ]] && [[ "$(stat -c %s "$st_path")" -gt 16106127360 ]]; then
+        have_base=1
+    fi
+    if [[ -f "$df_path" ]] && [[ "$(stat -c %s "$df_path")" -gt 524288000 ]]; then
+        have_df=1
+    fi
+
+    echo
+    if [[ "$have_base" -eq 1 && "$have_df" -eq 1 ]]; then
+        echo "[setup] 2/3 Checkpoint and DFlash 2 drafter already present in $model_dir (skipping download)"
+    else
+        local dl_args=(--out-dir "$model_dir")
+        if [[ -n "$custom_repo" ]]; then
+            dl_args+=(--repo "$custom_repo")
+        elif [[ "$use_stock" -eq 1 ]]; then
+            dl_args+=(--repo thinkingmachines/Inkling-2-Mini)
+        fi
+        echo "[setup] 2/3 Downloading Inkling-2-Mini weights into $model_dir ..."
+        "$ROOT/scripts/download_inkling2.sh" "${dl_args[@]}" || die "Download failed"
+    fi
+
     local pack_path="$model_dir/experts.stide"
     echo
     if [[ -f "$pack_path" ]]; then
@@ -171,18 +172,14 @@ EOF
     fi
 
     echo
-    echo "[setup] Done! Start SmallTide with the profile matching your GPU:"
-    if [[ "$is_cuda" -eq 1 ]]; then
-        echo "  ./smalltide.sh serve .env.cuda-16gb-monitor   # 16 GB NVIDIA GPU with monitor attached"
-        echo "  ./smalltide.sh serve .env.cuda-16gb-headless  # 16 GB NVIDIA GPU, headless / monitor on iGPU"
-        echo "  ./smalltide.sh serve .env.cuda-24gb           # 24 GB NVIDIA GPU (RTX 4090 / 3090 / RTX PRO 4000)"
-        echo "  ./smalltide.sh serve .env.rtx-5090            # 32 GB NVIDIA GPU (RTX 5090)"
-        echo "  ./smalltide.sh serve .env.rtx-pro-6000        # 96 GB NVIDIA GPU (RTX PRO 6000 Blackwell)"
+    if [[ "$serve_after" -eq 1 ]]; then
+        echo "[setup] Starting SmallTide server using .env ..."
+        exec "$exe" serve
     else
-        echo "  ./smalltide.sh serve .env.monitor             # monitor plugged into the Radeon card"
-        echo "  ./smalltide.sh serve .env.headless            # monitor on motherboard / iGPU"
+        echo "[setup] Done! Start SmallTide anytime with:"
+        echo "  ./smalltide.sh serve"
+        echo "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
     fi
-    echo "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
 }
 
 main() {
@@ -202,7 +199,7 @@ main() {
             exec cargo build --release -p smalltide-cli "$@"
             ;;
         setup)
-            cmd_setup
+            cmd_setup "$@"
             ;;
         pack)
             local exe

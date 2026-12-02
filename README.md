@@ -133,48 +133,55 @@ The RX 9070 GRE is `gfx1201` as well and loads the same kernels as the RX 9070 X
 
 ## Quick Start
 
-### Windows (Pre-built Release — No SDKs Needed)
+### One-Line Install & Serve (Recommended — All GPUs, No SDKs Needed)
 
-1. **Download and extract** the release zip for your GPU from [GitHub Releases](../../releases):
-   - **NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO):** `smalltide-v0.2.0-windows-x64-cuda.zip`
-   - **AMD RDNA 4 (RX 9070 / RX 9060 16 GB):** `smalltide-v0.2.0-windows-x64-gfx1201.zip`
-2. **Choose your display setup (for 16 GB cards — monitor on the card vs. motherboard / iGPU):** this determines how much of a 16 GB card the model gets and which profile you run:
-   - **Monitor on the motherboard / CPU iGPU (recommended for best speed on 16 GB):** plug your monitor into the motherboard's video output and reboot. The GPU then holds nothing but the model (~2,350–2,550 of 3,072 experts resident with elastic 32K→192K KV, ~98–99% hit rate, zero desktop interference). Use **`.env.cuda-16gb-headless`** (NVIDIA) or **`.env.headless`** (AMD).
-   - **Monitor plugged into your 16 GB GPU:** Windows and desktop apps hold 2–5 GB of VRAM. Use **`.env.cuda-16gb-monitor`** (NVIDIA) or **`.env.monitor`** (AMD), and assign your browser / chat client to integrated graphics in Windows Settings if available.
-   - **24 GB / 32 GB / 96 GB NVIDIA GPUs:** use **`.env.cuda-24gb`**, **`.env.rtx-5090`**, or **`.env.rtx-pro-6000`** (all 3,072 experts fit ~100% resident even with a monitor attached).
-   - Full comparison and setup steps: [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
+SmallTide automatically detects your GPU (NVIDIA CUDA or AMD RDNA 4), probes **remaining resident VRAM** (distinguishing monitor-attached vs headless cards automatically) and **available system RAM**, generates an optimal `.env`, downloads the default anti-loop checkpoint ([`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop), ~20.2 GB) + [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (~944 MB) if not already present, packs `experts.stide`, and starts the server:
 
-3. **Run one-time setup** in PowerShell or Command Prompt inside the extracted folder:
+**Windows (PowerShell):**
 
 ```powershell
-.\smalltide.cmd setup
+irm https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install.ps1 | iex
 ```
 
-`setup` verifies your GPU, kernels & driver (`probe`), creates local `.env.*` profiles from the `.example` templates, downloads the default anti-loop checkpoint [`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (~20.2 GB) and [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (~944 MB) via built-in `curl.exe` (resumable; set `$env:HF_TOKEN` only if you want higher Hugging Face rate limits), and packs all 3,072 routed experts into 4 KB-aligned `experts.stide` (~15 s).
+**Linux:**
 
-*(Prefer the original stock checkpoint? Run `.\scripts\download_inkling2.ps1 -Repo thinkingmachines/Inkling-2-Mini`, point `SMALLTIDE_MODEL_DIR=models/Inkling-2-Mini`, and set `SMALLTIDE_LOOP_DETECT=1` in your `.env`.)*
+```bash
+curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install.sh | bash
+```
 
-4. **Start the server** with the profile matching your GPU:
+Once running:
+- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `inkling-2-mini`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
+- **Live Expert Map:** open **`http://127.0.0.1:8000/expert-map`** in your browser to watch routed experts, VRAM residency, inline rescues, and async promotions live.
+- **Next time you want to start it:** run `.\smalltide.cmd serve` (Windows) or `./smalltide.sh serve` (Linux) inside the `SmallTide` folder.
+
+*(Installer options: set `SMALLTIDE_DIR` to change the install directory, `SMALLTIDE_NO_SERVE=1` to stop after setup without starting the server, or `HF_TOKEN` for higher Hugging Face download limits. Prefer the stock checkpoint? Pass `--stock` to `setup` / `auto-profile` or `install.sh`.)*
+
+---
+
+### Manual Setup (Pre-built Release Zip or Source Checkout)
+
+If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.2.0-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.2.0-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
-# NVIDIA 16 GB GPU (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB):
-.\smalltide.cmd serve .env.cuda-16gb-monitor    # monitor plugged into the NVIDIA GPU
-.\smalltide.cmd serve .env.cuda-16gb-headless   # monitor on motherboard / iGPU
-
-# NVIDIA 24 GB / 32 GB / 96 GB GPUs:
-.\smalltide.cmd serve .env.cuda-24gb            # RTX 4090 / 3090 / RTX PRO 4000
-.\smalltide.cmd serve .env.rtx-5090             # RTX 5090 (32 GB, native BF16 dense + FP8 KV)
-.\smalltide.cmd serve .env.rtx-pro-6000         # RTX PRO 6000 Blackwell (96 GB)
-
-# AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB):
-.\smalltide.cmd serve .env.monitor              # monitor plugged into the Radeon GPU
-.\smalltide.cmd serve .env.headless             # monitor on motherboard / iGPU
+# Windows (PowerShell or Command Prompt):
+.\smalltide.cmd setup --serve
 ```
 
-5. **Use it:**
-   - **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `inkling-2-mini`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
-   - **Live Expert Map:** open **`http://127.0.0.1:8000/expert-map`** in your browser to watch routed experts, VRAM residency, inline rescues, and async promotions live.
-   - **One-shot CLI test:**
+```bash
+# Linux (native):
+./smalltide.sh setup --serve
+```
+
+You can also inspect or regenerate your `.env` anytime without re-downloading weights:
+
+```powershell
+.\smalltide.cmd auto-profile --dry-run   # preview the auto-generated .env for your current GPU/VRAM/RAM
+.\smalltide.cmd auto-profile --force     # overwrite .env after changing display setup or upgrading hardware
+```
+
+**Manual profile templates:** all `.env.*.example` templates (`.env.cuda-16gb-monitor.example`, `.env.cuda-16gb-headless.example`, `.env.cuda-24gb.example`, `.env.rtx-5090.example`, `.env.rtx-pro-6000.example`, `.env.monitor.example`, `.env.headless.example`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
+
+**One-shot CLI test:**
 
 ```powershell
 .\smalltide.cmd run -p "Write a concise explanation of speculative decoding." -n 256
@@ -182,13 +189,9 @@ The RX 9070 GRE is `gfx1201` as well and loads the same kernels as the RX 9070 X
 
 *(`smalltide.cmd` invokes `smalltide.ps1` with `-ExecutionPolicy Bypass`, so it works out of the box on stock Windows 11 without changing PowerShell execution policies.)*
 
-### Linux (Docker / Podman or Native)
+### Linux — Turnkey Container (Docker / Podman)
 
-SmallTide runs on Linux with the same engine, HIP kernels, `.env` configs, and API. Choose either the turnkey container (no host ROCm or Rust install needed) or a native build using `./smalltide.sh`.
-
-#### Option A — Turnkey Container (Docker / Podman)
-
-The container ships the ROCm HIP runtime alongside `smalltide-cli`, so the host only needs the kernel `amdgpu` driver and `/dev/kfd` + `/dev/dri` access:
+On Linux with AMD RDNA 4, the turnkey container ships the ROCm HIP runtime alongside `smalltide-cli`, so the host only needs the kernel `amdgpu` driver and `/dev/kfd` + `/dev/dri` access:
 
 ```bash
 git clone https://github.com/raspy135/SmallTide.git
@@ -199,26 +202,7 @@ docker compose -f docker/compose.yaml up -d
 
 On first start the container creates `/data/.env`, probes the GPU, downloads Inkling-2-Mini + DFlash 2 (~22 GB), packs `experts.stide`, and starts listening on `http://127.0.0.1:8000`. See [docker/README.md](docker/README.md) for Podman Quadlet (`systemd`), GPU selection (`SMALLTIDE_HIP_DEVICE`), and building the image locally.
 
-#### Option B — Native Linux (`./smalltide.sh`)
-
-Requires the **ROCm HIP runtime** (`libamdhip64.so`, 6.x / 7.x / 10.x with RDNA 4 support), access to `/dev/kfd` and `/dev/dri` (`video` / `render` groups), `curl`, and — when building from source — **`hipcc`** + **[Rust](https://rustup.rs/)**:
-
-```bash
-git clone https://github.com/raspy135/SmallTide.git
-cd SmallTide
-./smalltide.sh build                 # compiles smalltide-cli + embedded RDNA 4 kernels (or: scripts/build.sh --test)
-./smalltide.sh setup                 # creates .env files, runs probe, downloads ~22 GB, packs experts.stide
-./smalltide.sh serve .env.monitor    # monitor plugged into the Radeon card
-./smalltide.sh serve .env.headless   # monitor on motherboard / iGPU
-```
-
-One-shot CLI test:
-
-```bash
-./smalltide.sh run -p "Write a concise explanation of speculative decoding." -n 256
-```
-
-See [Linux Notes](#linux-notes) below for Linux-specific details (`amdgpu` sysfs VRAM sizing, `btrfs` compression, `SMALLTIDE_HOST`, and Linux release tarballs).
+See [Linux Notes](#linux-notes) below for native Linux build details (`./smalltide.sh build`), `amdgpu` sysfs VRAM sizing, `btrfs` compression, `SMALLTIDE_HOST`, and Linux release tarballs.
 
 ---
 
