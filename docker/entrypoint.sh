@@ -30,6 +30,9 @@ ensure_env() {
     [[ "$config" == headless || "$config" == monitor ]] \
         || die "SMALLTIDE_CONFIG must be headless or monitor (got '$config')"
     cp "$APP/.env.$config.example" .env
+    # Inside the container, bind all container interfaces so Docker/Podman host port forwarding
+    # (which defaults to 127.0.0.1:8000 on the host) can reach the server.
+    sed -i 's/^SMALLTIDE_HOST=127\.0\.0\.1$/SMALLTIDE_HOST=0.0.0.0/' .env
     log "Created $DATA/.env from the $config template; edit it to tune, then restart."
 }
 

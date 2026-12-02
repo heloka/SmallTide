@@ -34,7 +34,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.2.1-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.2.1-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.2.2-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.2.2-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
@@ -287,7 +287,7 @@ Edit `.env` and restart `.\smalltide.cmd serve` (Windows) or `./smalltide.sh ser
 | `SMALLTIDE_VISION` / `SMALLTIDE_VISION_MAX_TOKENS` | `1` / `1536` | Image input on (`1`) or off (`0`), and the most tokens one image takes (larger images are scaled down). |
 | `SMALLTIDE_RAM_PINNED_GB` | `0` | Experimental. This much of the RAM tier in page-locked memory: those experts upload to the card without a copy into the staging buffer (`2`: about 3% faster decode on a 12K-token prompt). Capped at 3; with 5 the server lost the GPU context, see [LIMITATIONS.md](LIMITATIONS.md). |
 | `SMALLTIDE_RAM_GB` | `16` | Host RAM tier for non-VRAM experts. It has to hold every expert that is not on the card (about 4.8 MiB each) with room to spare; `16` holds all 3,072. Set `10` when the monitor is on the motherboard (see below). |
-| `SMALLTIDE_HOST` / `SMALLTIDE_PORT` | `0.0.0.0` / `8000` | Server bind address (`127.0.0.1` for local-only) and port. |
+| `SMALLTIDE_HOST` / `SMALLTIDE_PORT` | `127.0.0.1` / `8000` | Server bind address (`0.0.0.0` to listen on all interfaces) and port. |
 
 > **Getting maximum resident experts:** Closing VRAM-heavy desktop apps (browsers with many tabs, Creative Cloud, games, hardware-accelerated Electron apps) before launching `serve` directly increases the number of experts SmallTide can keep resident on the card. Run `.\smalltide.cmd vram-probe` (Windows) or `./smalltide.sh vram-probe` (Linux) anytime to inspect your card's current resident headroom.
 
@@ -406,7 +406,7 @@ Windows and Linux share the same engine and HIP kernels; only the platform layer
 
 - **VRAM budget:** there is no DXGI on Linux, so `SMALLTIDE_POOL_BUDGET=resident` reads the `amdgpu` driver's device-wide VRAM counters (`/sys/class/drm/card*/device/mem_info_vram_used` / `_total`). They include the desktop's share, which HIP's own free-memory figure leaves out (about 1.2 GiB on the test machine), so the pools are sized to what is really free and shrunk again once the engine buffers exist. With the monitor on the card, the RX 9070 XT kept about 2,450 of 3,072 experts resident with `.env.monitor`, all at VRAM speed. The templates' `SMALLTIDE_RESIDENT_MARGIN_MB` / `SMALLTIDE_RESIDENT_TAIL_MB` are tuned for Windows; on Linux, `256` / `128` kept image input working and gave about 2,490 experts.
 - **btrfs:** reads of compressed btrfs files go through the page cache even with `O_DIRECT`. `scripts/download_inkling2.sh` turns compression off on the model directories before downloading; for a directory you create yourself, run `btrfs property set <dir> compression none` before copying the model into it.
-- **Server address:** both `.env` templates set `SMALLTIDE_HOST=0.0.0.0`, which listens on every network interface. Set `SMALLTIDE_HOST=127.0.0.1` to keep the server local (the Docker/Podman setup already binds `127.0.0.1:8000` by default).
+- **Server address:** all `.env` templates and `auto-profile` default to `SMALLTIDE_HOST=127.0.0.1` (local-only; the Docker/Podman setup likewise publishes `127.0.0.1:8000` by default). Set `SMALLTIDE_HOST=0.0.0.0` (or `SMALLTIDE_BIND=0.0.0.0` for Docker) only if you intend to expose the server on your LAN.
 - **Release bundle & container:** `scripts/package-release.sh` builds `dist/smalltide-v<version>-linux-x64-<arch>.tar.gz` (needs the host ROCm HIP runtime). For a zero-ROCm-install setup, see [docker/README.md](docker/README.md).
 
 See [LIMITATIONS.md](LIMITATIONS.md) for known constraints, [CREDITS.md](CREDITS.md) for attributions, and [docs/PROGRESS.md](docs/PROGRESS.md) for engineering notes.

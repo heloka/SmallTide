@@ -254,7 +254,7 @@ impl Settings {
             ram_gb: parse("SMALLTIDE_RAM_GB", 10.0, "GiB"),
             batched_prefill,
             profile: parse::<u8>("SMALLTIDE_PROFILE", 0, "0 or 1") != 0,
-            host: var("SMALLTIDE_HOST").unwrap_or_else(|| "0.0.0.0".into()),
+            host: var("SMALLTIDE_HOST").unwrap_or_else(|| "127.0.0.1".into()),
             port: parse("SMALLTIDE_PORT", 8000, "a port number"),
         }
     }

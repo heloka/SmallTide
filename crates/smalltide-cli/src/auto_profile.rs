@@ -381,7 +381,7 @@ pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
     let _ = writeln!(s, "SMALLTIDE_PREFIX_TOKENS={}", p.prefix_tokens);
     let _ = writeln!(s);
     let _ = writeln!(s, "# --- Server -----------------------------------------------------------------------------------");
-    let _ = writeln!(s, "SMALLTIDE_HOST=0.0.0.0");
+    let _ = writeln!(s, "SMALLTIDE_HOST=127.0.0.1");
     let _ = writeln!(s, "SMALLTIDE_PORT=8000");
     let _ = writeln!(s, "SMALLTIDE_LOOP_DETECT={}", if p.loop_detect { 1 } else { 0 });
     s

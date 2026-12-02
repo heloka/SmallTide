@@ -34,6 +34,7 @@ services:
         required: false
     environment:
       SMALLTIDE_CONFIG: ${SMALLTIDE_CONFIG:-headless}
+      SMALLTIDE_HOST: ${SMALLTIDE_HOST:-0.0.0.0}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - ${SMALLTIDE_DATA:-smalltide-data}:/data
