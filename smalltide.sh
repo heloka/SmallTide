@@ -17,7 +17,7 @@
 #   ./smalltide.sh setup
 #   ./smalltide.sh serve .env.headless
 #   ./smalltide.sh run -p "Explain speculative decoding in 3 bullet points." -n 256
-#   ./smalltide.sh bench --only prose code --runs 2
+#   ./smalltide.sh bench --workload code --runs 2
 
 set -euo pipefail
 

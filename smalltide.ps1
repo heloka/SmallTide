@@ -19,7 +19,7 @@
     .\smalltide.ps1 setup
     .\smalltide.ps1 serve
     .\smalltide.ps1 run -p "Explain speculative decoding in 3 bullet points." -n 256
-    .\smalltide.ps1 bench --only prose code --runs 2
+    .\smalltide.ps1 bench --workload code --runs 2
 #>
 param(
     [Parameter(Position = 0)]

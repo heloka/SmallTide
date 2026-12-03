@@ -87,16 +87,15 @@ __device__ __forceinline__ uint32_t decode_fp8x2_half2_bits(uint16_t packed2) {
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed2));
     return out;
 #else
-    auto dec1 = [](uint8_t b) -> float {
-        uint32_t s = (b >> 7) & 1u;
-        uint32_t e = (b >> 3) & 0xFu;
-        uint32_t m = b & 0x7u;
-        if (e == 0u) return (s ? -1.0f : 1.0f) * ldexpf(static_cast<float>(m), -9);
-        if (e == 15u && m == 7u) return 0.0f;
-        return (s ? -1.0f : 1.0f) * ldexpf(static_cast<float>(8u + m), static_cast<int>(e) - 10);
-    };
-    half2 h = __floats2half2_rn(dec1(static_cast<uint8_t>(packed2 & 0xFFu)), dec1(static_cast<uint8_t>(packed2 >> 8)));
-    return *reinterpret_cast<const uint32_t*>(&h);
+    // Fast branchless bit-exact FP8 E4M3FN x2 -> FP16 x2 for Ampere (sm_80 / sm_86).
+    // Shifting (b & 0x7F) << 7 places FP8 exp[6:3] into FP16 exp[13:10] and mant[2:0] into
+    // FP16 mant[9:7], producing exact value * 2^-8 for all 254 finite values (normal & subnormal);
+    // multiplying by half2(256.0, 256.0) restores the exact IEEE-754 value in 5 instructions total!
+    uint32_t p = __byte_perm(static_cast<uint32_t>(packed2), 0u, 0x4140u);
+    uint32_t raw = ((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7);
+    const uint32_t k256_u = 0x5C005C00u; // half2(256.0f, 256.0f)
+    half2 res = __hmul2(*reinterpret_cast<const half2*>(&raw), *reinterpret_cast<const half2*>(&k256_u));
+    return *reinterpret_cast<const uint32_t*>(&res);
 #endif
 }
 
