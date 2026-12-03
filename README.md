@@ -119,6 +119,15 @@ Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 
 | `c = 12` | **512.8 tok/s** | 42.7 tok/s |
 | `c = 16` | **527.7 tok/s** | 33.0 tok/s |
 
+### NVIDIA CUDA (RTX 3090 24 GB, Linux — community benchmark)
+
+Measured with `bench/bench.py` (thanks to [@limegreenpeper1](https://x.com/limegreenpeper1)): median of 2 runs after a warmup, temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.2, 100% resident experts (0% skipped routing weight), running `Inkling-2-Mini-Unbound-noloop`:
+
+| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
+| --- | ---: | ---: | ---: |
+| `prose` (essay, thinking off) | 58 / 1,024 | **98.6 tok/s** *(peak 98.9)* | 139 ms |
+| `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **136.8 tok/s** *(peak 140.5)* | 119 ms |
+
 *16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.cuda-16gb-headless.example` / `.env.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
 
 ### AMD RDNA 4 (RX 9070 XT 16 GB, Windows 11)
@@ -165,7 +174,7 @@ The test says how often the top choice changes, not whether the answers are wors
 - **OS:** Windows 11 (64-bit) or Linux x86-64
 - **Driver / Runtime:**
   - **NVIDIA (Windows & Linux):** standard GeForce / NVIDIA driver (`nvcuda.dll` / `libcuda.so.1` — **no CUDA Toolkit install needed at runtime**).
-  - **AMD Windows:** **AMD Software: Adrenalin Edition 26.10.44 or newer** (ships `amdhip64_7.dll` and fixes the 26.5.1–26.9.1 WDDM residency cap bug — no ROCm SDK needed).
+  - **AMD Windows:** **AMD Software: Adrenalin Edition 26.10.44 (ROCm / AI preview, `32.0.31044.16`)** (ships `amdhip64_7.dll` and fixes the `ROCm/TheRock#7221` WDDM ~9–10 GB residency cap bug — no ROCm SDK needed). Note: mainstream gaming Adrenalin branches such as `26.11.2` may still hit that ~9–10 GB cap; if staying on a gaming branch, set `SMALLTIDE_RESIDENT_CAP=reservation` in `.env` (see [LIMITATIONS.md](LIMITATIONS.md)).
   - **AMD Linux:** kernel `amdgpu` driver with `/dev/kfd` and `/dev/dri` access (`video` / `render` groups), plus either the turnkey Docker/Podman container ([docker/README.md](docker/README.md)) or a host **ROCm HIP runtime** (6.x / 7.x / 10.x with RDNA 4 support, `libamdhip64.so`).
 - **System RAM:** 32 GB recommended on 16 GB GPUs (10–16 GB holds the warm RAM expert tier so misses rescue over PCIe instead of NVMe)
 - **Disk:** ~36 GB free on NVMe (~20.2 GB Hugging Face checkpoint + ~14.7 GB packed `experts.stide`)
