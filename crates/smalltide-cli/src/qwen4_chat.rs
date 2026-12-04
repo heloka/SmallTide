@@ -568,7 +568,30 @@ fn decode_param_value(raw: &str, schema: Option<&JsonValue>) -> JsonValue {
     if kind == Some("string") {
         return JsonValue::String(raw.to_string());
     }
-    let Ok(val) = serde_json::from_str::<JsonValue>(raw) else {
+    let trimmed = raw.trim();
+    if kind == Some("boolean") {
+        if trimmed.eq_ignore_ascii_case("true") {
+            return JsonValue::Bool(true);
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return JsonValue::Bool(false);
+        }
+    }
+    if kind == Some("null") && (trimmed.eq_ignore_ascii_case("null") || trimmed == "None") {
+        return JsonValue::Null;
+    }
+    let Ok(val) = serde_json::from_str::<JsonValue>(trimmed) else {
+        if kind.is_none() {
+            if trimmed == "True" {
+                return JsonValue::Bool(true);
+            }
+            if trimmed == "False" {
+                return JsonValue::Bool(false);
+            }
+            if trimmed == "None" {
+                return JsonValue::Null;
+            }
+        }
         return JsonValue::String(raw.to_string());
     };
     match kind {
@@ -1016,6 +1039,13 @@ mod tests {
         assert_eq!(v["city"], "Seattle");
         assert_eq!(v["days"], 3);
         assert_eq!(v["metric"], true);
+
+        // Also accept Python-capitalized True/False when schema is boolean.
+        let py_body = "\n<function=get_weather>\n<parameter=city>\nBoston\n</parameter>\n<parameter=metric>\nTrue\n</parameter>\n</function>\n";
+        let (_, py_args) = parse_qwen4_tool_call_body(py_body, &tools).expect("parse py bool");
+        let pv: JsonValue = serde_json::from_str(&py_args).unwrap();
+        assert_eq!(pv["city"], "Boston");
+        assert_eq!(pv["metric"], true);
     }
 
     #[test]
