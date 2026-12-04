@@ -19,7 +19,8 @@ use smalltide_io::tokenizer::Utf8Stream;
 use smalltide_model_qwen4::{
     argmax_logits, pack_qwen4_model, sample_from_logits, sample_from_logits_penalized,
     BatchDecodeReq, DensePrecision, Qwen4Engine, Qwen4EngineConfig, Qwen4ImageSpan,
-    Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4TidePagerConfig, Qwen4VisionTower,
+    Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4RescueMode, Qwen4TidePagerConfig,
+    Qwen4VisionTower,
 };
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -259,11 +260,41 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
     cfg.dense_precision = dense_prec;
     cfg.lm_head_precision = lm_head_prec;
     cfg.ple_ram_cache_mb = ple_ram_mb;
+    let rescue_mode = match std::env::var("SMALLTIDE_RESCUE_MODE")
+        .unwrap_or_else(|_| "threshold".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "exact" => Qwen4RescueMode::Exact,
+        "disabled" | "off" | "none" => Qwen4RescueMode::Disabled,
+        _ => Qwen4RescueMode::Threshold,
+    };
+    let rescue_threshold: f32 = std::env::var("SMALLTIDE_RESCUE_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.10);
+    let rescue_must_threshold: f32 = std::env::var("SMALLTIDE_RESCUE_MUST_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.25);
+    let rescue_budget: usize = std::env::var("SMALLTIDE_RESCUE_BUDGET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(160);
+    let priors_update = std::env::var("SMALLTIDE_PRIORS_UPDATE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
     cfg.pager = Qwen4TidePagerConfig {
         vram_budget_mb,
         ram_budget_mb,
         rescue_ring_slots: 48,
         vram_headroom_mb: 1024,
+        rescue_mode,
+        rescue_threshold,
+        rescue_must_threshold,
+        rescue_budget,
+        priors_update,
     };
     (cfg, prompt, max_tokens, temperature, thinking)
 }
@@ -2003,7 +2034,7 @@ fn format_tide_stats<B: ComputeBackend>(
     parked: &ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>,
 ) -> String {
     let ps = &engine.pager.stats;
-    let tot = ps.vram_hits + ps.ram_rescues + ps.nvme_rescues;
+    let tot = ps.vram_hits + ps.ram_rescues + ps.nvme_rescues + ps.rescues_skipped;
     let hit_pct = if tot > 0 {
         100.0 * ps.vram_hits as f64 / tot as f64
     } else {
@@ -2013,13 +2044,19 @@ fn format_tide_stats<B: ComputeBackend>(
     let bytes_xferred = rescues * engine.pager.slab_bytes as u64;
     let st = &engine.spec_stats;
     let steps = st.steps.max(1) as f64;
+    let wt_total = if ps.routed_weight_total > 0.0 {
+        ps.routed_weight_total
+    } else {
+        tot as f64
+    };
     serde_json::json!({
         "vram_hit_rate_pct": hit_pct,
         "prelude_hit_rate_pct": hit_pct,
         "loop_core_hit_rate_pct": hit_pct,
         "coda_hit_rate_pct": hit_pct,
-        "routed_weight_total": tot as f64,
-        "routed_weight_skipped": 0.0,
+        "routed_weight_total": wt_total,
+        "routed_weight_skipped": ps.routed_weight_skipped,
+        "rescues_skipped": ps.rescues_skipped,
         "stage1_sync_rescues": rescues,
         "stage1_bytes_transferred": bytes_xferred,
         "stage2_disk_reads": ps.nvme_rescues,
@@ -2099,7 +2136,17 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     port: u16,
 ) {
     let model_dir = ecfg.model_dir.clone();
+    let mut ecfg = ecfg;
+    // `serve` learns & persists routing priors (`tide_priors.json`) by default unless SMALLTIDE_PRIORS_UPDATE=0.
+    if std::env::var_os("SMALLTIDE_PRIORS_UPDATE").is_none() {
+        ecfg.pager.priors_update = true;
+    }
     let mut engine = Qwen4Engine::load(backend, ecfg).expect("load Qwen4Engine");
+    let periodic_rebalance_swaps: usize = std::env::var("SMALLTIDE_PERIODIC_REBALANCE_SWAPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
+    let mut decode_steps_since_rebalance: usize = 0;
     let n_lanes = engine.num_lanes();
     let max_seq = engine.max_seq();
 
@@ -2938,6 +2985,16 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         }
                     }
                 }
+            }
+        }
+
+        // Lightweight periodic mid-stream rebalance on paged 16 GB GPUs so even a single long turn
+        // adapts VRAM residency in real time when switching topics/domains!
+        if !engine.pager.all_resident && periodic_rebalance_swaps > 0 && !decode_lanes.is_empty() {
+            decode_steps_since_rebalance += 1;
+            if decode_steps_since_rebalance >= 64 {
+                decode_steps_since_rebalance = 0;
+                let _ = engine.adaptive_rebalance(periodic_rebalance_swaps);
             }
         }
 

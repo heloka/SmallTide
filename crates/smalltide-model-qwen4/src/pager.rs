@@ -13,9 +13,10 @@
 //!   newly hot experts into Tier-0a VRAM during idle/post-prefill windows!
 
 use crate::config::Qwen4Config;
+use serde::{Deserialize, Serialize};
 use smalltide_core::{
-    ComputeBackend, DeviceBuf, DType, ExpertId, PhysicalLayerId, PinnedBuf, Result, SmallTideError,
-    Stream,
+    ComputeBackend, DeviceBuf, DType, Event, ExpertId, PhysicalLayerId, PinnedBuf, Result,
+    SmallTideError, Stream,
 };
 use smalltide_io::stide_pack::{ExpertSlabLayout, StidePackReader};
 use smalltide_io::win_direct_io::AlignedBuffer;
@@ -23,11 +24,29 @@ use smalltide_tide::expert_map::{
     EventLog, ExpertMap, RouteLog, ABSENT, EV_ADAPT, EV_RESCUE, HOT, RESIDENT,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub const MISSING_SLOT: u32 = 0xFFFF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4RescueMode {
+    /// Rescue missed experts whose routing weight >= `rescue_threshold` (plus MUST >= `rescue_must_threshold`).
+    Threshold,
+    /// Rescue 100% of every missed expert (0% skipped routing weight).
+    Exact,
+    /// Never rescue inline (except safety floor if all 8 experts for a row missed); rely on adaptive promotion.
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Qwen4PriorsFile {
+    num_layers: usize,
+    num_experts: usize,
+    tokens: u64,
+    weights: Vec<Vec<f32>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpertTier {
@@ -41,21 +60,36 @@ pub struct Qwen4TidePagerConfig {
     /// Maximum VRAM budget for the NVFP4 expert pool (in MiB). `0` = auto-fit (100% if fits,
     /// otherwise `free_vram - headroom`).
     pub vram_budget_mb: usize,
-    /// Maximum System RAM budget for Tier-1 warm expert pool (in MiB). E.g. `4096` on 16 GB RAM PCs.
+    /// Maximum System RAM budget for Tier-1 warm expert pool (in MiB). E.g. `6144` on 16 GB RAM PCs.
     pub ram_budget_mb: usize,
-    /// Number of rescue-ring slots appended to the VRAM pool (default `32` = `54 MiB`).
+    /// Number of rescue-ring slots appended to the VRAM pool (default `48` = `81 MiB`).
     pub rescue_ring_slots: usize,
     /// Reserve headroom in VRAM when auto-sizing (in MiB, default `1024`).
     pub vram_headroom_mb: usize,
+    /// Inline miss rescue policy on paged GPUs (default `Threshold`).
+    pub rescue_mode: Qwen4RescueMode,
+    /// Minimum routing weight to rescue a missed expert in `Threshold` mode (default `0.10`).
+    pub rescue_threshold: f32,
+    /// Always rescue dominant missed experts >= this routing weight regardless of budget (default `0.25`).
+    pub rescue_must_threshold: f32,
+    /// Max non-MUST inline rescues per forward step across all 40 layers (`0` = unlimited, default `160`).
+    pub rescue_budget: usize,
+    /// Persist learned routing priors to `<model_dir>/tide_priors.json` for warm starts.
+    pub priors_update: bool,
 }
 
 impl Default for Qwen4TidePagerConfig {
     fn default() -> Self {
         Self {
             vram_budget_mb: 0,
-            ram_budget_mb: 4096,
-            rescue_ring_slots: 32,
+            ram_budget_mb: 6144,
+            rescue_ring_slots: 48,
             vram_headroom_mb: 1024,
+            rescue_mode: Qwen4RescueMode::Threshold,
+            rescue_threshold: 0.10,
+            rescue_must_threshold: 0.25,
+            rescue_budget: 160,
+            priors_update: false,
         }
     }
 }
@@ -71,6 +105,9 @@ pub struct Qwen4PagerStats {
     pub vram_hits: u64,
     pub ram_rescues: u64,
     pub nvme_rescues: u64,
+    pub rescues_skipped: u64,
+    pub routed_weight_total: f64,
+    pub routed_weight_skipped: f64,
     pub bulk_promotions: u64,
 }
 
@@ -139,6 +176,22 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     tier_map: Vec<Vec<ExpertTier>>,
     /// Exponential moving average heat score per `(layer, expert)` for TideLM adaptive loading.
     heat: Vec<Vec<f32>>,
+    /// Persistent routing prior accumulator (saved to `<model_dir>/tide_priors.json`).
+    priors_path: Option<PathBuf>,
+    pub priors_update: bool,
+    priors_tokens: u64,
+    priors_dirty_tokens: u64,
+    priors_weights: Vec<Vec<f64>>,
+    /// Inline rescue policy (matching Inkling-2 TideLM streaming balance).
+    pub rescue_mode: Qwen4RescueMode,
+    pub rescue_threshold: f32,
+    pub rescue_must_threshold: f32,
+    pub rescue_budget: usize,
+    step_rescues_used: usize,
+    /// Dedicated async H2D copy stream + events for 2-stream compute/copy overlap (`shared_mlp` || rescue DMA).
+    pub copy_stream: Stream,
+    pub route_ready_event: Event,
+    pub rescue_done_event: Event,
     /// Pinned DMA staging buffer for H2D NVMe rescue, pageable fallback & bulk loads.
     dma_pinned: PinnedBuf,
     dma_pinned_slots: usize,
@@ -242,19 +295,121 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let mut slot_tables_host = vec![vec![MISSING_SLOT; num_experts]; num_layers];
         let mut vram_slot_owner = vec![None; vram_cap];
         let mut tier_map = vec![vec![ExpertTier::NvmeCold; num_experts]; num_layers];
-        let heat = vec![vec![0.0f32; num_experts]; num_layers];
+        let mut heat = vec![vec![0.0f32; num_experts]; num_layers];
 
-        // Even initial placement across all 40 layers: first `per_layer` experts in VRAM, next `ram_per_layer` in RAM.
-        let per_layer_vram = vram_cap / num_layers;
-        let extra_vram = vram_cap % num_layers;
-        let per_layer_ram = if num_layers > 0 { ram_cap / num_layers } else { 0 };
-        let extra_ram = if num_layers > 0 { ram_cap % num_layers } else { 0 };
+        // Load persisted routing priors (`<model_dir>/tide_priors.json` or fallback `profiles/qwen4-35b-a3b-priors.json`)
+        // so 16 GB startups begin ALREADY warmed up instead of cold uniform placement!
+        let priors_path = stide_path.parent().map(|d| d.join("tide_priors.json"));
+        let mut priors_tokens: u64 = 0;
+        let mut priors_weights = vec![vec![0.0f64; num_experts]; num_layers];
+        let mut loaded_priors = false;
+        let candidate_paths: Vec<PathBuf> = [
+            priors_path.clone(),
+            Some(PathBuf::from("profiles/qwen4-35b-a3b-priors.json")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !all_resident {
+            for cand in candidate_paths {
+                if let Ok(raw) = std::fs::read_to_string(&cand) {
+                    if let Ok(pf) = serde_json::from_str::<Qwen4PriorsFile>(&raw) {
+                        if pf.num_layers == num_layers
+                            && pf.num_experts == num_experts
+                            && pf.weights.len() == num_layers
+                            && pf.weights.iter().all(|r| r.len() == num_experts)
+                            && pf.tokens > 0
+                        {
+                            priors_tokens = pf.tokens;
+                            for l in 0..num_layers {
+                                let max_w = pf.weights[l]
+                                    .iter()
+                                    .copied()
+                                    .fold(0.0f32, f32::max)
+                                    .max(1e-6);
+                                for e in 0..num_experts {
+                                    let w = pf.weights[l][e].max(0.0);
+                                    priors_weights[l][e] = w as f64;
+                                    // Gentle initial heat seed so Turn 1 doesn't churn proven hot experts.
+                                    heat[l][e] = (w / max_w) * 4.0;
+                                }
+                            }
+                            loaded_priors = true;
+                            eprintln!(
+                                "[qwen4-tide] Loaded warm-start routing priors from {} ({} tokens)",
+                                cand.display(),
+                                priors_tokens
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute planned initial tier per `(layer, exp)`: 0 = VRAM, 1 = RAM, 2 = NVMe.
+        let mut planned_tier = vec![vec![2u8; num_experts]; num_layers];
+        if all_resident {
+            for row in &mut planned_tier {
+                row.fill(0);
+            }
+        } else if loaded_priors {
+            // Guarantee top-8 hottest experts per layer in VRAM, then rank all remaining globally by prior weight!
+            let mut vram_left = vram_cap;
+            let mut ranked: Vec<(f64, usize, usize)> = Vec::with_capacity(total_experts);
+            for l in 0..num_layers {
+                let mut layer_ord: Vec<(f64, usize)> = (0..num_experts)
+                    .map(|e| (priors_weights[l][e], e))
+                    .collect();
+                layer_ord.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (rank, &(w, e)) in layer_ord.iter().enumerate() {
+                    if rank < 8 && vram_left > 0 {
+                        planned_tier[l][e] = 0;
+                        vram_left -= 1;
+                    } else {
+                        ranked.push((w, l, e));
+                    }
+                }
+            }
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut ram_left = ram_cap;
+            for &(_, l, e) in &ranked {
+                if vram_left > 0 {
+                    planned_tier[l][e] = 0;
+                    vram_left -= 1;
+                } else if ram_left > 0 {
+                    planned_tier[l][e] = 1;
+                    ram_left -= 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let per_layer_vram = vram_cap / num_layers;
+            let extra_vram = vram_cap % num_layers;
+            let per_layer_ram = if num_layers > 0 { ram_cap / num_layers } else { 0 };
+            let extra_ram = if num_layers > 0 { ram_cap % num_layers } else { 0 };
+            let mut v_rem = vram_cap;
+            let mut r_rem = ram_cap;
+            for l in 0..num_layers {
+                let n_v = (per_layer_vram + usize::from(l < extra_vram)).min(v_rem);
+                let n_r = (per_layer_ram + usize::from(l < extra_ram)).min(r_rem);
+                for e in 0..n_v {
+                    planned_tier[l][e] = 0;
+                }
+                for e in n_v..(n_v + n_r).min(num_experts) {
+                    planned_tier[l][e] = 1;
+                }
+                v_rem -= n_v;
+                r_rem -= n_r;
+            }
+        }
 
         let mut v_cursor = 0usize;
         let mut r_cursor = 0usize;
 
         eprintln!(
-            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}) | Tier-1 RAM = {} ({:.2} GiB, {} pinned) | Tier-2 NVMe = {}",
+            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}) | Tier-1 RAM = {} ({:.2} GiB, {} pinned) | Tier-2 NVMe = {} | rescue={:?}(t={:.2}, must={:.2}, budget={})",
             vram_cap,
             total_experts,
             100.0 * vram_cap as f64 / total_experts as f64,
@@ -264,6 +419,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             (ram_cap * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             ram_pinned_cap,
             total_experts.saturating_sub(vram_cap + ram_cap),
+            pager_cfg.rescue_mode,
+            pager_cfg.rescue_threshold,
+            pager_cfg.rescue_must_threshold,
+            pager_cfg.rescue_budget,
         );
 
         // Stream in batches of `dma_pinned_slots` into VRAM using buffered sequential `std::fs::File`
@@ -282,10 +441,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let mut batch_slots: Vec<(usize, usize, usize)> = Vec::with_capacity(dma_pinned_slots);
         for layer in 0..num_layers {
-            let n_v = per_layer_vram + usize::from(layer < extra_vram);
-            let n_r = per_layer_ram + usize::from(layer < extra_ram);
             for exp in 0..num_experts {
-                if exp < n_v && v_cursor < vram_cap {
+                let target_tier = planned_tier[layer][exp];
+                if target_tier == 0 && v_cursor < vram_cap {
                     let slot = v_cursor;
                     v_cursor += 1;
                     let off = slab_offset(layer, exp);
@@ -334,7 +492,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         backend.sync_stream(copy_stream)?;
                         batch_slots.clear();
                     }
-                } else if exp < n_v + n_r && r_cursor < ram_cap {
+                } else if target_tier == 1 && r_cursor < ram_cap {
                     let rslot = r_cursor;
                     r_cursor += 1;
                     let off = slab_offset(layer, exp);
@@ -419,6 +577,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             Some(Qwen4ExpertDatabase::open(cfg, stide_path)?)
         };
 
+        let route_ready_event = backend.create_event()?;
+        let rescue_done_event = backend.create_event()?;
+
         Ok(Self {
             backend,
             db,
@@ -438,6 +599,19 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             ram_slot_owner,
             tier_map,
             heat,
+            priors_path,
+            priors_update: pager_cfg.priors_update,
+            priors_tokens,
+            priors_dirty_tokens: 0,
+            priors_weights,
+            rescue_mode: pager_cfg.rescue_mode,
+            rescue_threshold: pager_cfg.rescue_threshold,
+            rescue_must_threshold: pager_cfg.rescue_must_threshold,
+            rescue_budget: pager_cfg.rescue_budget,
+            step_rescues_used: 0,
+            copy_stream,
+            route_ready_event,
+            rescue_done_event,
             dma_pinned,
             dma_pinned_slots,
             slot_update_pinned,
@@ -557,10 +731,55 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
     }
 
-    /// Tries to stage every unique missed expert across `rows` rows (`r_host[r*16..r*16+8]`) into
-    /// the Tier-0b Rescue Ring in a single pass. Returns `Ok(Some(temp_mapped))` if all misses fit
-    /// in `ring_cap` (fast single-launch GPU MoE path!), or `Ok(None)` without mutating state if
-    /// misses overflow `ring_cap` (caller falls back to `run_prefill_moe_grouped`).
+    /// Resets per-step inline rescue budget at the start of a decode / speculative verify pass.
+    #[inline]
+    pub fn begin_step_rescues(&mut self, rows: usize) {
+        self.step_rescues_used = 0;
+        if self.priors_update {
+            self.priors_tokens += rows as u64;
+            self.priors_dirty_tokens += rows as u64;
+        }
+    }
+
+    /// Atomically persists learned routing priors to `<model_dir>/tide_priors.json` when enough
+    /// new tokens have accumulated (`min_delta_tokens`, e.g. 128).
+    pub fn maybe_save_priors(&mut self, min_delta_tokens: u64) {
+        if !self.priors_update || self.priors_dirty_tokens < min_delta_tokens {
+            return;
+        }
+        let Some(ref path) = self.priors_path else {
+            return;
+        };
+        let weights: Vec<Vec<f32>> = self
+            .priors_weights
+            .iter()
+            .map(|row| row.iter().map(|&w| w as f32).collect())
+            .collect();
+        let pf = Qwen4PriorsFile {
+            num_layers: self.num_layers,
+            num_experts: self.num_experts,
+            tokens: self.priors_tokens,
+            weights,
+        };
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(json) = serde_json::to_string(&pf) {
+            if std::fs::write(&tmp, json).is_ok() {
+                if std::fs::rename(&tmp, path).is_ok() {
+                    self.priors_dirty_tokens = 0;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    /// Tries to stage missed experts across `rows` rows (`route_host[r*16..r*16+16]`: 8 ids + 8 f32 weights)
+    /// into the Tier-0b Rescue Ring in a single pass using the active TideLM rescue policy
+    /// (`Threshold` + `MUST_THRESHOLD` + `rescue_budget`, `Exact`, or `Disabled`).
+    ///
+    /// Returns `Ok(Some(temp_mapped))` if all selected rescues fit in `ring_cap` (fast single-launch
+    /// GPU MoE path where `moe_post_rows` / `moe_decode_post` automatically renormalizes skipped slots!),
+    /// or `Ok(None)` without mutating slot tables if misses overflow `ring_cap`.
     pub fn try_ensure_routed_in_vram(
         &mut self,
         layer: usize,
@@ -573,41 +792,128 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             return Ok(Some(Vec::new()));
         }
 
-        let mut misses: Vec<usize> = Vec::new();
+        // First pass: gather unique missed experts with their max routing weight across rows,
+        // and check if any row has 0 resident hits (safety floor: never zero a row!).
+        let mut miss_max_wt: Vec<(usize, f32)> = Vec::new();
         let mut hit_count = 0u64;
+        let mut row_has_hit = vec![false; rows];
+        let mut row_best_miss: Vec<Option<(usize, f32)>> = vec![None; rows];
+        let mut total_wt_layer = 0.0f64;
+
         for r in 0..rows {
             for k in 0..8usize {
                 let e = route_host[r * 16 + k] as usize;
+                let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
                 if e >= self.num_experts {
                     continue;
                 }
+                total_wt_layer += wt as f64;
                 if self.slot_tables_host[layer][e] != MISSING_SLOT {
                     hit_count += 1;
-                } else if !misses.contains(&e) {
-                    misses.push(e);
+                    row_has_hit[r] = true;
+                } else {
+                    if let Some(entry) = miss_max_wt.iter_mut().find(|(id, _)| *id == e) {
+                        if wt > entry.1 {
+                            entry.1 = wt;
+                        }
+                    } else {
+                        miss_max_wt.push((e, wt));
+                    }
+                    if row_best_miss[r].map_or(true, |(_, bw)| wt > bw) {
+                        row_best_miss[r] = Some((e, wt));
+                    }
                 }
             }
         }
-        if misses.len() > self.ring_cap {
-            return Ok(None);
+
+        // Select which missed experts to rescue according to `self.rescue_mode`.
+        let mut selected: Vec<(usize, f32)> = Vec::new();
+        match self.rescue_mode {
+            Qwen4RescueMode::Exact => {
+                if miss_max_wt.len() > self.ring_cap {
+                    return Ok(None);
+                }
+                selected = miss_max_wt;
+            }
+            Qwen4RescueMode::Threshold => {
+                // Sort misses highest-weight first so budget always serves the heaviest experts.
+                miss_max_wt.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let budget_on = self.rescue_budget > 0;
+                for &(e, w) in &miss_max_wt {
+                    if selected.len() >= self.ring_cap {
+                        break;
+                    }
+                    let is_must = self.rescue_must_threshold > 0.0 && w >= self.rescue_must_threshold;
+                    if is_must {
+                        selected.push((e, w));
+                    } else if w >= self.rescue_threshold {
+                        if !budget_on || self.step_rescues_used + selected.len() < self.rescue_budget {
+                            selected.push((e, w));
+                        }
+                    }
+                }
+                // Safety floor: guarantee every row has at least 1 executed expert (never zeroed).
+                for r in 0..rows {
+                    if !row_has_hit[r] {
+                        if let Some((be, bw)) = row_best_miss[r] {
+                            let already = selected.iter().any(|&(id, _)| id == be);
+                            if !already && selected.len() < self.ring_cap {
+                                selected.push((be, bw));
+                            }
+                        }
+                    }
+                }
+            }
+            Qwen4RescueMode::Disabled => {
+                for r in 0..rows {
+                    if !row_has_hit[r] {
+                        if let Some((be, bw)) = row_best_miss[r] {
+                            let already = selected.iter().any(|&(id, _)| id == be);
+                            if !already && selected.len() < self.ring_cap {
+                                selected.push((be, bw));
+                            }
+                        }
+                    }
+                }
+            }
         }
-        // Record heat + hits now that we've committed to this fast path.
+
+        // Record heat + priors + skipped routing weight telemetry for EVERY routed expert
+        // (even skipped ones, so hot skipped experts still get promoted into VRAM!).
+        let mut skipped_wt_layer = 0.0f64;
+        let mut skipped_slots = 0u64;
         for r in 0..rows {
             for k in 0..8usize {
                 let e = route_host[r * 16 + k] as usize;
-                if e < self.num_experts {
-                    self.heat[layer][e] += 1.0;
+                let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
+                if e >= self.num_experts {
+                    continue;
+                }
+                self.heat[layer][e] += wt;
+                if self.priors_update {
+                    self.priors_weights[layer][e] += wt as f64;
+                }
+                if self.slot_tables_host[layer][e] == MISSING_SLOT
+                    && !selected.iter().any(|&(id, _)| id == e)
+                {
+                    skipped_wt_layer += wt as f64;
+                    skipped_slots += 1;
                 }
             }
         }
         self.stats.vram_hits += hit_count;
-        if misses.is_empty() {
+        self.stats.routed_weight_total += total_wt_layer;
+        self.stats.routed_weight_skipped += skipped_wt_layer;
+        self.stats.rescues_skipped += skipped_slots;
+        self.step_rescues_used += selected.len();
+
+        if selected.is_empty() {
             return Ok(Some(Vec::new()));
         }
 
-        let mut temp_mapped = Vec::with_capacity(misses.len());
+        let mut temp_mapped = Vec::with_capacity(selected.len());
         let mut dma_used = 0usize;
-        for (k, &e) in misses.iter().enumerate() {
+        for (k, &(e, wt)) in selected.iter().enumerate() {
             let ring_slot = (self.vram_cap + k) as u32;
             let dst_off = (ring_slot as usize) * self.slab_bytes;
             match self.tier_map[layer][e] {
@@ -640,7 +946,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 ExpertTier::VramResident(_) => continue,
             }
             self.slot_tables_host[layer][e] = ring_slot;
-            self.events.push(layer, e, EV_RESCUE, 0.0, None);
+            self.events.push(layer, e, EV_RESCUE, wt, None);
             temp_mapped.push(e);
         }
 
@@ -813,13 +1119,18 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     where
         F: FnMut(usize, usize) -> Result<()>,
     {
-        // Group all (row, k) pairs by expert id.
+        // Group all (row, k) pairs by expert id (and accumulate routing heat + priors!).
         let mut by_exp: HashMap<usize, Vec<u32>> = HashMap::new();
         for r in 0..rows {
             for k in 0..8usize {
                 let e = route_host[r * 16 + k] as usize;
+                let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
                 if e < self.num_experts {
-                    self.heat[layer][e] += 1.0;
+                    self.heat[layer][e] += wt;
+                    if self.priors_update {
+                        self.priors_weights[layer][e] += wt as f64;
+                    }
+                    self.stats.routed_weight_total += wt as f64;
                     by_exp.entry(e).or_default().push((r * 8 + k) as u32);
                 }
             }
@@ -1092,6 +1403,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             }
         }
         self.stats.bulk_promotions += rep.promoted as u64;
+        self.maybe_save_priors(128);
         rep.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(rep)
     }
@@ -1167,6 +1479,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
 impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
     fn drop(&mut self) {
+        self.maybe_save_priors(1);
+        let _ = self.backend.destroy_event(self.route_ready_event);
+        let _ = self.backend.destroy_event(self.rescue_done_event);
         let _ = self.backend.free_device(self.expert_pool);
         for &b in &self.slot_tables_gpu {
             let _ = self.backend.free_device(b);

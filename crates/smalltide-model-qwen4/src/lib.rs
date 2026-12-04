@@ -31,8 +31,8 @@ pub use kv_pager::{Qwen4KvPagesSnapshot, Qwen4KvPool, QWEN4_KV_PAGE_POS};
 pub use mtp::Qwen4MtpDrafter;
 pub use packer::{pack_qwen4_model, Qwen4PackStats};
 pub use pager::{
-    ExpertTier, Qwen4BulkRebalanceReport, Qwen4ExpertDatabase, Qwen4PagerStats, Qwen4TidePager,
-    Qwen4TidePagerConfig,
+    ExpertTier, Qwen4BulkRebalanceReport, Qwen4ExpertDatabase, Qwen4PagerStats, Qwen4RescueMode,
+    Qwen4TidePager, Qwen4TidePagerConfig,
 };
 pub use ple::{PleNgramMeta, PleNgramStore};
 pub use state::{

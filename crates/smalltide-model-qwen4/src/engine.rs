@@ -95,6 +95,10 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     logits_host: Vec<f32>,
     /// Tracks whether `dflash2` context KV is synced up to `lanes[lane].pos`.
     dflash_ctx_pos: Vec<usize>,
+    /// Rolling EMA of accepted DFlash2 drafts per step (used to adapt draft width on 16 GB paged GPUs).
+    dflash_al_ema: f64,
+    /// Optional explicit DFlash2 draft length override (`SMALLTIDE_SPEC_DRAFT_LEN`, `1..=7`).
+    dflash_draft_override: Option<usize>,
 }
 
 impl<B: ComputeBackend> Qwen4Engine<B> {
@@ -223,6 +227,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             spec_stats: Qwen4SpecStats::default(),
             logits_host: vec![0.0f32; 0],
             dflash_ctx_pos: vec![0usize; num_lanes],
+            dflash_al_ema: 3.0,
+            dflash_draft_override: std::env::var("SMALLTIDE_SPEC_DRAFT_LEN")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|k| k.clamp(1, QWEN4_DFLASH_BLOCK - 1)),
         };
         engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
         for l in 0..num_lanes {
@@ -559,6 +568,21 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     }
 
     /// DFlash2 block-diffusion speculative step (greedy lossless verification) on lane `0`.
+    #[inline]
+    fn effective_dflash_draft_len(&self) -> usize {
+        if let Some(k) = self.dflash_draft_override {
+            return k;
+        }
+        if self.pager.all_resident {
+            QWEN4_DFLASH_BLOCK - 1
+        } else {
+            // On paged 16 GB GPUs, extra speculative rows multiply unique off-card expert misses;
+            // trim draft width dynamically to `ceil(al_ema) + 1` in `[3..=7]` so low-acceptance prose
+            // saves ~45% PCIe DMA while high-acceptance code still verifies the full 7-token block!
+            (self.dflash_al_ema.ceil() as usize + 1).clamp(3, QWEN4_DFLASH_BLOCK - 1)
+        }
+    }
+
     pub fn speculative_step_greedy(&mut self, anchor: u32) -> Result<Vec<u32>> {
         self.speculative_step_greedy_lane(0, anchor)
     }
@@ -585,7 +609,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let pos0 = self.lanes[lane].pos;
-        let n_draft = QWEN4_DFLASH_BLOCK - 1;
+        let n_draft = self.effective_dflash_draft_len();
+        let m = n_draft + 1;
         let t_draft = std::time::Instant::now();
         let drafts = self.dflash2.as_mut().unwrap().draft_tokens_lane(
             lane,
@@ -598,7 +623,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
-        let mut block = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
 
@@ -612,7 +637,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &block,
-            QWEN4_DFLASH_BLOCK,
+            m,
             Some(&QWEN4_DFLASH_TAP_LAYERS),
             self.tap_mode,
             true,
@@ -624,21 +649,21 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.sc.argmax_ids,
             self.sc.argmax_scratch,
             self.sc.logits,
-            QWEN4_DFLASH_BLOCK,
+            m,
             self.cfg.vocab_size,
             self.compute_stream,
         )?;
         let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
         self.backend
-            .memcpy_d2h_sync(&mut raw_ids, self.sc.argmax_ids, 0, self.compute_stream)?;
+            .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;
         self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
         let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
-        for i in 0..QWEN4_DFLASH_BLOCK {
+        for i in 0..m {
             target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
         }
 
         let mut accepted_drafts = 0usize;
-        let mut emitted = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        let mut emitted = Vec::with_capacity(m);
         for i in 0..n_draft {
             let pred = target_preds[i];
             emitted.push(pred);
@@ -653,6 +678,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let keep = 1 + accepted_drafts;
+        self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -717,7 +743,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let pos0 = self.lanes[lane].pos;
-        let n_draft = QWEN4_DFLASH_BLOCK - 1;
+        let n_draft = self.effective_dflash_draft_len();
+        let m = n_draft + 1;
         let t_draft = std::time::Instant::now();
         let (drafts, q_dists) = self.dflash2.as_mut().unwrap().draft_tokens_sampled_lane(
             lane,
@@ -734,7 +761,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
-        let mut block = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
 
@@ -748,7 +775,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &block,
-            QWEN4_DFLASH_BLOCK,
+            m,
             Some(&QWEN4_DFLASH_TAP_LAYERS),
             self.tap_mode,
             true,
@@ -759,15 +786,14 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         // GPU `logits_filter_rows`: extracts only logits within `20 * T` of row_max (~16.5 KiB D2H
         // instead of 8 MiB D2H + 2M-float CPU softmax scan -> cuts verify_ms by ~3.5 ms/step!).
         const FILTER_CAP: usize = 256;
-        const M: usize = QWEN4_DFLASH_BLOCK;
         let vocab = self.cfg.vocab_size;
         let fbuf = self.sc.logits_filter_buf;
-        let row_max = fbuf.slice(0, M * 4);
-        let scratch = fbuf.slice(M * 4, M * 32 * 4);
-        let d2h_base = (M + M * 32) * 4;
-        let counts = fbuf.slice(d2h_base, M * 4);
-        let out_idx = fbuf.slice(d2h_base + M * 4, M * FILTER_CAP * 4);
-        let out_val = fbuf.slice(d2h_base + M * 4 + M * FILTER_CAP * 4, M * FILTER_CAP * 4);
+        let row_max = fbuf.slice(0, m * 4);
+        let scratch = fbuf.slice(m * 4, m * 32 * 4);
+        let d2h_base = (m + m * 32) * 4;
+        let counts = fbuf.slice(d2h_base, m * 4);
+        let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
+        let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
         let margin = 20.0 * temperature;
         self.backend.logits_filter_rows(
             out_idx,
@@ -776,16 +802,16 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             row_max,
             scratch,
             self.sc.logits,
-            M,
+            m,
             vocab,
             margin,
             FILTER_CAP,
             self.compute_stream,
         )?;
-        let d2h_bytes = (M + 2 * M * FILTER_CAP) * 4;
-        let mut raw_filter = [0u8; (M + 2 * M * FILTER_CAP) * 4];
+        let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
+        let mut raw_filter = [0u8; (QWEN4_DFLASH_BLOCK + 2 * QWEN4_DFLASH_BLOCK * FILTER_CAP) * 4];
         self.backend.memcpy_d2h_sync(
-            &mut raw_filter,
+            &mut raw_filter[..d2h_bytes],
             fbuf.slice(d2h_base, d2h_bytes),
             0,
             self.compute_stream,
@@ -793,8 +819,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
         let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
-        let idx_base = M;
-        let val_base = M + M * FILTER_CAP;
+        let idx_base = m;
+        let val_base = m + m * FILTER_CAP;
         let inv_t = 1.0 / temperature;
 
         let row_probs = |r: usize| -> Result<Vec<(u32, f32)>> {
@@ -884,6 +910,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let keep = 1 + accepted_drafts;
+        self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -1185,6 +1212,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             emitted.push(target_preds[n_draft]);
         }
         let keep = 1 + accepted_drafts;
+        self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -1384,6 +1412,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let keep = 1 + accepted_drafts;
+        self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;

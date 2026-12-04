@@ -244,6 +244,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     } else {
         (None, state.rope_delta, state.rope_delta)
     };
+    pager.begin_step_rescues(rows);
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
@@ -578,8 +579,6 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
-        lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
         backend.qwen4_router_softmax_topk8(
             sc.route,
             sc.router_logits,
@@ -589,15 +588,55 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             cfg.norm_topk_prob,
             stream,
         )?;
-        if watch_this {
-            let mut r0 = [0u32; 16];
+
+        // 2-stream compute/copy overlap on paged GPUs (`!all_resident && rows <= 16`):
+        // record `route_ready_event`, immediately queue `shared_mlp` (`silu_mul` + `shared_down_proj`)
+        // on `compute_stream`, and concurrently download `sc.route` + DMA rescued experts on `copy_stream`!
+        let mut overlapped_mapped: Option<Vec<usize>> = None;
+        let mut overlapped_overflow: Option<Vec<u32>> = None;
+        if !pager.all_resident && rows <= 16 {
+            backend.record_event(pager.route_ready_event, stream)?;
+            backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
+            lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+
+            backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+            let mut r_host = vec![0u32; rows * 16];
             backend.memcpy_d2h_sync(
-                unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
+                unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
                 sc.route,
                 0,
-                stream,
+                pager.copy_stream,
             )?;
-            pager.record_layer_route(layer_idx, &r0);
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                r0.copy_from_slice(&r_host[..16]);
+                pager.record_layer_route(layer_idx, &r0);
+            }
+            match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, pager.copy_stream)? {
+                Some(mapped) => {
+                    if !mapped.is_empty() {
+                        backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
+                        backend.stream_wait_event(stream, pager.rescue_done_event)?;
+                    }
+                    overlapped_mapped = Some(mapped);
+                }
+                None => {
+                    overlapped_overflow = Some(r_host);
+                }
+            }
+        } else {
+            backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
+            lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
+                    sc.route,
+                    0,
+                    stream,
+                )?;
+                pager.record_layer_route(layer_idx, &r0);
+            }
         }
         let tp_m0 = sync_mark(prof);
         if prof { t_shared_router += tp_sr0.elapsed().as_secs_f64() * 1000.0; }
@@ -612,19 +651,12 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         };
 
         if rows == 1 {
-            // Single-token decode path: zero-overhead when 100% resident; TideLM rescue ring on 16 GB cards!
+            // Single-token decode path: zero-overhead when 100% resident; 2-stream overlapped rescue on 16 GB!
             let temp_mapped = if pager.all_resident {
                 pager.stats.vram_hits += 8;
                 Vec::new()
             } else {
-                let mut r_host = [0u32; 16];
-                backend.memcpy_d2h_sync(
-                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, 64) },
-                    sc.route,
-                    0,
-                    stream,
-                )?;
-                pager.ensure_routed_in_vram(layer_idx, &r_host[..8], stream)?
+                overlapped_mapped.unwrap_or_default()
             };
             let st_gpu = pager.layer_slot_table(layer_idx);
             let ids_buf = sc.route.slice(0, 32);
@@ -654,24 +686,12 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
             }
         } else if rows <= 16 {
-            // Fast low-row verify path (DFlash2 verify rows=8!) using 256-expert GPU grouper + WMMA2!
-            // On 16 GB cards (`!all_resident`), try single-pass rescue via Rescue Ring (fits >99% of
-            // rows<=8 verify steps with `ring_cap=48`, zero Pass 0/1 split, zero sync_stream stall!).
+            // Fast low-row verify path (DFlash2 verify rows=4..8!) using 256-expert GPU grouper + WMMA2!
             let (fast_mapped, overflow_r_host) = if pager.all_resident {
                 pager.stats.vram_hits += (rows * 8) as u64;
                 (Some(Vec::new()), None)
             } else {
-                let mut r_host = vec![0u32; rows * 16];
-                backend.memcpy_d2h_sync(
-                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
-                    sc.route,
-                    0,
-                    stream,
-                )?;
-                match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, stream)? {
-                    Some(mapped) => (Some(mapped), None),
-                    None => (None, Some(r_host)),
-                }
+                (overlapped_mapped, overlapped_overflow)
             };
             if let Some(temp_mapped) = fast_mapped {
                 let st_gpu = pager.layer_slot_table(layer_idx);
@@ -1018,6 +1038,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             ple_ready = true;
         }
     }
+    pager.begin_step_rescues(rows);
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
@@ -1305,15 +1326,6 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        backend.silu_mul(
-            sc.shared_g,
-            sc.shared_g,
-            sc.shared_u,
-            rows * cfg.shared_expert_intermediate_size,
-            stream,
-        )?;
-        lw.shared_down_proj
-            .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
         backend.qwen4_router_softmax_topk8(
             sc.route,
             sc.router_logits,
@@ -1323,16 +1335,66 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             cfg.norm_topk_prob,
             stream,
         )?;
-        if watch_this {
-            let mut r0 = [0u32; 16];
-            backend.memcpy_d2h_sync(
-                unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
-                sc.route,
-                0,
+        let (fast_mapped, overflow_r_host) = if pager.all_resident {
+            backend.silu_mul(
+                sc.shared_g,
+                sc.shared_g,
+                sc.shared_u,
+                rows * cfg.shared_expert_intermediate_size,
                 stream,
             )?;
-            pager.record_layer_route(layer_idx, &r0);
-        }
+            lw.shared_down_proj
+                .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
+                    sc.route,
+                    0,
+                    stream,
+                )?;
+                pager.record_layer_route(layer_idx, &r0);
+            }
+            pager.stats.vram_hits += (rows * 8) as u64;
+            (Some(Vec::new()), None)
+        } else {
+            backend.record_event(pager.route_ready_event, stream)?;
+            backend.silu_mul(
+                sc.shared_g,
+                sc.shared_g,
+                sc.shared_u,
+                rows * cfg.shared_expert_intermediate_size,
+                stream,
+            )?;
+            lw.shared_down_proj
+                .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+
+            backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+            let mut r_host = vec![0u32; rows * 16];
+            backend.memcpy_d2h_sync(
+                unsafe {
+                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
+                },
+                sc.route,
+                0,
+                pager.copy_stream,
+            )?;
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                r0.copy_from_slice(&r_host[..16]);
+                pager.record_layer_route(layer_idx, &r0);
+            }
+            match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, pager.copy_stream)? {
+                Some(mapped) => {
+                    if !mapped.is_empty() {
+                        backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
+                        backend.stream_wait_event(stream, pager.rescue_done_event)?;
+                    }
+                    (Some(mapped), None)
+                }
+                None => (None, Some(r_host)),
+            }
+        };
 
         let moe_params = MoeDispatchParams {
             batch_size: rows,
@@ -1341,24 +1403,6 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             top_k: cfg.num_experts_per_tok,
             weight_dtype: DType::NVFP4,
             expert_stride_bytes: pager.slab_bytes,
-        };
-        let (fast_mapped, overflow_r_host) = if pager.all_resident {
-            pager.stats.vram_hits += (rows * 8) as u64;
-            (Some(Vec::new()), None)
-        } else {
-            let mut r_host = vec![0u32; rows * 16];
-            backend.memcpy_d2h_sync(
-                unsafe {
-                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
-                },
-                sc.route,
-                0,
-                stream,
-            )?;
-            match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, stream)? {
-                Some(mapped) => (Some(mapped), None),
-                None => (None, Some(r_host)),
-            }
         };
         if let Some(temp_mapped) = fast_mapped {
             let st_gpu = pager.layer_slot_table(layer_idx);

@@ -586,6 +586,14 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
     let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
     let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
+    if p.expert_vram_mb > 0 {
+        let _ = writeln!(s, "# TideLM adaptive inline rescue: threshold (recommended) | exact | disabled");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_THRESHOLD=0.10");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_MUST_THRESHOLD=0.25");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_BUDGET=160");
+        let _ = writeln!(s, "SMALLTIDE_PERIODIC_REBALANCE_SWAPS=32");
+    }
     let _ = writeln!(s, "SMALLTIDE_HOST=127.0.0.1");
     let _ = writeln!(s, "SMALLTIDE_PORT=8000");
     s
