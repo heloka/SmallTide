@@ -37,6 +37,7 @@ $files = @(
     "video_preprocessor_config.json",
     "tokenizer_config.json",
     "tiktoken.model",
+    "tokenizer-compat/tokenizer.json",
     "model-00001-of-00011.safetensors",
     "model-00002-of-00011.safetensors",
     "model-00003-of-00011.safetensors",
@@ -64,7 +65,9 @@ Write-Host "[Download] Target directory: $OutDir"
 Write-Host "[Download] Source: https://huggingface.co/$Repo (~46 GB across 11 shards, resumable)"
 
 foreach ($f in $files) {
-    $out = Join-Path $OutDir $f
+    $out = Join-Path $OutDir ($f -replace "/", "\")
+    $outParent = Split-Path -Parent $out
+    if ($outParent) { New-Item -ItemType Directory -Force -Path $outParent | Out-Null }
     Write-Host "[Download] $f -> $out"
     & $curlCmd.Source -fL -C - --retry 3 --retry-delay 2 @headers "$base/$f" -o $out
     if ($LASTEXITCODE -ne 0) {

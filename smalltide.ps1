@@ -255,7 +255,8 @@ try {
             $dflash2DirRel = if ($env:SMALLTIDE_DFLASH2_DIR) { $env:SMALLTIDE_DFLASH2_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_DFLASH2_DIR" -Default "models/Qwen4-35B-A3B-Dflash2" }
             $dflash2Dir = if ([System.IO.Path]::IsPathRooted($dflash2DirRel)) { $dflash2DirRel } else { Join-Path $Root $dflash2DirRel }
 
-            $haveBase = (Test-Path (Join-Path $modelDir "config.json")) -and (Test-Path (Join-Path $modelDir "tiktoken.model")) -and (Test-Path (Join-Path $modelDir "model.safetensors.index.json"))
+            $haveTok = (Test-Path (Join-Path $modelDir "tokenizer.json")) -or (Test-Path (Join-Path $modelDir "tokenizer-compat\tokenizer.json"))
+            $haveBase = (Test-Path (Join-Path $modelDir "config.json")) -and $haveTok -and (Test-Path (Join-Path $modelDir "model.safetensors.index.json"))
             if ($haveBase) {
                 for ($s = 1; $s -le 11; $s++) {
                     $shard = Join-Path $modelDir ("model-{0:D5}-of-00011.safetensors" -f $s)

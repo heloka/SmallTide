@@ -217,7 +217,7 @@ cmd_setup_qwen4() {
     if [[ "$dflash2_rel" == /* ]]; then dflash2_dir="$dflash2_rel"; else dflash2_dir="$ROOT/$dflash2_rel"; fi
 
     local have_base=1 have_df=0 s shard
-    if [[ ! -f "$model_dir/config.json" || ! -f "$model_dir/tiktoken.model" || ! -f "$model_dir/model.safetensors.index.json" ]]; then
+    if [[ ! -f "$model_dir/config.json" || ! -f "$model_dir/model.safetensors.index.json" ]] || { [[ ! -f "$model_dir/tokenizer.json" && ! -f "$model_dir/tokenizer-compat/tokenizer.json" ]]; }; then
         have_base=0
     else
         for s in 01 02 03 04 05 06 07 08 09 10 11; do

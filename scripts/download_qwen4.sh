@@ -77,6 +77,7 @@ FILES=(
     video_preprocessor_config.json
     tokenizer_config.json
     tiktoken.model
+    tokenizer-compat/tokenizer.json
     model-00001-of-00011.safetensors
     model-00002-of-00011.safetensors
     model-00003-of-00011.safetensors
@@ -95,6 +96,7 @@ echo "[Download] Source: https://huggingface.co/$HF_REPO (~46 GB across 11 shard
 
 for f in "${FILES[@]}"; do
     out="$OUT_DIR/$f"
+    mkdir -p "$(dirname "$out")"
     echo "[Download] $f -> $out"
     fetch "$BASE/$f" "$out" || die "curl failed for $f (exit $?)"
 done
