@@ -129,13 +129,22 @@ pub struct Qwen4ExpertDatabase {
 
 impl Qwen4ExpertDatabase {
     pub fn open(cfg: &Qwen4Config, stide_path: &Path) -> Result<Self> {
-        let reader = StidePackReader::open(stide_path)?;
         let layout = ExpertSlabLayout::for_nvfp4(cfg.hidden_size, cfg.moe_intermediate_size);
+        Self::open_with_layout(layout, cfg.num_hidden_layers, cfg.num_experts, stide_path)
+    }
+
+    pub fn open_with_layout(
+        layout: ExpertSlabLayout,
+        num_layers: usize,
+        num_experts: usize,
+        stide_path: &Path,
+    ) -> Result<Self> {
+        let reader = StidePackReader::open(stide_path)?;
         Ok(Self {
             reader,
             layout,
-            num_layers: cfg.num_hidden_layers,
-            num_experts: cfg.num_experts,
+            num_layers,
+            num_experts,
         })
     }
 
@@ -153,6 +162,10 @@ impl Qwen4ExpertDatabase {
 pub struct Qwen4TidePager<B: ComputeBackend> {
     backend: Arc<B>,
     db: Option<Qwen4ExpertDatabase>,
+    stide_path: PathBuf,
+    layout: ExpertSlabLayout,
+    pub cfg_rescue_ring_slots: usize,
+    cfg_ram_budget_mb: usize,
     pub num_layers: usize,
     pub num_experts: usize,
     pub slab_bytes: usize,
@@ -314,38 +327,40 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         .into_iter()
         .flatten()
         .collect();
-        if !all_resident {
-            for cand in candidate_paths {
-                if let Ok(raw) = std::fs::read_to_string(&cand) {
-                    if let Ok(pf) = serde_json::from_str::<Qwen4PriorsFile>(&raw) {
-                        if pf.num_layers == num_layers
-                            && pf.num_experts == num_experts
-                            && pf.weights.len() == num_layers
-                            && pf.weights.iter().all(|r| r.len() == num_experts)
-                            && pf.tokens > 0
-                        {
-                            priors_tokens = pf.tokens;
-                            for l in 0..num_layers {
-                                let max_w = pf.weights[l]
-                                    .iter()
-                                    .copied()
-                                    .fold(0.0f32, f32::max)
-                                    .max(1e-6);
-                                for e in 0..num_experts {
-                                    let w = pf.weights[l][e].max(0.0);
-                                    priors_weights[l][e] = w as f64;
-                                    // Gentle initial heat seed so Turn 1 doesn't churn proven hot experts.
-                                    heat[l][e] = (w / max_w) * 4.0;
-                                }
+        // Load warm-start priors even when initially all_resident so elastic KV shrinks on
+        // 24-32 GB cards immediately know which cold tail experts to evict first.
+        for cand in candidate_paths {
+            if let Ok(raw) = std::fs::read_to_string(&cand) {
+                if let Ok(pf) = serde_json::from_str::<Qwen4PriorsFile>(&raw) {
+                    if pf.num_layers == num_layers
+                        && pf.num_experts == num_experts
+                        && pf.weights.len() == num_layers
+                        && pf.weights.iter().all(|r| r.len() == num_experts)
+                        && pf.tokens > 0
+                    {
+                        priors_tokens = pf.tokens;
+                        for l in 0..num_layers {
+                            let max_w = pf.weights[l]
+                                .iter()
+                                .copied()
+                                .fold(0.0f32, f32::max)
+                                .max(1e-6);
+                            for e in 0..num_experts {
+                                let w = pf.weights[l][e].max(0.0);
+                                priors_weights[l][e] = w as f64;
+                                // Gentle initial heat seed so Turn 1 doesn't churn proven hot experts.
+                                heat[l][e] = (w / max_w) * 4.0;
                             }
-                            loaded_priors = true;
+                        }
+                        loaded_priors = true;
+                        if !all_resident {
                             eprintln!(
                                 "[qwen4-tide] Loaded warm-start routing priors from {} ({} tokens)",
                                 cand.display(),
                                 priors_tokens
                             );
-                            break;
                         }
+                        break;
                     }
                 }
             }
@@ -588,6 +603,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         Ok(Self {
             backend,
             db,
+            stide_path: stide_path.to_path_buf(),
+            layout,
+            cfg_rescue_ring_slots: pager_cfg.rescue_ring_slots.max(16),
+            cfg_ram_budget_mb: pager_cfg.ram_budget_mb,
             num_layers,
             num_experts,
             slab_bytes,
@@ -1560,6 +1579,321 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         Ok(rep)
     }
 
+    /// Releases the VRAM expert pool (`expert_pool`) before an elastic KV pool resize so resized
+    /// KV buffers are allocated in fast resident VRAM ahead of experts (zero peak VRAM spike &
+    /// preserves the Windows WDDM allocation-order invariant). Leaves Tier-1 RAM intact.
+    ///
+    /// Returns all `(layer, expert)` pairs ranked hottest-first (top-8 per layer guaranteed first).
+    /// Caller MUST follow with `restore_pool_after_resize`.
+    pub fn release_pool_for_resize(&mut self, compute_stream: Stream) -> Result<Vec<(usize, usize)>> {
+        self.backend.sync_stream(compute_stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+
+        let total_experts = self.num_layers * self.num_experts;
+        let mut ranked = Vec::with_capacity(total_experts);
+        let mut rest: Vec<(f32, u8, f64, usize, usize)> = Vec::with_capacity(total_experts);
+
+        // Guarantee the top-8 hottest experts per layer stay at the front of the ranking.
+        for l in 0..self.num_layers {
+            let mut layer_ord: Vec<(f32, u8, f64, usize)> = (0..self.num_experts)
+                .map(|e| {
+                    let was_vram = u8::from(matches!(self.tier_map[l][e], ExpertTier::VramResident(_)));
+                    (self.heat[l][e], was_vram, self.priors_weights[l][e], e)
+                })
+                .collect();
+            layer_ord.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+            });
+            for (rank, &(h, wv, pw, e)) in layer_ord.iter().enumerate() {
+                if rank < 8 {
+                    ranked.push((l, e));
+                } else {
+                    rest.push((h, wv, pw, l, e));
+                }
+            }
+        }
+        rest.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+        });
+        for &(_, _, _, l, e) in &rest {
+            ranked.push((l, e));
+        }
+
+        // Clear VRAM mappings (Tier-1 RAM warm slabs stay untouched!).
+        for l in 0..self.num_layers {
+            for e in 0..self.num_experts {
+                self.slot_tables_host[l][e] = MISSING_SLOT;
+                if matches!(self.tier_map[l][e], ExpertTier::VramResident(_)) {
+                    self.tier_map[l][e] = ExpertTier::NvmeCold;
+                }
+            }
+        }
+        self.vram_slot_owner.clear();
+
+        if self.expert_pool.id != 0 {
+            self.backend.free_device(self.expert_pool)?;
+            self.expert_pool = DeviceBuf {
+                id: 0,
+                offset_bytes: 0,
+                size_bytes: 0,
+            };
+        }
+        self.vram_cap = 0;
+        self.ring_cap = 0;
+        self.vram_bytes = self.num_layers * self.num_experts * 4;
+        Ok(ranked)
+    }
+
+    /// Reallocates `expert_pool` for `new_vram_cap` resident slots (+ rescue ring if `< total_experts`),
+    /// refills the hottest experts from `ranked` (zero-copy pinned RAM DMA first, then sequential file
+    /// streaming), tops up any free Tier-1 RAM slots with overflow experts, and uploads GPU slot tables.
+    pub fn restore_pool_after_resize(
+        &mut self,
+        new_vram_cap: usize,
+        ranked: &[(usize, usize)],
+    ) -> Result<()> {
+        const RAM_CHUNK_SLOTS: usize = 128;
+        let total_experts = self.num_layers * self.num_experts;
+        let new_vram_cap = new_vram_cap.clamp(self.num_layers * 8, total_experts);
+        let all_resident = new_vram_cap >= total_experts;
+        let new_ring_cap = if all_resident {
+            0
+        } else {
+            self.cfg_rescue_ring_slots.max(16)
+        };
+
+        let pool_slots = new_vram_cap + new_ring_cap;
+        let pool_bytes = pool_slots * self.slab_bytes;
+        self.expert_pool = self.backend.alloc_device(pool_bytes)?;
+        self.vram_cap = new_vram_cap;
+        self.ring_cap = new_ring_cap;
+        self.all_resident = all_resident;
+        self.vram_slot_owner = vec![None; new_vram_cap];
+        self.vram_bytes = pool_bytes + self.num_layers * self.num_experts * 4;
+
+        // Lazily initialize Tier-2 NVMe direct reader & Tier-1 RAM pool if transitioning
+        // from an all-resident baseline (e.g. 24-32 GB GPU growing KV toward 1M).
+        if !all_resident {
+            if self.db.is_none() {
+                self.db = Some(Qwen4ExpertDatabase::open_with_layout(
+                    self.layout,
+                    self.num_layers,
+                    self.num_experts,
+                    &self.stide_path,
+                )?);
+            }
+            if self._ram_cap == 0 && self.cfg_ram_budget_mb > 0 {
+                let overflow = total_experts.saturating_sub(new_vram_cap);
+                let max_by_budget = (self.cfg_ram_budget_mb * 1024 * 1024) / self.slab_bytes;
+                let ram_cap = max_by_budget.min(overflow);
+                let mut rem = ram_cap;
+                while rem > 0 {
+                    let take = rem.min(RAM_CHUNK_SLOTS);
+                    match self.backend.alloc_pinned(take * self.slab_bytes) {
+                        Ok(pb) => {
+                            self.ram_pinned_chunks.push((pb, take));
+                            self.ram_pinned_cap += take;
+                            rem -= take;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                self.ram_pageable =
+                    vec![0u8; ram_cap.saturating_sub(self.ram_pinned_cap) * self.slab_bytes];
+                self.ram_slot_owner = vec![None; ram_cap];
+                self._ram_cap = ram_cap;
+            }
+        }
+
+        // Partition `ranked[..new_vram_cap]` into RAM hits (zero-copy DMA!) and disk loads.
+        // Assign contiguous VRAM slots (`0..from_ram.len()` for RAM hits, then sorted file-order
+        // slots for disk loads) so every disk batch transfers in ONE single ~54 MiB contiguous H2D DMA!
+        let mut from_ram: Vec<(usize, usize, usize)> = Vec::new();
+        let mut from_disk: Vec<(usize, usize)> = Vec::new();
+        for &(l, e) in ranked.iter().take(new_vram_cap) {
+            match self.tier_map[l][e] {
+                ExpertTier::RamWarm(rslot) => from_ram.push((l, e, rslot)),
+                _ => from_disk.push((l, e)),
+            }
+        }
+        let mut next_vslot = 0usize;
+
+        // 1. DMA experts already in Tier-1 RAM straight into VRAM, freeing their RAM slots.
+        if !from_ram.is_empty() {
+            let mut dma_used = 0usize;
+            for &(l, e, rslot) in &from_ram {
+                let vslot = next_vslot;
+                next_vslot += 1;
+                self.dma_ram_slot_to_vram(rslot, vslot * self.slab_bytes, &mut dma_used, self.copy_stream)?;
+                self.ram_slot_owner[rslot] = None;
+                self.slot_tables_host[l][e] = vslot as u32;
+                self.vram_slot_owner[vslot] = Some((l, e));
+                self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
+            }
+            self.backend.sync_stream(self.copy_stream)?;
+        }
+
+        // 2. Stream remaining VRAM experts sequentially in file-offset order (`(layer, exp)`).
+        let mut free_ram_slots: Vec<usize> = self
+            .ram_slot_owner
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.is_none().then_some(i))
+            .collect();
+        let mut ram_fill: Vec<(usize, usize, usize)> = Vec::new();
+        if !all_resident && !free_ram_slots.is_empty() {
+            for &(l, e) in ranked.iter().skip(new_vram_cap) {
+                if free_ram_slots.is_empty() {
+                    break;
+                }
+                if matches!(self.tier_map[l][e], ExpertTier::NvmeCold) {
+                    let rslot = free_ram_slots.pop().unwrap();
+                    ram_fill.push((l, e, rslot));
+                }
+            }
+        }
+
+        if !from_disk.is_empty() || !ram_fill.is_empty() {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut bulk_file = std::fs::File::open(&self.stide_path)?;
+            let mut toc_hdr = vec![0u8; 16 + total_experts * 16];
+            bulk_file.read_exact(&mut toc_hdr)?;
+            let slab_offset = |layer: usize, exp: usize| -> u64 {
+                let idx = layer * self.num_experts + exp;
+                let o = 16 + idx * 16;
+                u64::from_le_bytes(toc_hdr[o..o + 8].try_into().unwrap())
+            };
+
+            from_disk.sort_unstable();
+            let slab_bytes = self.slab_bytes;
+            let stide_path = &self.stide_path;
+            let n_threads = 4usize.min(self.dma_pinned_slots.max(1));
+
+            for chunk in from_disk.chunks(self.dma_pinned_slots) {
+                let batch_start_vslot = next_vslot;
+                let batch_len = chunk.len();
+                let mut offsets = Vec::with_capacity(batch_len);
+                for &(l, e) in chunk {
+                    let vslot = next_vslot;
+                    next_vslot += 1;
+                    offsets.push(slab_offset(l, e));
+                    self.slot_tables_host[l][e] = vslot as u32;
+                    self.vram_slot_owner[vslot] = Some((l, e));
+                    self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
+                }
+
+                // Parallel 4-thread NVMe/OS-cache read into disjoint slices of `dma_pinned` for full queue depth.
+                let per_t = batch_len.div_ceil(n_threads).max(1);
+                let io_res: std::io::Result<()> = unsafe {
+                    let dst_all = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                    let dst_active = &mut dst_all[..batch_len * slab_bytes];
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(n_threads);
+                        for (t_idx, (dst_part, off_part)) in dst_active
+                            .chunks_mut(per_t * slab_bytes)
+                            .zip(offsets.chunks(per_t))
+                            .enumerate()
+                        {
+                            let _ = t_idx;
+                            handles.push(s.spawn(move || -> std::io::Result<()> {
+                                let mut f = std::fs::File::open(stide_path)?;
+                                let mut cur = u64::MAX;
+                                for (k, &off) in off_part.iter().enumerate() {
+                                    if cur != off {
+                                        f.seek(SeekFrom::Start(off))?;
+                                        cur = off;
+                                    }
+                                    f.read_exact(&mut dst_part[k * slab_bytes..(k + 1) * slab_bytes])?;
+                                    cur += slab_bytes as u64;
+                                }
+                                Ok(())
+                            }));
+                        }
+                        for h in handles {
+                            h.join().expect("resize io thread panicked")?;
+                        }
+                        Ok(())
+                    })
+                };
+                io_res?;
+
+                self.backend.memcpy_h2d_async(
+                    self.expert_pool,
+                    batch_start_vslot * slab_bytes,
+                    self.dma_pinned,
+                    0,
+                    batch_len * slab_bytes,
+                    self.copy_stream,
+                )?;
+                self.backend.sync_stream(self.copy_stream)?;
+            }
+
+            // 3. Populate freed/new Tier-1 RAM slots sequentially so evicted hot experts stay warm!
+            if !ram_fill.is_empty() {
+                let mut cur_file_pos = toc_hdr.len() as u64;
+                ram_fill.sort_unstable_by_key(|&(l, e, _)| (l, e));
+                for &(l, e, rslot) in &ram_fill {
+                    let off = slab_offset(l, e);
+                    if cur_file_pos != off {
+                        bulk_file.seek(SeekFrom::Start(off))?;
+                        cur_file_pos = off;
+                    }
+                    if rslot < self.ram_pinned_cap {
+                        let ci = rslot / RAM_CHUNK_SLOTS;
+                        let si = rslot % RAM_CHUNK_SLOTS;
+                        unsafe {
+                            let dst = self.backend.pinned_as_mut_slice(self.ram_pinned_chunks[ci].0)?;
+                            bulk_file.read_exact(
+                                &mut dst[si * self.slab_bytes..(si + 1) * self.slab_bytes],
+                            )?;
+                        }
+                    } else {
+                        let pi = rslot - self.ram_pinned_cap;
+                        bulk_file.read_exact(
+                            &mut self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes],
+                        )?;
+                    }
+                    cur_file_pos += self.slab_bytes as u64;
+                    self.ram_slot_owner[rslot] = Some((l, e));
+                    self.tier_map[l][e] = ExpertTier::RamWarm(rslot);
+                }
+            }
+        }
+
+        // 4. Upload all layer slot tables to GPU.
+        for l in 0..self.num_layers {
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+                let src = std::slice::from_raw_parts(
+                    self.slot_tables_host[l].as_ptr() as *const u8,
+                    self.num_experts * 4,
+                );
+                dst[..self.num_experts * 4].copy_from_slice(src);
+            }
+            self.backend.memcpy_h2d_async(
+                self.slot_tables_gpu[l],
+                0,
+                self.slot_update_pinned,
+                0,
+                self.num_experts * 4,
+                self.copy_stream,
+            )?;
+            self.backend.sync_stream(self.copy_stream)?;
+        }
+
+        // 5. Refresh residency stats.
+        let ram_warm = self.ram_slot_owner.iter().filter(|o| o.is_some()).count();
+        self.stats.vram_resident = new_vram_cap;
+        self.stats.ram_warm = ram_warm;
+        self.stats.nvme_cold = total_experts.saturating_sub(new_vram_cap + ram_warm);
+        self.stats.rescue_ring_slots = new_ring_cap;
+        Ok(())
+    }
+
     /// Captures a host-only `ExpertMap` snapshot for `GET /v1/expert-map`.
     pub fn snapshot_expert_map(
         &self,
@@ -1637,7 +1971,9 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         self.maybe_save_priors(1);
         let _ = self.backend.destroy_event(self.route_ready_event);
         let _ = self.backend.destroy_event(self.rescue_done_event);
-        let _ = self.backend.free_device(self.expert_pool);
+        if self.expert_pool.id != 0 {
+            let _ = self.backend.free_device(self.expert_pool);
+        }
         for &b in &self.slot_tables_gpu {
             let _ = self.backend.free_device(b);
         }

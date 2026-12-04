@@ -94,6 +94,10 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(32_768);
+    let mut kv_initial_tokens: usize = std::env::var("SMALLTIDE_KV_INITIAL_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32_768);
     let mut lanes: usize = std::env::var("SMALLTIDE_LANES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -164,6 +168,10 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
             }
             "--max-seq" if i + 1 < args.len() => {
                 max_seq = args[i + 1].parse().unwrap_or(max_seq);
+                i += 2;
+            }
+            "--kv-initial-tokens" if i + 1 < args.len() => {
+                kv_initial_tokens = args[i + 1].parse().unwrap_or(kv_initial_tokens);
                 i += 2;
             }
             "--lanes" if i + 1 < args.len() => {
@@ -255,6 +263,7 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
     }
     cfg.mtp_k = mtp_k.clamp(1, 7);
     cfg.max_seq = max_seq;
+    cfg.kv_initial_tokens = kv_initial_tokens;
     cfg.lanes = lanes.max(1);
     cfg.prefill_chunk = prefill_chunk;
     cfg.dense_precision = dense_prec;
@@ -2136,6 +2145,11 @@ fn format_tide_stats<B: ComputeBackend>(
         "rescue_disk_reads": ps.nvme_rescues,
         "lanes": engine.num_lanes(),
         "max_seq": engine.max_seq(),
+        "kv_pool_tokens": engine.kv_pool_tokens(),
+        "kv_elastic": engine.is_kv_elastic(),
+        "kv_expanded": engine.kv_is_expanded(),
+        "vram_resident_experts": engine.pager.vram_cap,
+        "total_experts": ps.total_experts,
         "prefix_cache": {
             "live_hits": pstats.live_hits,
             "park_hits": pstats.park_hits,
@@ -2312,6 +2326,11 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     let mut last_map_poll: Option<Instant> = None;
     let mut last_prefill_info: Option<(usize, f64, f64)> = None;
     let mut decoded_tokens_total: u64 = 0;
+    let idle_shrink_secs: u64 = std::env::var("SMALLTIDE_KV_IDLE_SHRINK_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300);
+    let mut idle_since: Option<Instant> = None;
 
     let handle_admin = |msg: ServerMsg,
                             engine: &mut Qwen4Engine<B>,
@@ -2407,20 +2426,99 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 }
                 rebalanced_since_work = true;
             }
-            match msg_rx.recv() {
-                Ok(m) => handle_admin(
-                    m,
-                    &mut engine,
-                    &mut pending,
-                    &active,
-                    &mut use_dflash,
-                    &mut prefix_cache_enabled,
-                    &mut last_map_poll,
-                    last_prefill_info,
-                    decoded_tokens_total,
-                ),
-                Err(_) => break,
+            if idle_shrink_secs > 0 && engine.kv_is_expanded() {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                let wait = std::time::Duration::from_secs(idle_shrink_secs)
+                    .saturating_sub(since.elapsed());
+                let timed_out = if wait.is_zero() {
+                    true
+                } else {
+                    match msg_rx.recv_timeout(wait) {
+                        Ok(m) => {
+                            handle_admin(
+                                m,
+                                &mut engine,
+                                &mut pending,
+                                &active,
+                                &mut use_dflash,
+                                &mut prefix_cache_enabled,
+                                &mut last_map_poll,
+                                last_prefill_info,
+                                decoded_tokens_total,
+                            );
+                            false
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => true,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
+                if timed_out {
+                    while let Ok(m) = msg_rx.try_recv() {
+                        handle_admin(
+                            m,
+                            &mut engine,
+                            &mut pending,
+                            &active,
+                            &mut use_dflash,
+                            &mut prefix_cache_enabled,
+                            &mut last_map_poll,
+                            last_prefill_info,
+                            decoded_tokens_total,
+                        );
+                    }
+                    if pending.is_empty() {
+                        let mut blocking = engine.kv_lanes_blocking_shrink();
+                        blocking.sort_by_key(|&l| lane_meta[l].last_used_tick);
+                        for l in blocking {
+                            let pos = engine.lane_pos(l);
+                            if prefix_cache_enabled {
+                                park_lane_if_eligible(
+                                    &engine,
+                                    l,
+                                    &mut lane_meta[l],
+                                    &mut parked,
+                                    max_checkpoints,
+                                );
+                            }
+                            let _ = engine.reset_lane(l);
+                            lane_meta[l].clear();
+                            if pos > 0 {
+                                eprintln!(
+                                    "[qwen4-kv-elastic] idle shrink: released lane {l} ({pos} tokens)"
+                                );
+                            }
+                        }
+                        match engine.maybe_shrink_kv_pool() {
+                            Ok(true) => {
+                                *stats_json.lock().unwrap() =
+                                    format_tide_stats(&engine, &pstats, &parked);
+                            }
+                            Ok(false) => {}
+                            Err(e) => eprintln!("[qwen4-kv-elastic] idle shrink failed: {e}"),
+                        }
+                        idle_since = Some(Instant::now());
+                        continue;
+                    }
+                }
+            } else {
+                idle_since = None;
+                match msg_rx.recv() {
+                    Ok(m) => handle_admin(
+                        m,
+                        &mut engine,
+                        &mut pending,
+                        &active,
+                        &mut use_dflash,
+                        &mut prefix_cache_enabled,
+                        &mut last_map_poll,
+                        last_prefill_info,
+                        decoded_tokens_total,
+                    ),
+                    Err(_) => break,
+                }
             }
+        } else {
+            idle_since = None;
         }
         while let Ok(m) = msg_rx.try_recv() {
             handle_admin(
@@ -2584,6 +2682,37 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
             lane_meta[lane].last_used_tick = tick;
             lane_meta[lane].cacheable = use_pc;
+            // Reclaim KV pages from idle sibling lanes if needed, then reserve elastic KV upfront
+            // so long prompts resize the KV pool ONCE instead of repeatedly across chunks.
+            {
+                let need_total_pages = (job.prompt_ids.len() + 64).min(max_seq).div_ceil(64);
+                let additional = need_total_pages.saturating_sub(engine.lanes[lane].pages.len());
+                if additional > engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages() {
+                    let mut idle_others: Vec<usize> = (0..n_lanes)
+                        .filter(|&l| l != lane && active[l].is_none() && !engine.lanes[l].pages.is_empty())
+                        .collect();
+                    idle_others.sort_by_key(|&l| lane_meta[l].last_used_tick);
+                    for other in idle_others {
+                        if additional <= engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages() {
+                            break;
+                        }
+                        if prefix_cache_enabled {
+                            park_lane_if_eligible(
+                                &engine,
+                                other,
+                                &mut lane_meta[other],
+                                &mut parked,
+                                max_checkpoints,
+                            );
+                        }
+                        let _ = engine.reset_lane(other);
+                        lane_meta[other].clear();
+                    }
+                }
+                if let Err(e) = engine.reserve_kv_for_prompt(lane, job.prompt_ids.len() + 64) {
+                    eprintln!("[qwen4-kv-elastic] upfront reserve failed: {e}");
+                }
+            }
             if !job.images.is_empty() {
                 let spans: Vec<Qwen4ImageSpan> = job
                     .images

@@ -7,6 +7,8 @@
 //! - Page size = `64` token positions (`QWEN4_KV_PAGE_POS = 64`), matching `qwen4_ops.cuh`.
 
 use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 pub const QWEN4_KV_PAGE_POS: usize = 64;
@@ -98,11 +100,29 @@ pub struct Qwen4KvPool<B: ComputeBackend> {
     pub v_cache: Vec<DeviceBuf>,
     /// Per QSA layer: `v_scales [total_pages * 64, n_kv_heads]` f32
     pub v_scales: Vec<DeviceBuf>,
-    free_pages: Vec<u32>,
+    /// Min-heap of free physical page indices so allocations always pack into the lowest IDs
+    /// (allowing elastic KV shrinking back to `init_pages` without fragmentation).
+    free_pages: BinaryHeap<Reverse<u32>>,
     pub vram_bytes: usize,
 }
 
+/// Total VRAM bytes per physical page across all `num_qsa_layers`.
+pub fn qwen4_kv_bytes_per_page(num_qsa_layers: usize, n_kv_heads: usize, head_dim: usize) -> usize {
+    let kv_page = QWEN4_KV_PAGE_POS * n_kv_heads * head_dim;
+    let sc_page = QWEN4_KV_PAGE_POS * n_kv_heads * 4;
+    num_qsa_layers * 2 * (kv_page + sc_page)
+}
+
 impl<B: ComputeBackend> Qwen4KvPool<B> {
+    /// Total VRAM bytes per physical page across all `num_qsa_layers`.
+    pub fn bytes_per_page_for(num_qsa_layers: usize, n_kv_heads: usize, head_dim: usize) -> usize {
+        qwen4_kv_bytes_per_page(num_qsa_layers, n_kv_heads, head_dim)
+    }
+
+    pub fn bytes_per_page(&self) -> usize {
+        Self::bytes_per_page_for(self.num_qsa_layers, self.n_kv_heads, self.head_dim)
+    }
+
     pub fn allocate(
         backend: Arc<B>,
         num_qsa_layers: usize,
@@ -129,7 +149,7 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
             vram_bytes += 2 * (kv_bytes + sc_bytes);
         }
 
-        let free_pages: Vec<u32> = (0..total_pages as u32).rev().collect();
+        let free_pages: BinaryHeap<Reverse<u32>> = (0..total_pages as u32).map(Reverse).collect();
         Ok(Self {
             backend,
             num_qsa_layers,
@@ -149,8 +169,12 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
         self.free_pages.len()
     }
 
+    pub fn used_page_count(&self) -> usize {
+        self.total_pages.saturating_sub(self.free_pages.len())
+    }
+
     pub fn alloc_page(&mut self) -> Result<u32> {
-        self.free_pages.pop().ok_or_else(|| {
+        self.free_pages.pop().map(|Reverse(p)| p).ok_or_else(|| {
             SmallTideError::Backend {
                 backend: "qwen4-kv",
                 message: format!(
@@ -163,7 +187,115 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
     }
 
     pub fn free_pages(&mut self, pages: &[u32]) {
-        self.free_pages.extend_from_slice(pages);
+        for &p in pages {
+            self.free_pages.push(Reverse(p));
+        }
+    }
+
+    /// Resizes the shared FP8 KV pool to `new_total_pages`, preserving pages `0..live_pages_bound.min(new_total_pages)`.
+    ///
+    /// Stages live data into temporary host RAM and frees ALL old device buffers BEFORE allocating
+    /// the new buffers so old + new KV buffers never coexist in VRAM (prevents Windows WDDM spills).
+    pub fn resize_buffers(
+        &mut self,
+        new_total_pages: usize,
+        live_pages_bound: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let new_total_pages = new_total_pages.max(16);
+        let old_pages = self.total_pages;
+        if new_total_pages == old_pages {
+            return Ok(());
+        }
+        let copy_pages = live_pages_bound.min(old_pages).min(new_total_pages);
+        let page_kv_bytes = QWEN4_KV_PAGE_POS * self.n_kv_heads * self.head_dim;
+        let page_sc_bytes = QWEN4_KV_PAGE_POS * self.n_kv_heads * 4;
+        let copy_kv_bytes = copy_pages * page_kv_bytes;
+        let copy_sc_bytes = copy_pages * page_sc_bytes;
+
+        // 1. Stage live pages [0..copy_pages) into host RAM (skipped when `copy_pages == 0`, e.g. idle shrink!).
+        let mut saved_k: Vec<Vec<u8>> = Vec::with_capacity(self.num_qsa_layers);
+        let mut saved_ks: Vec<Vec<u8>> = Vec::with_capacity(self.num_qsa_layers);
+        let mut saved_v: Vec<Vec<u8>> = Vec::with_capacity(self.num_qsa_layers);
+        let mut saved_vs: Vec<Vec<u8>> = Vec::with_capacity(self.num_qsa_layers);
+        if copy_pages > 0 {
+            self.backend.sync_stream(stream)?;
+            for l in 0..self.num_qsa_layers {
+                let mut bk = vec![0u8; copy_kv_bytes];
+                let mut bks = vec![0u8; copy_sc_bytes];
+                let mut bv = vec![0u8; copy_kv_bytes];
+                let mut bvs = vec![0u8; copy_sc_bytes];
+                self.backend.memcpy_d2h_sync(&mut bk, self.k_cache[l].slice(0, copy_kv_bytes), 0, stream)?;
+                self.backend.memcpy_d2h_sync(&mut bks, self.k_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
+                self.backend.memcpy_d2h_sync(&mut bv, self.v_cache[l].slice(0, copy_kv_bytes), 0, stream)?;
+                self.backend.memcpy_d2h_sync(&mut bvs, self.v_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
+                saved_k.push(bk);
+                saved_ks.push(bks);
+                saved_v.push(bv);
+                saved_vs.push(bvs);
+            }
+        }
+
+        // 2. Free ALL old device buffers BEFORE allocating new ones (0 peak VRAM spike!).
+        for b in self.k_cache.drain(..) {
+            self.backend.free_device(b)?;
+        }
+        for b in self.k_scales.drain(..) {
+            self.backend.free_device(b)?;
+        }
+        for b in self.v_cache.drain(..) {
+            self.backend.free_device(b)?;
+        }
+        for b in self.v_scales.drain(..) {
+            self.backend.free_device(b)?;
+        }
+
+        // 3. Allocate resized buffers.
+        let new_kv_bytes = new_total_pages * page_kv_bytes;
+        let new_sc_bytes = new_total_pages * page_sc_bytes;
+        let mut vram_bytes = 0usize;
+        for _ in 0..self.num_qsa_layers {
+            self.k_cache.push(self.backend.alloc_device(new_kv_bytes)?);
+            self.k_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+            self.v_cache.push(self.backend.alloc_device(new_kv_bytes)?);
+            self.v_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+            vram_bytes += 2 * (new_kv_bytes + new_sc_bytes);
+        }
+
+        // 4. Restore staged live pages via a temporary chunked pinned buffer.
+        if copy_pages > 0 {
+            let chunk_bytes = copy_kv_bytes.max(copy_sc_bytes).min(16usize << 20).max(4096);
+            let stage = self.backend.alloc_pinned(chunk_bytes)?;
+            let copy_res: Result<()> = (|| {
+                for l in 0..self.num_qsa_layers {
+                    h2d_via_pinned(&*self.backend, self.k_cache[l], 0, &saved_k[l], stage, stream)?;
+                    h2d_via_pinned(&*self.backend, self.k_scales[l], 0, &saved_ks[l], stage, stream)?;
+                    h2d_via_pinned(&*self.backend, self.v_cache[l], 0, &saved_v[l], stage, stream)?;
+                    h2d_via_pinned(&*self.backend, self.v_scales[l], 0, &saved_vs[l], stage, stream)?;
+                }
+                Ok(())
+            })();
+            let _ = self.backend.free_pinned(stage);
+            copy_res?;
+        }
+
+        // 5. Update pool capacity and min-heap free list.
+        if new_total_pages > old_pages {
+            for p in old_pages as u32..new_total_pages as u32 {
+                self.free_pages.push(Reverse(p));
+            }
+        } else {
+            let limit = new_total_pages as u32;
+            let kept: Vec<Reverse<u32>> = self
+                .free_pages
+                .drain()
+                .filter(|&Reverse(p)| p < limit)
+                .collect();
+            self.free_pages = BinaryHeap::from(kept);
+        }
+        self.total_pages = new_total_pages;
+        self.vram_bytes = vram_bytes;
+        Ok(())
     }
 
     /// Uploads a sequence's page table (`Vec<u32>`) into `dst_gpu` via `pinned`.
@@ -362,5 +494,38 @@ impl<B: ComputeBackend> Drop for Qwen4KvPool<B> {
         for b in self.v_scales.drain(..) {
             let _ = self.backend.free_device(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_per_page_matches_qwen4_qsa_geometry() {
+        // 10 QSA layers, 2 KV heads, 256 head_dim, 64 positions/page:
+        // K+V FP8 = 2 * 64 * 512 = 65,536 B; K+V f32 scales = 2 * 64 * 2 * 4 = 1,024 B -> 66,560 B/layer -> 665,600 B total.
+        let bpp = qwen4_kv_bytes_per_page(10, 2, 256);
+        assert_eq!(bpp, 665_600);
+        // 32K tokens = 512 pages = 340,787,200 B (~325 MiB)
+        assert_eq!(512 * bpp, 340_787_200);
+    }
+
+    #[test]
+    fn min_heap_free_pages_packs_lowest_ids_first() {
+        let mut heap: BinaryHeap<Reverse<u32>> = (0..16u32).map(Reverse).collect();
+        let p0 = heap.pop().unwrap().0;
+        let p1 = heap.pop().unwrap().0;
+        let p2 = heap.pop().unwrap().0;
+        assert_eq!((p0, p1, p2), (0, 1, 2));
+        // Free out of order, then add grown pages 16..24 -> next allocs MUST still pull 0, 1, 2 first!
+        heap.push(Reverse(2));
+        heap.push(Reverse(0));
+        heap.push(Reverse(1));
+        for p in 16..24u32 {
+            heap.push(Reverse(p));
+        }
+        let next: Vec<u32> = (0..4).map(|_| heap.pop().unwrap().0).collect();
+        assert_eq!(next, vec![0, 1, 2, 3]);
     }
 }
