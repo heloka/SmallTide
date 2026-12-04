@@ -1320,6 +1320,16 @@ function caption() {
 // ---------------------------------------------------------------- counts, the focal gauge, the table
 let statEls = [], statTw = [];
 function tps() { const wall = Date.now(); let n = 0; for (let i = routes.length - 1; i >= 0 && wall - routes[i].t < 3000; i--) n++; return n / 3; }
+let paceHist = [];
+function paceRate(total) {
+  if (total == null) return tps();
+  const now = Date.now();
+  if (paceHist.length && total < paceHist[paceHist.length - 1][1]) paceHist = [];
+  paceHist.push([now, total]);
+  while (paceHist.length > 2 && now - paceHist[0][0] > 3000) paceHist.shift();
+  const [t0, c0] = paceHist[0];
+  return now - t0 >= 400 ? (total - c0) * 1000 / (now - t0) : 0;
+}
 function liveMiss() {
   let p = 0, m = 0;
   for (let i = routes.length - 1, c = 0; i >= 0 && c < 64; i--, c++) { p += routes[i].ex.length; m += routes[i].nMiss; }
@@ -1343,7 +1353,7 @@ function counts() {
   const rows = [
     ["resident", d.counts.resident, "of " + fmt(d.total_experts), ""],
     ["missed", liveMiss(), "% of the last 64 tokens' picks, not rescued", "pct"],
-    ["pace", tps(), "tokens a second", "dec"],
+    ["pace", paceRate(d.decoded_tokens ?? null), "tokens a second", "dec"],
     ["prefill", d.prefill ? Math.round(d.prefill.tok_s) : null, d.prefill ? "tok/s (" + fmt(d.prefill.tokens) + " tok)" : "tok/s", ""],
     ["disk reads", diskRate(ctr["disk reads"] ?? null), "a second with the GPU waiting · " + fmt(ctr["background reads"] ?? 0) + " more in the background since boot", "warn"],
     ["rescued", ctr["inline rescues"] ?? null, "since boot", ""],

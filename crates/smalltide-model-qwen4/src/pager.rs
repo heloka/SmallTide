@@ -1443,6 +1443,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             ("ram_rescues", self.stats.ram_rescues as f64),
             ("nvme_rescues", self.stats.nvme_rescues as f64),
             ("promotions", self.stats.bulk_promotions as f64),
+            ("disk reads", self.stats.nvme_rescues as f64),
+            ("inline rescues", (self.stats.ram_rescues + self.stats.nvme_rescues) as f64),
+            ("experts moved", self.stats.bulk_promotions as f64),
         ];
         counters.extend(extra_counters);
 

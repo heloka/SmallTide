@@ -2311,6 +2311,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     let mut prefix_cache_enabled = prefix_cache_on;
     let mut last_map_poll: Option<Instant> = None;
     let mut last_prefill_info: Option<(usize, f64, f64)> = None;
+    let mut decoded_tokens_total: u64 = 0;
 
     let handle_admin = |msg: ServerMsg,
                             engine: &mut Qwen4Engine<B>,
@@ -2319,7 +2320,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             use_dflash: &mut bool,
                             prefix_cache_enabled: &mut bool,
                             last_map_poll: &mut Option<Instant>,
-                            last_prefill_info: Option<(usize, f64, f64)>| {
+                            last_prefill_info: Option<(usize, f64, f64)>,
+                            decoded_tokens_total: u64| {
         match msg {
             ServerMsg::Job(j) => pending.push_back(j),
             ServerMsg::ExpertMap {
@@ -2339,6 +2341,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     &ask,
                     include_text.then_some(&text as &dyn Fn(u32) -> String),
                 );
+                v["decoded_tokens"] = serde_json::json!(decoded_tokens_total);
                 if let Some((toks, tps, pure_tps)) = last_prefill_info {
                     v["prefill"] = serde_json::json!({
                         "tokens": toks,
@@ -2414,6 +2417,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     &mut prefix_cache_enabled,
                     &mut last_map_poll,
                     last_prefill_info,
+                    decoded_tokens_total,
                 ),
                 Err(_) => break,
             }
@@ -2428,6 +2432,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 &mut prefix_cache_enabled,
                 &mut last_map_poll,
                 last_prefill_info,
+                decoded_tokens_total,
             );
         }
 
@@ -2802,12 +2807,13 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             .filter(|&l| matches!(active[l], Some(ActiveJob { phase: LanePhase::Decode { .. }, .. })))
             .collect();
 
-        let finalize_emitted_lane = |lane: usize,
+        let mut finalize_emitted_lane = |lane: usize,
                                      mut act: ActiveJob,
                                      emitted: &[u32],
                                      engine: &Qwen4Engine<B>,
                                      lm: &mut LanePrefixState<Qwen4PrefixCheckpoint>|
          -> Option<ActiveJob> {
+            decoded_tokens_total += emitted.len() as u64;
             let LanePhase::Decode {
                 mut cur,
                 mut generated,
