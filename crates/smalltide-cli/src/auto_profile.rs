@@ -491,17 +491,17 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: 256,
         }
     } else if usable_gib >= 13.8 {
-        // 16 GB headless: ~14.3 GiB real VRAM with 10600 MB expert pool (leaves room for CUDA/HIP ctx + transient vision).
+        // 16 GB headless: ~14.3 GiB real VRAM with 128K QSA KV + 9900 MB expert pool.
         let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 6) * 1024;
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
-            tier_label: "16 GB headless (TideLM 3-tier NVFP4 paging, 64K ctx)",
+            tier_label: "16 GB headless (TideLM 3-tier NVFP4 paging, 128K ctx)",
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
-            max_seq: 65_536,
-            max_tokens: 65_536,
+            max_seq: 131_072,
+            max_tokens: 131_072,
             lanes: 2,
             prefill_chunk: 256,
             moe_native: false,
@@ -510,7 +510,7 @@ pub fn plan_qwen4_profile(
             prefix_cache_convs: 4,
             dense_prec: "fp8",
             lm_head_prec: "fp8",
-            expert_vram_mb: 10_600,
+            expert_vram_mb: 9_900,
             expert_ram_mb,
             ple_ram_mb: 64,
         }
@@ -894,8 +894,8 @@ mod tests {
             df2.clone(),
             false,
         );
-        assert_eq!(p16h.max_seq, 65_536);
-        assert_eq!(p16h.expert_vram_mb, 10_600);
+        assert_eq!(p16h.max_seq, 131_072);
+        assert_eq!(p16h.expert_vram_mb, 9_900);
         assert_eq!(p16h.expert_ram_mb, 6_144);
         assert_eq!(p16h.dense_prec, "fp8");
 

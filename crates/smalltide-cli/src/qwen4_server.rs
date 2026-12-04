@@ -922,6 +922,7 @@ fn handle_http_client(
     stats_json: Arc<Mutex<String>>,
     vision_enabled: bool,
     vision_max_tokens: usize,
+    max_seq: usize,
 ) {
     let is_loopback = stream
         .peer_addr()
@@ -968,11 +969,17 @@ fn handle_http_client(
         return;
     }
     if method == "GET" && path == "/v1/models" {
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            r#"{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model"}]}"#,
-        );
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [{
+                "id": "qwen4-35b-a3b",
+                "object": "model",
+                "max_model_len": max_seq,
+                "context_length": max_seq,
+            }]
+        })
+        .to_string();
+        write_http_json(&mut stream, "200 OK", &payload);
         return;
     }
     if method == "GET" && path == "/expert-map" {
@@ -1109,6 +1116,38 @@ fn handle_http_client(
                     .unwrap_or(0xCAFE_BABE)
             })
             ^ 0x9E37_79B9_7F4A_7C15;
+
+        if prompt_ids.is_empty() {
+            let payload = serde_json::json!({
+                "error": {
+                    "message": "empty prompt",
+                    "type": "invalid_request_error",
+                    "param": "prompt",
+                    "code": "invalid_request_error"
+                }
+            })
+            .to_string();
+            write_http_json(&mut stream, "400 Bad Request", &payload);
+            return;
+        }
+        if prompt_ids.len() + 2 > max_seq {
+            let msg = format!(
+                "This model's maximum context length is {max_seq} tokens. However, your prompt resulted in {} tokens. Please reduce the length of the prompt.",
+                prompt_ids.len()
+            );
+            eprintln!("[qwen4-server] rejected (400 context_length_exceeded): prompt={} > max_seq={max_seq}", prompt_ids.len());
+            let payload = serde_json::json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "param": "prompt",
+                    "code": "context_length_exceeded"
+                }
+            })
+            .to_string();
+            write_http_json(&mut stream, "400 Bad Request", &payload);
+            return;
+        }
 
         let (ev_tx, ev_rx) = mpsc::channel::<TokEvent>();
         let job = ChatJob {
@@ -1414,6 +1453,40 @@ fn handle_http_client(
         if max_tokens_from_client { "client" } else { "default" },
         stop_strings.len(),
     );
+    if prompt_ids.is_empty() {
+        let payload = serde_json::json!({
+            "error": {
+                "message": "empty prompt",
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "invalid_request_error"
+            }
+        })
+        .to_string();
+        write_http_json(&mut stream, "400 Bad Request", &payload);
+        return;
+    }
+    if prompt_ids.len() + 2 > max_seq {
+        let msg = format!(
+            "This model's maximum context length is {max_seq} tokens. However, your messages resulted in {} tokens. Please reduce the length of the messages.",
+            prompt_ids.len()
+        );
+        eprintln!(
+            "[qwen4-server] rejected (400 context_length_exceeded): prompt={} > max_seq={max_seq}",
+            prompt_ids.len()
+        );
+        let payload = serde_json::json!({
+            "error": {
+                "message": msg,
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded"
+            }
+        })
+        .to_string();
+        write_http_json(&mut stream, "400 Bad Request", &payload);
+        return;
+    }
     let job = ChatJob {
         prompt_ids,
         images,
@@ -2223,7 +2296,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             let tx = msg_tx.clone();
             let st = Arc::clone(&stats_clone);
             std::thread::spawn(move || {
-                handle_http_client(stream, t, tx, st, vision_enabled, vision_max_tokens)
+                handle_http_client(stream, t, tx, st, vision_enabled, vision_max_tokens, max_seq)
             });
         }
     });
