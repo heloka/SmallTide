@@ -66,6 +66,8 @@ RUN apt-get update \
  && ldd "/opt/rocm/core-${ROCM}/lib/libamdhip64.so.7" | { ! grep "not found"; }
 
 COPY --from=build /out /opt/smalltide
+COPY bench/cloud_bench.sh /opt/smalltide/bench/cloud_bench.sh
+RUN chmod 755 /opt/smalltide/bench/cloud_bench.sh
 COPY docker/entrypoint.sh /usr/local/bin/smalltide-entrypoint
 
 # /data holds .env, the model weights, experts.stide and the learned routing priors.

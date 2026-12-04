@@ -27,13 +27,16 @@ cd "$DATA" || die "$DATA is not available; mount a volume there (-v smalltide-da
 ensure_env() {
     [[ -f .env ]] && return
     local config="${SMALLTIDE_CONFIG:-headless}"
+    local engine="${SMALLTIDE_ENGINE:-inkling2}"
     [[ "$config" == headless || "$config" == monitor ]] \
         || die "SMALLTIDE_CONFIG must be headless or monitor (got '$config')"
-    cp "$APP/.env.$config.example" .env
+    local tpl="$APP/.env.${engine}.${config}.example"
+    [[ -f "$tpl" ]] || tpl="$APP/.env.inkling2.${config}.example"
+    cp "$tpl" .env
     # Inside the container, bind all container interfaces so Docker/Podman host port forwarding
     # (which defaults to 127.0.0.1:8000 on the host) can reach the server.
     sed -i 's/^SMALLTIDE_HOST=127\.0\.0\.1$/SMALLTIDE_HOST=0.0.0.0/' .env
-    log "Created $DATA/.env from the $config template; edit it to tune, then restart."
+    log "Created $DATA/.env from $(basename "$tpl"); edit it to tune, then restart."
 }
 
 check_devices() {
@@ -79,8 +82,17 @@ setup() {
 
 command="${1:-serve}"
 [[ $# -gt 0 ]] && shift
+if [[ "${BENCH_MODE:-0}" == "1" && "$command" == "serve" ]]; then
+    command="cloud-bench"
+fi
 
 case "$command" in
+    cloud-bench)
+        export SMALLTIDE_APP_DIR="$APP"
+        export BENCH_DATA_DIR="${BENCH_DATA_DIR:-$DATA}"
+        export BENCH_KEEP_ALIVE="${BENCH_KEEP_ALIVE:-1}"
+        exec "$APP/bench/cloud_bench.sh" "$@"
+        ;;
     serve)
         ensure_env
         if [[ ! -f "$(model_dir)/experts.stide" ]]; then

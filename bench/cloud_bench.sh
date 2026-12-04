@@ -62,32 +62,65 @@ cd "$DATA_DIR"
 log() { echo "[cloud-bench $(date -u +%H:%M:%S)] $*"; }
 
 # ---------------------------------------------------------------------------
-# 1. Hardware Fingerprint
+# 1. Hardware Fingerprint (NVIDIA CUDA or AMD ROCm HIP)
 # ---------------------------------------------------------------------------
+BACKEND_LABEL="CUDA"
 GPU_NAME="unknown"
 GPU_VRAM_MIB="0"
 GPU_DRIVER="unknown"
 PCIE_INFO="unknown"
-if command -v nvidia-smi >/dev/null 2>&1; then
+read_vram_used_mib() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | xargs
+        return
+    fi
+    local f
+    for f in /sys/class/drm/card*/device/mem_info_vram_used; do
+        if [[ -r "$f" ]]; then
+            awk '{ printf "%d", $1 / 1048576 }' "$f"
+            return
+        fi
+    done
+    echo 0
+}
+
+PROBE_OUT="$("$EXE" probe 2>&1 || true)"
+
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
+    BACKEND_LABEL="CUDA"
     GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)"
     GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | xargs)"
     GPU_DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | xargs)"
     PCIE_GEN="$(nvidia-smi --query-gpu=pcie.link.gen.current --format=csv,noheader | head -n1 | xargs)"
     PCIE_W="$(nvidia-smi --query-gpu=pcie.link.width.current --format=csv,noheader | head -n1 | xargs)"
     PCIE_INFO="PCIe Gen${PCIE_GEN} x${PCIE_W}"
+else
+    BACKEND_LABEL="HIP"
+    GPU_NAME="$(printf '%s\n' "$PROBE_OUT" | sed -n 's/^Device\[0\][[:space:]]*:[[:space:]]*//p' | head -n1 | xargs || true)"
+    [[ -n "$GPU_NAME" ]] || GPU_NAME="AMD Radeon"
+    GPU_DRIVER="$(printf '%s\n' "$PROBE_OUT" | sed -n 's/^HIP Runtime[[:space:]]*:[[:space:]]*//p' | head -n1 | xargs || true)"
+    [[ -n "$GPU_DRIVER" ]] || GPU_DRIVER="ROCm"
+    for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+        if [[ -r "$f" ]]; then
+            GPU_VRAM_MIB="$(awk '{ printf "%d", $1 / 1048576 }' "$f")"
+            break
+        fi
+    done
+    PCIE_INFO="$(printf '%s\n' "$PROBE_OUT" | sed -n 's/^Device arch[[:space:]]*:[[:space:]]*//p' | head -n1 | xargs || true)"
+    [[ -n "$PCIE_INFO" ]] || PCIE_INFO="ROCm HIP"
 fi
 RAM_TOTAL_GB="$(awk '/MemTotal:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
 RAM_AVAIL_GB="$(awk '/MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
 
 echo "================================================================================"
 log "SmallTide Cloud Benchmark"
-log "Engine   : $ENGINE"
+log "Engine   : $ENGINE ($BACKEND_LABEL)"
 log "GPU      : $GPU_NAME (${GPU_VRAM_MIB} MiB, driver ${GPU_DRIVER}, ${PCIE_INFO})"
 log "RAM      : ${RAM_AVAIL_GB} GiB avail / ${RAM_TOTAL_GB} GiB total"
 log "Disk     : $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " free / " $2 " total (" $1 ")" }')"
 echo "================================================================================"
 
-"$EXE" probe || true
+printf '%s\n' "$PROBE_OUT"
 
 # ---------------------------------------------------------------------------
 # 2. Generate .env via auto-profile (preserving any SMALLTIDE_* overrides)
@@ -139,10 +172,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Launch server and wait for /health (allows time for first-boot packing)
 # ---------------------------------------------------------------------------
-BASE_VRAM_MIB=0
-if command -v nvidia-smi >/dev/null 2>&1; then
-    BASE_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
-fi
+BASE_VRAM_MIB="$(read_vram_used_mib)"
 
 log "Starting smalltide-cli serve $ENV_FILE ..."
 "$EXE" serve "$ENV_FILE" > "$LOG_FILE" 2>&1 &
@@ -179,10 +209,7 @@ if [[ "$READY" -ne 1 ]]; then
     exit 1
 fi
 
-LOADED_VRAM_MIB=0
-if command -v nvidia-smi >/dev/null 2>&1; then
-    LOADED_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
-fi
+LOADED_VRAM_MIB="$(read_vram_used_mib)"
 VRAM_DELTA_MIB=$(( LOADED_VRAM_MIB - BASE_VRAM_MIB ))
 VRAM_DELTA_GIB="$(awk -v m="$VRAM_DELTA_MIB" 'BEGIN { printf "%.2f", m / 1024.0 }')"
 
@@ -218,15 +245,12 @@ done
 # ---------------------------------------------------------------------------
 # 6. Aggregate into a ready-to-paste README Markdown row + JSON report
 # ---------------------------------------------------------------------------
-PEAK_VRAM_MIB="$LOADED_VRAM_MIB"
-if command -v nvidia-smi >/dev/null 2>&1; then
-    PEAK_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
-fi
+PEAK_VRAM_MIB="$(read_vram_used_mib)"
 
-python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" <<'PYEOF'
+python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" <<'PYEOF'
 import glob, json, os, re, sys
 
-out_dir, report_txt, report_json, engine, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file = sys.argv[1:12]
+out_dir, report_txt, report_json, engine, backend_label, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file = sys.argv[1:13]
 
 order = ["prose", "code", "edit", "thinking", "random", "angry-birds", "mario"]
 results = {}
@@ -254,8 +278,9 @@ if os.path.exists(log_file):
             if "Loading experts:" in line or "Runtime VRAM:" in line:
                 loading_line += line.strip() + "\n"
 
-vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() else 0
-setup = f"**{gpu_name}** ({vram_gb_round} GB, CUDA, {pcie}, {ram_gb} GB RAM)"
+vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() and int(vram_mib) > 0 else 0
+vram_str = f"{vram_gb_round} GB, " if vram_gb_round else ""
+setup = f"**{gpu_name}** ({vram_str}{backend_label}, {pcie}, {ram_gb} GB RAM)"
 row = f"| `{engine}` | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
 
 lines = [
