@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# One-shot cloud GPU benchmark runner for SmallTide (SaladCloud / Vast.ai / RunPod / any Linux GPU host).
+#
+# What it does:
+#   1. Prints GPU / PCIe / RAM / disk fingerprint + `smalltide-cli probe`.
+#   2. Auto-generates `.env` via `auto-profile` (with any SMALLTIDE_* env overrides preserved).
+#   3. Downloads Qwen4-35B-A3B-NVFP4 + DFlash 2 (or Inkling-2-Mini) if not already present.
+#   4. Starts `smalltide-cli serve`, logs real VRAM usage + Tier-0/Tier-1/Tier-2 residency.
+#   5. Runs `bench/bench.py` across BENCH_WORKLOADS and prints a ready-to-paste README Markdown row.
+#   6. If BENCH_KEEP_ALIVE=1 (default in Docker / SaladCloud), serves the results on HTTP :8000 so
+#      SaladCloud does not restart-loop the container when benchmarking finishes.
+#
+# Key env knobs (all optional):
+#   BENCH_ENGINE        qwen4 (default) | inkling2
+#   BENCH_WORKLOADS     "prose code edit thinking random angry-birds mario"
+#   BENCH_RUNS          override runs per workload (default: bench.py defaults: 3 / 1 for games)
+#   BENCH_KEEP_ALIVE    1 = hold HTTP status server after finish (default: 0 standalone, 1 in Docker)
+#   BENCH_PORT          port for post-bench status server (default: 8000)
+#   BENCH_DATA_DIR      where models + results live (default: /data if writable, else $PWD)
+#   HF_TOKEN            optional Hugging Face token for faster downloads
+#   SMALLTIDE_*         any SmallTide override (e.g. SMALLTIDE_MAX_SEQ, SMALLTIDE_RESCUE_MODE)
+
+set -euo pipefail
+
+APP_DIR="${SMALLTIDE_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [[ -n "${BENCH_DATA_DIR:-}" ]]; then
+    DATA_DIR="$BENCH_DATA_DIR"
+elif [[ -d /data && -w /data ]]; then
+    DATA_DIR="/data"
+else
+    DATA_DIR="$APP_DIR"
+fi
+
+ENGINE="${BENCH_ENGINE:-qwen4}"
+WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking random angry-birds mario}"
+KEEP_ALIVE="${BENCH_KEEP_ALIVE:-0}"
+STATUS_PORT="${BENCH_PORT:-8000}"
+OUT_DIR="$DATA_DIR/results"
+LOG_FILE="$OUT_DIR/server.log"
+REPORT_TXT="$OUT_DIR/report.txt"
+REPORT_JSON="$OUT_DIR/report.json"
+
+mkdir -p "$OUT_DIR" "$DATA_DIR/models"
+
+# Find smalltide-cli
+if [[ -x "$APP_DIR/smalltide-cli" ]]; then
+    EXE="$APP_DIR/smalltide-cli"
+elif [[ -x "$APP_DIR/target/release/smalltide-cli" ]]; then
+    EXE="$APP_DIR/target/release/smalltide-cli"
+else
+    echo "[cloud-bench] ERROR: smalltide-cli not found under $APP_DIR" >&2
+    exit 1
+fi
+
+# Make profiles/ visible from DATA_DIR so warm-start priors load cleanly on Turn 1.
+if [[ -d "$APP_DIR/profiles" && ! -e "$DATA_DIR/profiles" ]]; then
+    ln -s "$APP_DIR/profiles" "$DATA_DIR/profiles"
+fi
+
+cd "$DATA_DIR"
+
+log() { echo "[cloud-bench $(date -u +%H:%M:%S)] $*"; }
+
+# ---------------------------------------------------------------------------
+# 1. Hardware Fingerprint
+# ---------------------------------------------------------------------------
+GPU_NAME="unknown"
+GPU_VRAM_MIB="0"
+GPU_DRIVER="unknown"
+PCIE_INFO="unknown"
+if command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)"
+    GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | xargs)"
+    GPU_DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | xargs)"
+    PCIE_GEN="$(nvidia-smi --query-gpu=pcie.link.gen.current --format=csv,noheader | head -n1 | xargs)"
+    PCIE_W="$(nvidia-smi --query-gpu=pcie.link.width.current --format=csv,noheader | head -n1 | xargs)"
+    PCIE_INFO="PCIe Gen${PCIE_GEN} x${PCIE_W}"
+fi
+RAM_TOTAL_GB="$(awk '/MemTotal:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
+RAM_AVAIL_GB="$(awk '/MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
+
+echo "================================================================================"
+log "SmallTide Cloud Benchmark"
+log "Engine   : $ENGINE"
+log "GPU      : $GPU_NAME (${GPU_VRAM_MIB} MiB, driver ${GPU_DRIVER}, ${PCIE_INFO})"
+log "RAM      : ${RAM_AVAIL_GB} GiB avail / ${RAM_TOTAL_GB} GiB total"
+log "Disk     : $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " free / " $2 " total (" $1 ")" }')"
+echo "================================================================================"
+
+"$EXE" probe || true
+
+# ---------------------------------------------------------------------------
+# 2. Generate .env via auto-profile (preserving any SMALLTIDE_* overrides)
+# ---------------------------------------------------------------------------
+ENV_FILE="$DATA_DIR/.env.bench"
+if [[ "$ENGINE" == "qwen4" ]]; then
+    "$EXE" auto-profile --qwen4 --force --out "$ENV_FILE"
+else
+    "$EXE" auto-profile --force --out "$ENV_FILE"
+fi
+
+# Ensure server binds local on port 8000 for bench.py and uses DATA_DIR/models/...
+{
+    echo ""
+    echo "# cloud_bench overrides"
+    echo "SMALLTIDE_HOST=127.0.0.1"
+    echo "SMALLTIDE_PORT=8000"
+    while IFS='=' read -r k v; do
+        case "$k" in
+            SMALLTIDE_APP_DIR) ;;
+            SMALLTIDE_*) echo "$k=$v" ;;
+        esac
+    done < <(env | sort)
+} >> "$ENV_FILE"
+
+echo "--- Active $ENV_FILE ---"
+grep -v '^#' "$ENV_FILE" | sed '/^$/d'
+echo "------------------------"
+
+# ---------------------------------------------------------------------------
+# 3. Download weights (resumable; skipped automatically if already complete)
+# ---------------------------------------------------------------------------
+if [[ "$ENGINE" == "qwen4" ]]; then
+    MODEL_DIR="$DATA_DIR/models/Qwen4-35B-A3B-NVFP4"
+    DFLASH2_DIR="$DATA_DIR/models/Qwen4-35B-A3B-Dflash2"
+    export SMALLTIDE_MODEL_DIR="$MODEL_DIR"
+    export SMALLTIDE_DFLASH2_DIR="$DFLASH2_DIR"
+    log "Ensuring Qwen4-35B-A3B-NVFP4 + DFlash 2 weights in $MODEL_DIR ..."
+    bash "$APP_DIR/scripts/download_qwen4.sh" --out-dir "$MODEL_DIR"
+else
+    MODEL_DIR="$DATA_DIR/models/Inkling-2-Mini-Unbound-noloop"
+    DFLASH2_DIR="$DATA_DIR/models/Inkling-2-Mini-DFlash2"
+    export SMALLTIDE_MODEL_DIR="$MODEL_DIR"
+    export SMALLTIDE_DFLASH2_DIR="$DFLASH2_DIR"
+    log "Ensuring Inkling-2-Mini + DFlash 2 weights in $MODEL_DIR ..."
+    bash "$APP_DIR/scripts/download_inkling2.sh" --out-dir "$MODEL_DIR"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Launch server and wait for /health (allows time for first-boot packing)
+# ---------------------------------------------------------------------------
+BASE_VRAM_MIB=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+    BASE_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
+fi
+
+log "Starting smalltide-cli serve $ENV_FILE ..."
+"$EXE" serve "$ENV_FILE" > "$LOG_FILE" 2>&1 &
+SRV_PID=$!
+
+cleanup() {
+    if kill -0 "$SRV_PID" 2>/dev/null; then
+        kill "$SRV_PID" 2>/dev/null || true
+        wait "$SRV_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+READY=0
+for i in $(seq 1 900); do
+    if ! kill -0 "$SRV_PID" 2>/dev/null; then
+        log "ERROR: smalltide-cli exited prematurely! Last 60 lines of $LOG_FILE:"
+        tail -n 60 "$LOG_FILE"
+        exit 1
+    fi
+    if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    if (( i % 15 == 0 )); then
+        log "Waiting for server ready (${i}s)... latest log: $(tail -n 1 "$LOG_FILE")"
+    fi
+    sleep 1
+done
+
+if [[ "$READY" -ne 1 ]]; then
+    log "ERROR: server did not become ready within 900s"
+    tail -n 60 "$LOG_FILE"
+    exit 1
+fi
+
+LOADED_VRAM_MIB=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+    LOADED_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
+fi
+VRAM_DELTA_MIB=$(( LOADED_VRAM_MIB - BASE_VRAM_MIB ))
+VRAM_DELTA_GIB="$(awk -v m="$VRAM_DELTA_MIB" 'BEGIN { printf "%.2f", m / 1024.0 }')"
+
+echo "--- Server Startup Summary ---"
+grep -E "Loaded |Runtime VRAM|Loading experts|Ready in|Listening on" "$LOG_FILE" | head -n 15 || true
+log "Measured VRAM delta: ${VRAM_DELTA_MIB} MiB (${VRAM_DELTA_GIB} GiB) [base=${BASE_VRAM_MIB}, loaded=${LOADED_VRAM_MIB}]"
+echo "------------------------------"
+
+# ---------------------------------------------------------------------------
+# 5. Run bench.py across all requested workloads
+# ---------------------------------------------------------------------------
+for w in $WORKLOADS; do
+    extra=()
+    wl="$w"
+    if [[ "$w" == "thinking" ]]; then
+        wl="code"
+        extra+=(--thinking)
+    fi
+    if [[ -n "${BENCH_RUNS:-}" ]]; then
+        extra+=(--runs "$BENCH_RUNS")
+    fi
+    out_json="$OUT_DIR/${w}.json"
+    log "Running workload=$w ..."
+    python3 "$APP_DIR/bench/bench.py" \
+        --base http://127.0.0.1:8000 \
+        --workload "$wl" \
+        --label "$w" \
+        --no-save-oneshot \
+        --out "$out_json" \
+        "${extra[@]}" || log "WARNING: workload=$w failed"
+done
+
+# ---------------------------------------------------------------------------
+# 6. Aggregate into a ready-to-paste README Markdown row + JSON report
+# ---------------------------------------------------------------------------
+PEAK_VRAM_MIB="$LOADED_VRAM_MIB"
+if command -v nvidia-smi >/dev/null 2>&1; then
+    PEAK_VRAM_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | xargs)"
+fi
+
+python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" <<'PYEOF'
+import glob, json, os, re, sys
+
+out_dir, report_txt, report_json, engine, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file = sys.argv[1:12]
+
+order = ["prose", "code", "edit", "thinking", "random", "angry-birds", "mario"]
+results = {}
+for w in order:
+    p = os.path.join(out_dir, f"{w}.json")
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            results[w] = json.load(f)
+
+def fmt_cell(w):
+    d = results.get(w)
+    if not d:
+        return "—"
+    tps = d.get("decode_tok_s_median")
+    if tps is None:
+        raw = d.get("raw", [])
+        if raw:
+            tps = raw[0].get("decode_tok_s")
+    return f"**{tps:.1f}**" if tps is not None else "—"
+
+loading_line = ""
+if os.path.exists(log_file):
+    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "Loading experts:" in line or "Runtime VRAM:" in line:
+                loading_line += line.strip() + "\n"
+
+vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() else 0
+setup = f"**{gpu_name}** ({vram_gb_round} GB, CUDA, {pcie}, {ram_gb} GB RAM)"
+row = f"| `{engine}` | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
+
+lines = [
+    "=" * 80,
+    "SMALLTIDE CLOUD BENCHMARK REPORT",
+    "=" * 80,
+    f"Engine      : {engine}",
+    f"GPU         : {gpu_name} ({vram_mib} MiB, driver {driver}, {pcie})",
+    f"System RAM  : {ram_gb} GiB total",
+    f"VRAM Delta  : {vram_delta} GiB",
+    "",
+    "Startup lines:",
+    loading_line.strip() or "(none)",
+    "",
+    "Per-workload medians:",
+]
+for w in order:
+    d = results.get(w)
+    if not d:
+        continue
+    tps = d.get("decode_tok_s_median") or 0.0
+    ttft = d.get("ttft_ms_median") or 0.0
+    em = d.get("engine_median") or {}
+    hit = em.get("expert_hit_rate")
+    skip = em.get("skipped_weight_pct")
+    disk = em.get("disk_reads")
+    extra = []
+    if hit is not None:
+        extra.append(f"hit={hit*100:.1f}%")
+    if skip is not None:
+        extra.append(f"skip_w={skip:.2f}%")
+    if disk is not None:
+        extra.append(f"disk={disk}")
+    lines.append(f"  {w:12s}  decode={tps:6.1f} tok/s  ttft={ttft:7.1f} ms  {' '.join(extra)}")
+
+lines += [
+    "",
+    "Ready-to-paste README.md row:",
+    "| Engine | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    row,
+    "=" * 80,
+]
+
+text = "\n".join(lines) + "\n"
+with open(report_txt, "w", encoding="utf-8") as f:
+    f.write(text)
+with open(report_json, "w", encoding="utf-8") as f:
+    json.dump({
+        "engine": engine,
+        "gpu": gpu_name,
+        "vram_mib": vram_mib,
+        "driver": driver,
+        "pcie": pcie,
+        "ram_gb": ram_gb,
+        "vram_delta_gib": vram_delta,
+        "markdown_row": row,
+        "workloads": results,
+    }, f, indent=2)
+
+print(text, flush=True)
+PYEOF
+
+# Stop inference server cleanly before optional keep-alive status HTTP server
+cleanup
+
+if [[ "$KEEP_ALIVE" == "1" ]]; then
+    log "Benchmark complete! Serving $REPORT_TXT and $REPORT_JSON on 0.0.0.0:$STATUS_PORT (stop container in SaladCloud when done)."
+    exec python3 - "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" <<'PYEOF'
+import http.server, socketserver, sys
+txt_path, json_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"status":"done"}'); return
+        if self.path == "/results.json":
+            data = open(json_path, "rb").read()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(data); return
+        data = open(txt_path, "rb").read()
+        self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(data)
+    def log_message(self, *args): pass
+
+with socketserver.TCPServer(("0.0.0.0", port), Handler) as httpd:
+    httpd.serve_forever()
+PYEOF
+fi

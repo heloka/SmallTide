@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SmallTide launcher for Windows (works with pre-built release binaries or a source checkout).
 
@@ -335,6 +335,93 @@ try {
             $exe = Resolve-SmallTideExe
             & $exe bench-gpu @Rest
             exit $LASTEXITCODE
+        }
+
+        "update" {
+            # In-place update from the latest GitHub Release zip (or local zip via --from <zip>).
+            # Replaces smalltide-cli.exe, scripts, profiles, bench, and .env.*.example while keeping
+            # models/, .env, .env.qwen4, .env.inkling2, and tide_priors.json untouched!
+            $backend = ""
+            $localZip = ""
+            for ($i = 0; $i -lt $Rest.Count; $i++) {
+                $arg = $Rest[$i]
+                if (($arg -eq "--backend" -or $arg -eq "-Backend") -and ($i + 1) -lt $Rest.Count) {
+                    $backend = $Rest[$i + 1].ToLowerInvariant()
+                    $i++
+                } elseif (($arg -eq "--from" -or $arg -eq "--zip" -or $arg -eq "-From") -and ($i + 1) -lt $Rest.Count) {
+                    $localZip = $Rest[$i + 1]
+                    $i++
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($localZip) -and [string]::IsNullOrWhiteSpace($backend)) {
+                foreach ($ef in @(".env.qwen4", ".env")) {
+                    $ep = Join-Path $Root $ef
+                    if (Test-Path $ep) {
+                        $b = Read-DotEnvValue -EnvPath $ep -Key "SMALLTIDE_BACKEND" -Default ""
+                        if ($b -eq "cuda" -or $b -eq "hip") { $backend = $b; break }
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($backend)) {
+                    $nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+                    $backend = if ($nv) { "cuda" } else { "hip" }
+                }
+            }
+
+            $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("smalltide-update-" + [System.Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+            try {
+                $zipFile = $localZip
+                if ([string]::IsNullOrWhiteSpace($zipFile)) {
+                    $pattern = if ($backend -eq "cuda") { "windows-x64-cuda\.zip$" } else { "windows-x64-gfx.*\.zip$" }
+                    Write-Host "[update] Checking latest SmallTide release on GitHub (backend=$backend)..."
+                    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/raspy135/SmallTide/releases/latest" -Headers @{ "User-Agent" = "SmallTide-Updater" }
+                    $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+                    if (-not $asset) {
+                        throw "No matching Windows release zip found for backend=$backend in $($rel.tag_name)."
+                    }
+                    $zipFile = Join-Path $tmpDir $asset.name
+                    Write-Host "[update] Downloading $($asset.name) ($($rel.tag_name))..."
+                    $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+                    if ($curlCmd) {
+                        & $curlCmd.Source -fL $asset.browser_download_url -o $zipFile
+                        if ($LASTEXITCODE -ne 0) { throw "Download failed (exit $LASTEXITCODE)" }
+                    } else {
+                        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipFile -UseBasicParsing
+                    }
+                } else {
+                    if (-not (Test-Path $zipFile)) { throw "Zip file not found: $zipFile" }
+                    Write-Host "[update] Updating from local archive: $zipFile"
+                }
+
+                $extDir = Join-Path $tmpDir "extracted"
+                Expand-Archive -Path $zipFile -DestinationPath $extDir -Force
+                $srcRoot = $extDir
+                $sub = Get-ChildItem $extDir -Directory | Select-Object -First 1
+                if ($sub -and (Test-Path (Join-Path $sub.FullName "smalltide-cli.exe"))) {
+                    $srcRoot = $sub.FullName
+                }
+                if (-not (Test-Path (Join-Path $srcRoot "smalltide-cli.exe"))) {
+                    throw "Archive does not contain smalltide-cli.exe"
+                }
+
+                try {
+                    Copy-Item -Force (Join-Path $srcRoot "smalltide-cli.exe") (Join-Path $Root "smalltide-cli.exe")
+                } catch {
+                    throw "Could not overwrite smalltide-cli.exe — stop any running SmallTide server first and re-run update."
+                }
+                foreach ($item in Get-ChildItem $srcRoot) {
+                    if ($item.Name -eq "smalltide-cli.exe") { continue }
+                    if ($item.PSIsContainer) {
+                        Copy-Item -Recurse -Force $item.FullName $Root
+                    } else {
+                        Copy-Item -Force $item.FullName (Join-Path $Root $item.Name)
+                    }
+                }
+                $newVer = if (Test-Path (Join-Path $Root "VERSION")) { (Get-Content (Join-Path $Root "VERSION") -Raw).Trim() } else { "unknown" }
+                Write-Host "[update] Updated SmallTide cleanly to v$newVer (models/ and .env* preserved)."
+            } finally {
+                if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }
+            }
         }
 
         "bench" {

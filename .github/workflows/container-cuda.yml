@@ -1,0 +1,96 @@
+# Builds the lightweight SmallTide Linux CUDA container (embedded sm_120,sm_89,sm_86,sm_80 cubins)
+# and pushes it to GitHub Container Registry as ghcr.io/<owner>/smalltide:cuda-latest
+# (Actions tab -> "Container (CUDA)" -> "Run workflow").
+#
+# Ready for SaladCloud, Vast.ai, RunPod, or any Linux NVIDIA Docker host.
+
+name: Container (CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "NVIDIA CUDA architectures to embed, comma-separated"
+        type: string
+        default: "sm_120,sm_89,sm_86,sm_80"
+        required: true
+      push:
+        description: "Push the image to ghcr.io (off: build only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  container-cuda:
+    name: Build CUDA container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CUDA_ARCHS: ${{ inputs.cuda_archs }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
+
+      - name: Image name and tags
+        id: meta
+        run: |
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/smalltide"
+          version="$(tr -d '[:space:]' < VERSION)"
+          {
+            echo "image=$image"
+            echo "tags<<EOF"
+            echo "$image:cuda-latest"
+            echo "$image:cuda-$version"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: ${{ inputs.push }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.cuda
+          build-args: |
+            CUDA_ARCH=${{ env.CUDA_ARCHS }}
+            GITHUB_SHA=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          push: ${{ inputs.push }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "### SmallTide CUDA Container"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`$IMAGE:cuda-latest\` |"
+            echo "| Kernels | \`$CUDA_ARCHS\` |"
+            echo "| Pushed | $PUSHED |"
+            echo ""
+            echo "Deploy \`$IMAGE:cuda-latest\` on SaladCloud (16 GB+ GPU, 32 GB RAM, 80 GB storage, port 8000)."
+            echo "Note: ensure the \`smalltide\` package visibility is set to **Public** under GitHub Packages so SaladCloud can pull it without credentials."
+          } >> "$GITHUB_STEP_SUMMARY"

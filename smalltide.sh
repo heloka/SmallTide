@@ -254,6 +254,52 @@ cmd_setup_qwen4() {
     fi
 }
 
+cmd_update() {
+    local local_tar=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from | --tar) [[ $# -ge 2 ]] || die "$1 needs a path"; local_tar="$2"; shift 2 ;;
+            --from=* | --tar=*) local_tar="${1#*=}"; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' RETURN
+
+    local tar_file="$local_tar"
+    if [[ -z "$tar_file" ]]; then
+        echo "[update] Checking latest SmallTide Linux release on GitHub..."
+        local url
+        url="$(curl -fsSL -H 'User-Agent: SmallTide-Updater' https://api.github.com/repos/raspy135/SmallTide/releases/latest \
+            | grep -oE 'https://[^"]+linux-x64[^"]+\.tar\.gz' | head -n1 || true)"
+        [[ -n "$url" ]] || die "No Linux .tar.gz asset found in the latest GitHub Release."
+        tar_file="$tmp_dir/smalltide-linux.tar.gz"
+        echo "[update] Downloading $(basename "$url")..."
+        curl -fL "$url" -o "$tar_file" || die "Download failed"
+    else
+        [[ -f "$tar_file" ]] || die "Archive not found: $tar_file"
+        echo "[update] Updating from local archive: $tar_file"
+    fi
+
+    mkdir -p "$tmp_dir/extracted"
+    tar -xzf "$tar_file" -C "$tmp_dir/extracted"
+    local src_root="$tmp_dir/extracted"
+    local first_sub
+    first_sub="$(find "$tmp_dir/extracted" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+    if [[ -n "$first_sub" && -f "$first_sub/smalltide-cli" ]]; then
+        src_root="$first_sub"
+    fi
+    [[ -f "$src_root/smalltide-cli" ]] || die "Archive does not contain smalltide-cli"
+
+    cp -a "$src_root/." "$ROOT/"
+    chmod 755 "$ROOT/smalltide-cli" "$ROOT/smalltide.sh" 2>/dev/null || true
+    local new_ver="unknown"
+    [[ -f "$ROOT/VERSION" ]] && new_ver="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+    echo "[update] Updated SmallTide cleanly to v$new_ver (models/ and .env* preserved)."
+}
+
 main() {
     local command="${1:-help}"
     [[ $# -gt 0 ]] && shift
@@ -275,6 +321,9 @@ main() {
             ;;
         setup-qwen4)
             cmd_setup_qwen4 "$@"
+            ;;
+        update)
+            cmd_update "$@"
             ;;
         pack)
             local exe

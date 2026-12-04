@@ -1,0 +1,71 @@
+# syntax=docker/dockerfile:1
+#
+# Lightweight SmallTide Linux CUDA container for NVIDIA RTX 30 / 40 / 50 & RTX PRO GPUs.
+# Embeds multi-arch .cubin kernels (sm_120,sm_89,sm_86,sm_80) directly in smalltide-cli so the
+# runtime image is tiny (~130 MB) and needs only the host NVIDIA driver (libcuda.so.1).
+#
+# Designed for both one-shot cloud GPU benchmarking (SaladCloud / Vast.ai / RunPod) and serving:
+#   Default CMD ("bench"): runs /opt/smalltide/bench/cloud_bench.sh (auto-profiles GPU, downloads
+#                          Qwen4-35B-A3B-NVFP4 + DFlash 2, runs bench.py, prints Markdown row).
+#   Serving CMD ("serve"): runs smalltide-cli serve directly.
+
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
+ARG GITHUB_SHA=unknown
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CUDA_PATH=/usr/local/cuda \
+    SMALLTIDE_CUDA_ARCH=${CUDA_ARCH}
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+ && nvcc --version | head -n 4
+
+WORKDIR /src
+COPY . .
+
+# Build smalltide-cli with embedded multi-arch CUDA cubins and verify every requested arch compiled.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p smalltide-cli --bin smalltide-cli \
+ && for a in $(echo "$CUDA_ARCH" | tr ',' ' '); do \
+        f=$(find /src/target/release/build -name "smalltide_${a}.cubin" -print -quit); \
+        sz=$( [ -n "$f" ] && stat -c %s "$f" || echo 0 ); \
+        echo "[docker-cuda] $a cubin: ${sz} bytes ($f)"; \
+        [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
+    done \
+ && mkdir -p /out/scripts /out/profiles /out/bench \
+ && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
+ && install -m 755 /src/smalltide.sh /out/smalltide.sh \
+ && install -m 755 /src/scripts/download_qwen4.sh /out/scripts/download_qwen4.sh \
+ && install -m 755 /src/scripts/download_inkling2.sh /out/scripts/download_inkling2.sh \
+ && install -m 755 /src/bench/cloud_bench.sh /out/bench/cloud_bench.sh \
+ && cp /src/bench/bench.py /src/bench/edit_source.py.txt /out/bench/ \
+ && cp /src/profiles/*.json /out/profiles/ \
+ && cp /src/.env.*.example /src/VERSION /src/LICENSE /out/
+
+# ---------------------------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.title="SmallTide CUDA" \
+      org.opencontainers.image.description="Adaptive native NVFP4 MoE inference & cloud benchmark runner for Qwen4-35B-A3B and Inkling-2-Mini on NVIDIA CUDA GPUs"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 tini \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    SMALLTIDE_APP_DIR=/opt/smalltide \
+    BENCH_KEEP_ALIVE=1
+
+COPY --from=build /out /opt/smalltide
+
+WORKDIR /data
+VOLUME /data
+EXPOSE 8000
+
+ENTRYPOINT ["tini", "--", "/opt/smalltide/bench/cloud_bench.sh"]
