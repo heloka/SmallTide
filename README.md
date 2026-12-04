@@ -118,91 +118,43 @@ Pre-built releases embed the compiled GPU kernels directly inside a single `smal
 
 ## Measured Performance
 
-### Qwen4-35B-A3B-NVFP4 — NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
+All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative decoding, `temp=0.6`) measured with `bench/bench.py` (`prose` / `code` / `edit` / `code --thinking` / `random` 8K: 1,024 output tokens, median of 3 runs; `angry-birds` / `mario`: one-shot HTML games, 1 run). Rows marked ***community*** are community-submitted measurements.
 
-Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (`DFlash 2` with lossless Leviathan rejection sampling), the settings of `.env.qwen4.rtx-pro-6000.example` (**1M context**, **4 concurrent batched lanes**, paged prefix cache + host-RAM parking, 0-VRAM-at-rest offloaded Vision, official XML tool calling, `SMALLTIDE_QWEN4_DENSE=fp8`, `SMALLTIDE_MOE_NATIVE=1`, 100% resident NVFP4 experts, 0% skipped routing weight), running `Qwen4-35B-A3B-NVFP4` + `Qwen4-35B-A3B-Dflash2`:
+| Engine | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen4` | **RTX PRO 6000** (96 GB, CUDA, 1M ctx) | **181.7** | **337.3** | **645.0** | **248.7** | **259.6** | **471.8** | **449.4** |
+| `inkling2` | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **176.1** | **302.8** | **266.1** | **136.6** | **290.5** | **266.6** |
+| `inkling2` | **RTX 3090** (24 GB, CUDA, Linux) *community* | **98.6** | **136.8** | — | — | — | — | — |
+| `inkling2` | **RX 9070 XT** (16 GB, HIP, headless) | **87.0** | **91.0** | **109.1** | **115.2** | 68.8 / **95.0**† | **114.4** | **126.2** |
+| `inkling2` | **RX 9060 XT** (16 GB, HIP, monitor) *community* | **48.4** | **50.3** | **50.9** | — | **39.5** | **63.9** | **70.9** |
 
-| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
-| --- | ---: | ---: | ---: |
-| `prose` (essay, thinking off) | 58 / 1,024 | **181.7 tok/s** *(peak 186.3)* | 49 ms |
-| `code` (LRU cache + tests, thinking off) | 70 / 1,024 | **337.3 tok/s** *(peak 380.8)* | 67 ms |
-| `edit` (refactor 1.2K-token file, thinking off) | 1,176 / 1,024 | **645.0 tok/s** *(peak 659.3)* | 130 ms |
-| `code --thinking` (reasoning on) | 67 / 1,024 | **248.7 tok/s** *(peak 273.7)* | 60 ms |
-| `random` (8K-token random prompt, thinking off) | 8,234 / 1,024 | **259.6 tok/s** *(peak 272.6)* | 0.79 s *(10.5K tok/s)* |
-| `angry-birds` (one-shot HTML game, thinking off) | 69 / 8,192 | **471.8 tok/s** | 57 ms |
-| `mario` (one-shot HTML game, thinking off) | 60 / 5,288 *(stop)* | **449.4 tok/s** | 52 ms |
+- **Prefill & TTFT:** `qwen4` on RTX PRO 6000 reaches **10,500–11,800 tok/s** HTTP TTFT (`49–130 ms` short prompts, `0.79 s` on 8K `random`, `12,969 tok/s` warm CLI); `inkling2` reaches `74–199 ms` / `0.93 s` (8K) on RTX PRO 6000 and **~1,900 tok/s** (`~1,450+` at 58K) on RX 9070 XT.
+- **Drafters & concurrency:** `qwen4` built-in MTP (`SMALLTIDE_DRAFTER=mtp`, 0 extra download) runs `188–295 tok/s` and batched `c=4` reaches **351.4 tok/s** aggregate at 1M context on RTX PRO 6000. On `inkling2`, †DSpark (`SMALLTIDE_DRAFTER=dspark`) wins on synthetic 8K `random` (`95.0 tok/s` on RX 9070 XT); RTX PRO 6000 multi-lane throughput scales from **160.8 tok/s** (`c=1`) to **527.7 tok/s** (`c=16`).
+- **16 GB adaptive fidelity & community credits:** 16 GB GPUs (NVIDIA RTX 50/40 16 GB & AMD RX 9070 XT / 9060 XT) use TideLM adaptive residency (`qwen4`: **256K** ctx; `inkling2`: elastic 32K→192K/128K, **95.9%** verify / **96.2%** single-step top-1 agreement with the exact model). RTX 3090 *community* run courtesy of [@limegreenpeper1](https://x.com/limegreenpeper1) (median of 2 runs, CUDA 13.2, 100% resident); RX 9060 XT *community* run measured on Windows 11 with monitor on GPU (`97.3–98.3%` VRAM hit rate, `0.62–2.47%` skipped weight).
 
-*Prefill throughput on RTX PRO 6000 reaches **10,500–11,800 tok/s** end-to-end HTTP TTFT (`pp2048` 195 ms, `pp4096` 348 ms, `pp8192` 707–785 ms; **12,969 tok/s** warm CLI), greedy decode reaches **208.2 tok/s** baseline / **539.5 tok/s** (`AL=5.36`, exact match) with DFlash 2, and true batched `c=4` concurrency reaches **351.4 tok/s** aggregate (`87.8 tok/s`/lane at 1M context). Built-in native MTP is also supported with zero extra download (`SMALLTIDE_DRAFTER=mtp`, `188–295 tok/s`), with DFlash 2 as the default. 16 GB VRAM GPUs run via `.env.qwen4.{headless,monitor}.example` (AMD RDNA 4) and `.env.qwen4.cuda-16gb-{headless,monitor}.example` (NVIDIA CUDA) (**256K ctx**, `2` lanes headless / `1` lane monitor, TideLM 3-tier adaptive NVFP4 experts, NVMe PLE with `64 MiB` RAM LRU, and 0-VRAM-at-rest Vision); 24 GB and 32 GB+ cards default to full native **1M context**.*
+<details>
+<summary><strong>Details: Multi-Lane Scaling &amp; 16 GB Top-1 Agreement</strong></summary>
 
-### Inkling-2-Mini — NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
+**Multi-lane aggregate throughput (`inkling2`, RTX PRO 6000 Blackwell, 512 tokens/req, `temp=0.6`, native BF16 dense + FP8 KV):**
 
-Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.5, the settings of `.env.inkling2.rtx-pro-6000.example` (`SMALLTIDE_DENSE_FMT=bf16`, `SMALLTIDE_KV_FMT=fp8`, `SMALLTIDE_MOE_NATIVE=0`, 100% resident experts, 0% skipped routing weight, `22/22` reference parity verified), running `Inkling-2-Mini-Unbound-noloop`:
+| Concurrent lanes (`c`) | `c = 1` *(DFlash 2)* | `c = 2` | `c = 4` | `c = 8` | `c = 12` | `c = 16` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Aggregate decode** | **160.8 tok/s** | **239.1 tok/s** | **312.0 tok/s** | **440.1 tok/s** | **512.8 tok/s** | **527.7 tok/s** |
+| **Per-request decode** | 160.8 tok/s | 119.5 tok/s | 78.0 tok/s | 55.0 tok/s | 42.7 tok/s | 33.0 tok/s |
 
-| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
-| --- | ---: | ---: | ---: |
-| `prose` (essay, thinking off) | 58 / 1,024 | **155.9 tok/s** *(peak 158.3)* | 93 ms |
-| `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **176.1 tok/s** *(peak 196.2)* | 74 ms |
-| `edit` (refactor 1.4K-token file, thinking off) | 1,425 / 1,024 | **302.8 tok/s** *(peak 326.1)* | 199 ms |
-| `code --thinking` (reasoning on) | 76 / 1,024 | **266.1 tok/s** *(peak 267.7)* | 89 ms |
-| `random` (8K-token random prompt, thinking off) | 8,265 / 1,024 | **136.6 tok/s** *(peak 140.6)* | 0.93 s |
-| `angry-birds` (one-shot HTML game, thinking off) | 76 / 8,192 | **290.5 tok/s** | 79 ms |
-| `mario` (one-shot HTML game, thinking off) | 66 / 7,397 *(stop)* | **266.6 tok/s** | 87 ms |
-
-**Multi-lane aggregate throughput (RTX PRO 6000 Blackwell, 512 tokens/req, `temp=0.6`, native BF16 dense + FP8 KV):**
-
-| Concurrent lanes (`c`) | Aggregate decode | Per-request decode |
-| ---: | ---: | ---: |
-| `c = 1` *(DFlash 2)* | **160.8 tok/s** | 160.8 tok/s |
-| `c = 2` | **239.1 tok/s** | 119.5 tok/s |
-| `c = 4` | **312.0 tok/s** | 78.0 tok/s |
-| `c = 8` | **440.1 tok/s** | 55.0 tok/s |
-| `c = 12` | **512.8 tok/s** | 42.7 tok/s |
-| `c = 16` | **527.7 tok/s** | 33.0 tok/s |
-
-### NVIDIA CUDA (RTX 3090 24 GB, Linux — community benchmark)
-
-Measured with `bench/bench.py` (thanks to [@limegreenpeper1](https://x.com/limegreenpeper1)): median of 2 runs after a warmup, temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.2, 100% resident experts (0% skipped routing weight), running `Inkling-2-Mini-Unbound-noloop`:
-
-| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
-| --- | ---: | ---: | ---: |
-| `prose` (essay, thinking off) | 58 / 1,024 | **98.6 tok/s** *(peak 98.9)* | 139 ms |
-| `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **136.8 tok/s** *(peak 140.5)* | 119 ms |
-
-*16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.inkling2.cuda-16gb-headless.example` / `.env.inkling2.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
-
-### AMD RDNA 4 (RX 9070 XT 16 GB, Windows 11)
-
-Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on, AMD Adrenalin 26.10.44 driver, the settings of `.env.inkling2.headless.example`, and the monitor on the motherboard output so the card holds nothing but the model (see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard)). *Decode* is generation speed; *TTFT* is the time to the first token (it includes reading the prompt).
-
-| Workload | Prompt / output | Decode (DFlash 2) | Decode (DSpark) | TTFT |
-| --- | ---: | ---: | ---: | ---: |
-| `prose` (essay, thinking off) | 58 / 1,024 | **87.0 tok/s** *(peak 90.9)* | 75.6 tok/s | 246 ms |
-| `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **91.0 tok/s** *(peak 93.8)* | 89.3 tok/s | 254 ms |
-| `edit` (refactor 1.4K-token file, thinking off) | 1,425 / 1,024 | **109.1 tok/s** *(peak 110.3)* | 80.4 tok/s | 0.88 s |
-| `code --thinking` (reasoning on) | 76 / 1,024 | **115.2 tok/s** *(peak 124.3)* | — | 259 ms |
-| `random` (8K-token random prompt, thinking off) | 8,256 / 1,024 | 68.8 tok/s | **95.0 tok/s** | 4.00 s |
-| `angry-birds` (one-shot HTML game, thinking off) | 76 / 8,192 | **114.4 tok/s** | 75.7 tok/s | 384 ms |
-| `mario` (one-shot HTML game, thinking off) | 66 / 6,173 *(stop)* | **126.2 tok/s** | 93.8 tok/s | 428 ms |
-
-*DFlash 2 (`incoai/Inkling-2-Mini-DFlash2`, `SMALLTIDE_DRAFTER=auto`) runs 5 sliding-window layers in FP8 (~428 MiB VRAM, 0 global KV) with host-RAM selector codebooks and lossless top-16 stochastic rejection sampling, reaching 4.5–4.8 tokens/step on `edit` and `code --thinking`. On synthetic 8K `random` prompts, DSpark's global attention layer still wins; switch anytime via `SMALLTIDE_DRAFTER=dspark` or `dflash2`. `prose` / `code` held 99.0%–99.1% VRAM hit rate (0.30%–0.49% skipped routing weight).*
-
-Reading a prompt (prefill) runs at about **1,900 tokens a second** on a cold 10.5K-token prompt (`.env.headless`, `PREFILL_CHUNK=1024`, `ATTN_VTILES=all`), ~1,500 tok/s with `PREFILL_CHUNK=512` + `ATTN_VTILES=local`, and ~1,450+ on a 58,000-token one.
-
-**Top-1 agreement with the full model.** Adaptive expert loading skips low-weight experts that are not on the card. Against a reference pass that loads and runs every routed expert, the engine picks the same most likely next token at **95.9%** of positions through draft-verify passes (the path speculative decoding uses) and **96.2%** through single-token steps. Measured with `bench/agreement.py` on four workloads, three prompts each, 1,024 tokens per prompt ([method and how to run it](#top-1-agreement-with-the-full-model)).
+**Top-1 agreement with the full model (`inkling2`, RX 9070 XT 16 GB headless, `bench/agreement.py`, 12,086 positions — [how to run](#top-1-agreement-with-the-full-model)):**
 
 | Workload | Positions | Draft-verify passes | Single-token steps | Skipped routing weight (verify / single) |
 | --- | ---: | ---: | ---: | ---: |
 | `prose` | 3,072 | 96.1% | 95.8% | 0.5% / 0.6% |
 | `code` | 3,072 | 96.5% | 96.3% | 1.0% / 0.9% |
 | `edit` | 2,870 | 95.4% | 96.2% | 1.1% / 0.6% |
-| `long` (9K-token prompt built from this repository's documents) | 3,072 | 95.4% | 96.6% | 1.7% / 0.9% |
-| all | 12,086 | **95.9%** | **96.2%** | |
+| `long` (9K-token repo prompt) | 3,072 | 95.4% | 96.6% | 1.7% / 0.9% |
+| **all** | **12,086** | **95.9%** | **96.2%** | |
 
-*Same card and settings as the table above. Fed its own reference, the exact configuration agrees at every position of the single-token path (128 positions checked), so the differences come from the skipped experts, in decode and in reading the prompt.*
+*Against a lossless native BF16 dense reference (`SMALLTIDE_DENSE_FMT=bf16`, `exact` rescue, 0% skipped experts), default `fp8` dense + adaptive residency achieves **95.12%** verify / **94.92%** single-step top-1 agreement (512 positions), and **93.75%** verify agreement at **60.5 tok/s** even with the entire 256K KV pool allocated in VRAM.*
 
-**Against a lossless native BF16 dense reference (`SMALLTIDE_DENSE_FMT=bf16`, `exact` rescue, 0% skipped experts):** SmallTide's default `fp8` dense + adaptive configuration achieves **95.12%** top-1 agreement through draft-verify passes (`prose` 95.70%, `code` 94.53%; **94.92%** single-step, 512 positions) with elastic 32K → 256K KV (zero slots lost on 0–32K turns). Even with the entire **256K** KV pool allocated in VRAM (`3.42 GiB`, worst-case long conversation), it retains `1,974` resident experts (`95.9%` VRAM hit, `98.9%` Loop Core), holds **93.75%** verify top-1 agreement, and decodes at **60.5 tok/s** with DFlash 2. Setting `SMALLTIDE_DENSE_FMT=bf16` keeps all dense projections and `unembed` in native checkpoint BF16 (+1.05 GiB VRAM, ~30% slower on 16 GB; ideal for 32 GB R9700 lossless runs and parity evals).
-
-The test says how often the top choice changes, not whether the answers are worse.
+</details>
 
 ---
 
@@ -233,22 +185,6 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 | **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.{headless,monitor}` | **Developed & measured on this card** (Inkling-2: 87–126 tok/s; Qwen4 HIP compiled, experimental). |
 | **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.{inkling2,qwen4}.{monitor,headless}` | **Verified (community report on Windows 11):** Inkling-2 48–71 tok/s median, 97.3–98.3% hit rate. |
 | **Radeon RX 9070 / AI PRO R9700 (32 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.headless` | Same `gfx1201` kernels (R9700 fits 100% experts + BF16 dense). |
-
-<details>
-<summary><strong>Community Benchmark — RX 9060 XT 16 GB (<code>gfx1200</code>, Windows 11, monitor on GPU)</strong></summary>
-
-*Measured with `bench/bench.py` (`thinking: false`, `temp: 0.6`, 3 runs per workload; DXGI budget `13.06–13.16 GiB`, `2,015` NVFP4 + `172` MXFP8 resident slots, `271 GB/s` measured pool copy bandwidth):*
-
-| Workload | TTFT (med) | Decode (med) | Peak Decode | Hit Rate | Skipped Wt | Rescues / tok |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `prose` (1K out) | 316.5 ms | **48.36 tok/s** | 48.93 tok/s | 98.30% | 0.62% | 1.88 |
-| `code` (1K out) | 402.8 ms | **50.25 tok/s** | 53.99 tok/s | 97.85% | 0.72% | 3.63 |
-| `edit` (~1.4K in / 1K out) | 2,236.9 ms | **50.89 tok/s** | 52.38 tok/s | 97.72% | 1.15% | 5.82 |
-| `random` (~8.2K in / 1K out) | 9,429.2 ms | **39.50 tok/s** | 43.61 tok/s | 97.31% | 2.47% | 9.97 |
-| `angry-birds` (8K out) | 501.7 ms | **63.86 tok/s** | 64.71 tok/s | 97.37% | 1.05% | 4.04 |
-| `mario` (8K out) | 396.9 ms | **70.91 tok/s** | 72.11 tok/s | 97.41% | 1.02% | 3.45 |
-
-</details>
 
 `.\smalltide.cmd probe` on Windows (or `./smalltide.sh probe` on Linux — the first step of `setup`, before the model download) prints the card, its architecture and the kernel build chosen, and runs a test kernel on the card. If you run an RX 9070 or an R9700, please open an issue with your `probe` output and numbers!
 
@@ -411,7 +347,7 @@ python3 bench/agreement.py                                            # 4 worklo
 python3 bench/agreement.py --workloads prose code --runs 1 --tokens 256   # about 2 minutes
 ```
 
-The results are in [Measured Performance](#measured-performance-rx-9070-xt-16-gb-windows-11).
+The results are in [Measured Performance](#measured-performance).
 
 ---
 
