@@ -364,7 +364,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(data)
     def log_message(self, *args): pass
 
-with socketserver.TCPServer(("0.0.0.0", port), Handler) as httpd:
+class ReuseTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+with ReuseTCPServer(("0.0.0.0", port), Handler) as httpd:
     httpd.serve_forever()
 PYEOF
 fi
