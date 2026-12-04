@@ -60,19 +60,21 @@ If you prefer to download a release zip manually from [GitHub Releases](../../re
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
-.\smalltide.cmd setup --serve
+.\smalltide.cmd setup-qwen4 --serve   # Qwen4-35B-A3B-NVFP4 + DFlash 2
+.\smalltide.cmd setup --serve         # Inkling-2-Mini + DFlash 2
 ```
 
 ```bash
 # Linux (native):
-./smalltide.sh setup --serve
+./smalltide.sh setup-qwen4 --serve    # Qwen4-35B-A3B-NVFP4 + DFlash 2
+./smalltide.sh setup --serve          # Inkling-2-Mini + DFlash 2
 ```
 
-Inspect or regenerate your `.env` anytime without re-downloading weights:
+Inspect or regenerate your `.env` anytime without re-downloading weights (add `--qwen4` for Qwen4):
 
 ```powershell
-.\smalltide.cmd auto-profile --dry-run   # preview the auto-generated .env for your current GPU/VRAM/RAM
-.\smalltide.cmd auto-profile --force     # overwrite .env after changing display setup or upgrading hardware
+.\smalltide.cmd auto-profile --qwen4 --dry-run   # preview the auto-generated .env.qwen4 for your GPU/VRAM/RAM
+.\smalltide.cmd auto-profile --force             # overwrite .env after changing display setup or upgrading hardware
 ```
 
 **Manual profile templates:** all `.env.<engine>.<profile>.example` templates (`<engine>` = `inkling2` or `qwen4`; `<profile>` = `cuda-16gb-monitor`, `cuda-16gb-headless`, `cuda-24gb`, `rtx-5090`, `rtx-pro-6000`, `monitor`, `headless`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. The engine is chosen via `SMALLTIDE_ENGINE` in `.env` (`inkling2` by default, `qwen4`, or `auto`), so `serve` and `run` work identically across engines. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
@@ -363,8 +365,8 @@ Only needed if you want to modify the Rust engine or CUDA/HIP kernels, or choose
 git clone https://github.com/raspy135/SmallTide.git
 cd SmallTide
 .\smalltide.cmd build
-.\smalltide.cmd setup
-.\smalltide.cmd serve .env.inkling2.cuda-16gb-monitor   # or .env.qwen4.rtx-pro-6000 / .env.inkling2.headless
+.\smalltide.cmd setup-qwen4           # or .\smalltide.cmd setup (for Inkling-2-Mini)
+.\smalltide.cmd serve .env.qwen4      # or .env.inkling2.cuda-16gb-monitor / .env.qwen4.rtx-pro-6000
 
 # Standalone Windows release zip (for GitHub Releases):
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Backend cuda
@@ -376,8 +378,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Backend 
 git clone https://github.com/raspy135/SmallTide.git
 cd SmallTide
 ./smalltide.sh build      # or: scripts/build.sh --test
-./smalltide.sh setup
-./smalltide.sh serve
+./smalltide.sh setup-qwen4 # or ./smalltide.sh setup (for Inkling-2-Mini)
+./smalltide.sh serve .env.qwen4
 
 # Standalone Linux release tarball (still requires libamdhip64.so on the target host):
 scripts/package-release.sh
