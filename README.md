@@ -132,7 +132,7 @@ Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 
 | `angry-birds` (one-shot HTML game, thinking off) | 69 / 8,192 | **471.8 tok/s** | 57 ms |
 | `mario` (one-shot HTML game, thinking off) | 60 / 5,288 *(stop)* | **449.4 tok/s** | 52 ms |
 
-*Prefill throughput on RTX PRO 6000 reaches **10,500–11,800 tok/s** end-to-end HTTP TTFT (`pp2048` 195 ms, `pp4096` 348 ms, `pp8192` 707–785 ms; **12,969 tok/s** warm CLI), greedy decode reaches **208.2 tok/s** baseline / **539.5 tok/s** (`AL=5.36`, exact match) with DFlash 2, and true batched `c=4` concurrency reaches **351.4 tok/s** aggregate (`87.8 tok/s`/lane at 1M context). Built-in native MTP is also supported with zero extra download (`SMALLTIDE_DRAFTER=mtp`, `188–295 tok/s`), with DFlash 2 as the default. 16 GB VRAM + 16 GB RAM GPUs run via `.env.qwen4.{headless,monitor}.example` (AMD RDNA 4) and `.env.qwen4.cuda-16gb-{headless,monitor}.example` (NVIDIA CUDA) (`32K–64K` ctx, `2` lanes, TideLM 3-tier adaptive NVFP4 experts, NVMe PLE with `64 MiB` RAM LRU, and 0-VRAM-at-rest Vision).*
+*Prefill throughput on RTX PRO 6000 reaches **10,500–11,800 tok/s** end-to-end HTTP TTFT (`pp2048` 195 ms, `pp4096` 348 ms, `pp8192` 707–785 ms; **12,969 tok/s** warm CLI), greedy decode reaches **208.2 tok/s** baseline / **539.5 tok/s** (`AL=5.36`, exact match) with DFlash 2, and true batched `c=4` concurrency reaches **351.4 tok/s** aggregate (`87.8 tok/s`/lane at 1M context). Built-in native MTP is also supported with zero extra download (`SMALLTIDE_DRAFTER=mtp`, `188–295 tok/s`), with DFlash 2 as the default. 16 GB VRAM GPUs run via `.env.qwen4.{headless,monitor}.example` (AMD RDNA 4) and `.env.qwen4.cuda-16gb-{headless,monitor}.example` (NVIDIA CUDA) (**256K ctx**, `2` lanes headless / `1` lane monitor, TideLM 3-tier adaptive NVFP4 experts, NVMe PLE with `64 MiB` RAM LRU, and 0-VRAM-at-rest Vision); 24 GB and 32 GB+ cards default to full native **1M context**.*
 
 ### Inkling-2-Mini — NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
 
@@ -225,10 +225,10 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 
 | Card | Backend / Kernel | Recommended `.env` Profile | Status |
 | --- | --- | --- | --- |
-| **RTX 5080 / 5070 Ti / 5060 Ti (16 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Blackwell profile (TideLM adaptive residency, near-zero loss). |
-| **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA). |
-| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | ~98–100% resident experts, full FP8 KV (Inkling-2: elastic 32K→192K; Qwen4: 128K). |
-| **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-5090` | 100% resident experts (Inkling-2: 256K BF16 dense; Qwen4: 256K FP8/BF16 dense). |
+| **RTX 5080 / 5070 Ti / 5060 Ti (16 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Blackwell profile (TideLM adaptive residency, near-zero loss; Qwen4: **256K** ctx). |
+| **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA; Qwen4: **256K** ctx). |
+| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | Inkling-2: 100% resident, elastic 32K→192K; Qwen4: **1M** ctx (TideLM VRAM + pinned RAM, or 128K 100% VRAM). |
+| **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-5090` | Inkling-2: 100% resident, 256K BF16 dense; Qwen4: **1M** ctx, 2 lanes (TideLM VRAM + pinned RAM, or 256K 100% VRAM). |
 | **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-pro-6000` | **Developed & measured on this card** (Inkling-2: 156–303 tok/s; Qwen4: 182–645 tok/s). |
 | **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.{headless,monitor}` | **Developed & measured on this card** (Inkling-2: 87–126 tok/s; Qwen4 HIP compiled, experimental). |
 | **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.{inkling2,qwen4}.{monitor,headless}` | **Verified (community report on Windows 11):** Inkling-2 48–71 tok/s median, 97.3–98.3% hit rate. |

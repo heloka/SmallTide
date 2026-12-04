@@ -446,17 +446,18 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: 1024,
         }
     } else if usable_gib >= 25.0 {
+        let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 2, 4) * 1024;
         let pc_mib = if avail_ram_gib >= 12.0 { 2048 } else { 1024 };
         Qwen4Profile {
-            tier_label: "32 GB GPU (100% resident, 256K ctx)",
+            tier_label: "32 GB GPU (1M ctx, TideLM ~80% VRAM + pinned RAM)",
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
-            max_seq: 262_144,
+            max_seq: 1_048_576,
             max_tokens: 131_072,
             lanes: 2,
-            prefill_chunk: if is_cuda { 1024 } else { 512 },
+            prefill_chunk: 512,
             moe_native: is_cuda,
             vision_max_tokens: 1536,
             prefix_cache_mib: pc_mib,
@@ -464,22 +465,22 @@ pub fn plan_qwen4_profile(
             dense_prec: "fp8",
             lm_head_prec: "fp8",
             expert_vram_mb: 0,
-            expert_ram_mb: 0,
+            expert_ram_mb: ram_mb,
             ple_ram_mb: 512,
         }
     } else if usable_gib >= 19.0 {
-        let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 1, 2) * 1024;
+        let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 6, 10) * 1024;
         let pc_mib = if avail_ram_gib >= 12.0 { 2048 } else { 1024 };
         Qwen4Profile {
-            tier_label: "24 GB GPU (~98-100% resident, 128K ctx)",
+            tier_label: "24 GB GPU (1M ctx, TideLM VRAM + pinned RAM)",
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
-            max_seq: 131_072,
+            max_seq: 1_048_576,
             max_tokens: 131_072,
-            lanes: 2,
-            prefill_chunk: 512,
+            lanes: 1,
+            prefill_chunk: 256,
             moe_native: false,
             vision_max_tokens: 1536,
             prefix_cache_mib: pc_mib,
@@ -491,7 +492,7 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: 256,
         }
     } else if usable_gib >= 13.8 {
-        // 16 GB headless: ~14.3 GiB real VRAM with 256K QSA KV + 8400 MB expert pool.
+        // 16 GB headless: ~14.2 GiB real VRAM with 256K QSA KV + 8400 MB expert pool.
         let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 6) * 1024;
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
@@ -515,20 +516,20 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: 64,
         }
     } else {
-        // 16 GB monitor-attached (or tighter display GPU): ~13.2 GiB real VRAM at 9800 MB, scaling down if desktop uses more.
-        let est_pool_mb = ((usable_gib - 3.4).max(6.0) * 1024.0) as usize;
-        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 9_800);
+        // 16 GB monitor-attached: ~13.1 GiB real VRAM with 256K QSA KV (1 lane) + 7400 MB expert pool.
+        let est_pool_mb = ((usable_gib - 5.9).max(5.5) * 1024.0) as usize;
+        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(5_600, 7_400);
         let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 3, 6) * 1024;
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
-            tier_label: "16 GB monitor-attached (extra display VRAM headroom, 32K ctx)",
+            tier_label: "16 GB monitor-attached (extra display VRAM headroom, 256K ctx)",
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
-            max_seq: 32_768,
-            max_tokens: 32_768,
-            lanes: 2,
+            max_seq: 262_144,
+            max_tokens: 262_144,
+            lanes: 1,
             prefill_chunk: 256,
             moe_native: false,
             vision_max_tokens: 1024,
@@ -586,7 +587,7 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
     let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
     let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
-    if p.expert_vram_mb > 0 {
+    if p.expert_vram_mb > 0 || p.expert_ram_mb > 0 {
         let _ = writeln!(s, "# TideLM adaptive inline rescue: threshold (recommended) | exact | disabled");
         let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
         let _ = writeln!(s, "SMALLTIDE_RESCUE_THRESHOLD=0.10");
@@ -913,8 +914,9 @@ mod tests {
             true,
         );
         assert_eq!(p16m.backend, BackendKind::Hip);
-        assert_eq!(p16m.max_seq, 32_768);
-        assert!(p16m.expert_vram_mb <= 9_800 && p16m.expert_vram_mb >= 7_600);
+        assert_eq!(p16m.max_seq, 262_144);
+        assert_eq!(p16m.lanes, 1);
+        assert!(p16m.expert_vram_mb <= 7_400 && p16m.expert_vram_mb >= 5_600);
         assert_eq!(p16m.expert_ram_mb, 5_120);
         assert_eq!(p16m.drafter, "mtp");
     }
