@@ -653,11 +653,13 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             if !temp_mapped.is_empty() {
                 pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
             }
-        } else if rows <= 16 && (pager.all_resident || rows <= 4) {
+        } else if rows <= 16 {
             // Fast low-row verify path (DFlash2 verify rows=8!) using 256-expert GPU grouper + WMMA2!
-            let temp_mapped = if pager.all_resident {
+            // On 16 GB cards (`!all_resident`), try single-pass rescue via Rescue Ring (fits >99% of
+            // rows<=8 verify steps with `ring_cap=48`, zero Pass 0/1 split, zero sync_stream stall!).
+            let (fast_mapped, overflow_r_host) = if pager.all_resident {
                 pager.stats.vram_hits += (rows * 8) as u64;
-                Vec::new()
+                (Some(Vec::new()), None)
             } else {
                 let mut r_host = vec![0u32; rows * 16];
                 backend.memcpy_d2h_sync(
@@ -666,50 +668,89 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     0,
                     stream,
                 )?;
-                let mut all_ids = Vec::with_capacity(rows * 8);
-                for r in 0..rows {
-                    all_ids.extend_from_slice(&r_host[r * 16..r * 16 + 8]);
+                match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, stream)? {
+                    Some(mapped) => (Some(mapped), None),
+                    None => (None, Some(r_host)),
                 }
-                pager.ensure_routed_in_vram(layer_idx, &all_ids, stream)?
             };
-            let st_gpu = pager.layer_slot_table(layer_idx);
-            static USE_SCALAR_ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let use_scalar_rows = rows <= 8
-                && *USE_SCALAR_ROWS.get_or_init(|| {
-                    std::env::var("SMALLTIDE_QWEN4_MOE_VERIFY")
-                        .map(|v| v.trim().eq_ignore_ascii_case("rows"))
-                        .unwrap_or(false)
-                });
-            if use_scalar_rows {
-                backend.moe_decode_rows(
-                    sc.moe_mid,
-                    sc.moe_tmp,
-                    sc.x_mixed,
-                    pager.expert_pool,
-                    st_gpu,
-                    sc.route,
-                    rows,
-                    moe_params,
-                    stream,
-                )?;
+            if let Some(temp_mapped) = fast_mapped {
+                let st_gpu = pager.layer_slot_table(layer_idx);
+                static USE_SCALAR_ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_scalar_rows = rows <= 8
+                    && *USE_SCALAR_ROWS.get_or_init(|| {
+                        std::env::var("SMALLTIDE_QWEN4_MOE_VERIFY")
+                            .map(|v| v.trim().eq_ignore_ascii_case("rows"))
+                            .unwrap_or(false)
+                    });
+                if use_scalar_rows {
+                    backend.moe_decode_rows(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        pager.expert_pool,
+                        st_gpu,
+                        sc.route,
+                        rows,
+                        moe_params,
+                        stream,
+                    )?;
+                } else {
+                    backend.qwen4_moe_rows_grouped_256(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.moe_x16,
+                        sc.route,
+                        st_gpu,
+                        pager.expert_pool,
+                        sc.moe_desc,
+                        rows,
+                        moe_params,
+                        stream,
+                    )?;
+                }
+                backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+                if !temp_mapped.is_empty() {
+                    pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
+                }
             } else {
-                backend.qwen4_moe_rows_grouped_256(
-                    sc.moe_mid,
-                    sc.moe_tmp,
-                    sc.x_mixed,
-                    sc.moe_x16,
-                    sc.route,
-                    st_gpu,
-                    pager.expert_pool,
-                    sc.moe_desc,
+                let r_host = overflow_r_host.unwrap();
+                backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
+                let pool = pager.expert_pool;
+                let stride = pager.slab_bytes;
+                let inter = cfg.moe_intermediate_size;
+                pager.run_prefill_moe_grouped(
+                    layer_idx,
+                    &r_host,
                     rows,
-                    moe_params,
+                    sc.moe_desc,
+                    sc.pinned_desc,
                     stream,
+                    |n_work, pairs_off| {
+                        let gp = GroupedMoeParams {
+                            rows,
+                            n_work,
+                            hidden_size: h,
+                            intermediate_size: inter,
+                            expert_stride_bytes: stride,
+                            pairs_offset_bytes: pairs_off,
+                            weight_dtype: DType::NVFP4,
+                        };
+                        backend.moe_grouped(
+                            sc.block_out,
+                            sc.moe_mid,
+                            sc.moe_tmp,
+                            sc.x_mixed,
+                            sc.route,
+                            pool,
+                            sc.moe_desc,
+                            gp,
+                            false,
+                            stream,
+                        )
+                    },
                 )?;
-            }
-            backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
-            if !temp_mapped.is_empty() {
-                pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
+                backend.moe_reduce_rows(sc.block_out, sc.moe_tmp, h, rows, stream)?;
             }
         } else if pager.all_resident {
             // 100%-resident chunked prefill fast path: GPU-side 256-expert grouper + grouped MoE
@@ -1301,26 +1342,25 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             weight_dtype: DType::NVFP4,
             expert_stride_bytes: pager.slab_bytes,
         };
-        if pager.all_resident || rows <= 4 {
-            let temp_mapped = if pager.all_resident {
-                pager.stats.vram_hits += (rows * 8) as u64;
-                Vec::new()
-            } else {
-                let mut r_host = vec![0u32; rows * 16];
-                backend.memcpy_d2h_sync(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
-                    },
-                    sc.route,
-                    0,
-                    stream,
-                )?;
-                let mut all_ids = Vec::with_capacity(rows * 8);
-                for r in 0..rows {
-                    all_ids.extend_from_slice(&r_host[r * 16..r * 16 + 8]);
-                }
-                pager.ensure_routed_in_vram(layer_idx, &all_ids, stream)?
-            };
+        let (fast_mapped, overflow_r_host) = if pager.all_resident {
+            pager.stats.vram_hits += (rows * 8) as u64;
+            (Some(Vec::new()), None)
+        } else {
+            let mut r_host = vec![0u32; rows * 16];
+            backend.memcpy_d2h_sync(
+                unsafe {
+                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
+                },
+                sc.route,
+                0,
+                stream,
+            )?;
+            match pager.try_ensure_routed_in_vram(layer_idx, &r_host, rows, stream)? {
+                Some(mapped) => (Some(mapped), None),
+                None => (None, Some(r_host)),
+            }
+        };
+        if let Some(temp_mapped) = fast_mapped {
             let st_gpu = pager.layer_slot_table(layer_idx);
             backend.qwen4_moe_rows_grouped_256(
                 sc.moe_mid,
@@ -1340,15 +1380,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
             }
         } else {
-            let mut r_host = vec![0u32; rows * 16];
-            backend.memcpy_d2h_sync(
-                unsafe {
-                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
-                },
-                sc.route,
-                0,
-                stream,
-            )?;
+            let r_host = overflow_r_host.unwrap();
             backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
             let pool = pager.expert_pool;
             let stride = pager.slab_bytes;

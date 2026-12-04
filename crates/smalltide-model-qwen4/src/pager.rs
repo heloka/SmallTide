@@ -129,18 +129,22 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     slot_tables_host: Vec<Vec<u32>>,
     /// Reverse map of Tier-0a resident slots (`slot -> (layer, expert)`).
     vram_slot_owner: Vec<Option<(usize, usize)>>,
-    /// Tier-1 Host RAM warm slabs (`ram_data[idx * slab_bytes..]`).
-    ram_data: Vec<u8>,
+    /// Tier-1 Host RAM warm slabs: pinned chunks (zero-copy PCIe DMA!) + optional pageable overflow.
+    ram_pinned_chunks: Vec<(PinnedBuf, usize)>,
+    ram_pinned_cap: usize,
+    ram_pageable: Vec<u8>,
     _ram_cap: usize,
     ram_slot_owner: Vec<Option<(usize, usize)>>,
     /// Location of every `(layer, expert)` across the 3 tiers.
     tier_map: Vec<Vec<ExpertTier>>,
     /// Exponential moving average heat score per `(layer, expert)` for TideLM adaptive loading.
     heat: Vec<Vec<f32>>,
-    /// Pinned DMA staging buffer for H2D rescue & bulk loads (`ring_cap` or `16` slabs).
+    /// Pinned DMA staging buffer for H2D NVMe rescue, pageable fallback & bulk loads.
     dma_pinned: PinnedBuf,
     dma_pinned_slots: usize,
-    /// Pinned tiny buffer for slot_table updates (`num_experts * 4`).
+    /// Double-buffered pinned buffer for slot_table updates (`2 * num_experts * 4`):
+    /// slot 0 (`off = 0`) = `ensure_routed_in_vram`, slot 1 (`off = num_experts * 4`) = `clear_rescues`
+    /// so `clear_rescues` NEVER overwrites an in-flight `ensure_routed_in_vram` H2D copy!
     slot_update_pinned: PinnedBuf,
     /// Scratch aligned buffer for `NO_BUFFERING` NVMe reads.
     nvme_buf: AlignedBuffer,
@@ -202,7 +206,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             vram_bytes += num_experts * 4;
         }
 
-        // Tier-1 RAM warm pool: only needed for overflow experts!
+        // Tier-1 RAM warm pool: allocate pinned 128-slab chunks (~216 MiB each) for zero-copy PCIe DMA,
+        // falling back to pageable RAM only if the OS pinned-memory cap is reached.
+        const RAM_CHUNK_SLOTS: usize = 128;
         let overflow = total_experts.saturating_sub(vram_cap);
         let ram_cap = if overflow == 0 || pager_cfg.ram_budget_mb == 0 {
             0
@@ -210,12 +216,27 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             let max_by_budget = (pager_cfg.ram_budget_mb * 1024 * 1024) / slab_bytes;
             max_by_budget.min(overflow)
         };
-        let mut ram_data = vec![0u8; ram_cap * slab_bytes];
+        let mut ram_pinned_chunks: Vec<(PinnedBuf, usize)> = Vec::new();
+        let mut ram_pinned_cap = 0usize;
+        let mut rem_ram = ram_cap;
+        while rem_ram > 0 {
+            let take = rem_ram.min(RAM_CHUNK_SLOTS);
+            match backend.alloc_pinned(take * slab_bytes) {
+                Ok(pb) => {
+                    ram_pinned_chunks.push((pb, take));
+                    ram_pinned_cap += take;
+                    rem_ram -= take;
+                }
+                Err(_) => break,
+            }
+        }
+        let mut ram_pageable = vec![0u8; ram_cap.saturating_sub(ram_pinned_cap) * slab_bytes];
         let mut ram_slot_owner = vec![None; ram_cap];
 
         let dma_pinned_slots = 16usize.max(ring_cap.min(32));
         let dma_pinned = backend.alloc_pinned(dma_pinned_slots * slab_bytes)?;
-        let slot_update_pinned = backend.alloc_pinned(num_experts * 4)?;
+        // 2x slots so `ensure_routed_in_vram` (off=0) and `clear_rescues` (off=num_experts*4) never race!
+        let slot_update_pinned = backend.alloc_pinned(2 * num_experts * 4)?;
         let nvme_buf = AlignedBuffer::alloc(slab_bytes)?;
 
         let mut slot_tables_host = vec![vec![MISSING_SLOT; num_experts]; num_layers];
@@ -233,7 +254,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let mut r_cursor = 0usize;
 
         eprintln!(
-            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}) | Tier-1 RAM = {} ({:.2} GiB) | Tier-2 NVMe = {}",
+            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}) | Tier-1 RAM = {} ({:.2} GiB, {} pinned) | Tier-2 NVMe = {}",
             vram_cap,
             total_experts,
             100.0 * vram_cap as f64 / total_experts as f64,
@@ -241,6 +262,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             if ring_cap > 0 { format!(" + {ring_cap} ring") } else { String::new() },
             ram_cap,
             (ram_cap * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            ram_pinned_cap,
             total_experts.saturating_sub(vram_cap + ram_cap),
         );
 
@@ -320,7 +342,17 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         bulk_file.seek(SeekFrom::Start(off))?;
                         cur_file_pos = off;
                     }
-                    bulk_file.read_exact(&mut ram_data[rslot * slab_bytes..(rslot + 1) * slab_bytes])?;
+                    if rslot < ram_pinned_cap {
+                        let ci = rslot / RAM_CHUNK_SLOTS;
+                        let si = rslot % RAM_CHUNK_SLOTS;
+                        unsafe {
+                            let dst = backend.pinned_as_mut_slice(ram_pinned_chunks[ci].0)?;
+                            bulk_file.read_exact(&mut dst[si * slab_bytes..(si + 1) * slab_bytes])?;
+                        }
+                    } else {
+                        let pi = rslot - ram_pinned_cap;
+                        bulk_file.read_exact(&mut ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes])?;
+                    }
                     cur_file_pos += slab_bytes as u64;
                     ram_slot_owner[rslot] = Some((layer, exp));
                     tier_map[layer][exp] = ExpertTier::RamWarm(rslot);
@@ -399,7 +431,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             slot_tables_gpu,
             slot_tables_host,
             vram_slot_owner,
-            ram_data,
+            ram_pinned_chunks,
+            ram_pinned_cap,
+            ram_pageable,
             _ram_cap: ram_cap,
             ram_slot_owner,
             tier_map,
@@ -459,6 +493,178 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         self.slot_tables_gpu[layer]
     }
 
+    /// Writes `slab_bytes` into Tier-1 RAM slot `rslot` (pinned chunk or pageable fallback).
+    fn write_ram_slot(&mut self, rslot: usize, src: &[u8]) -> Result<()> {
+        const RAM_CHUNK_SLOTS: usize = 128;
+        if rslot < self.ram_pinned_cap {
+            let ci = rslot / RAM_CHUNK_SLOTS;
+            let si = rslot % RAM_CHUNK_SLOTS;
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.ram_pinned_chunks[ci].0)?;
+                dst[si * self.slab_bytes..(si + 1) * self.slab_bytes]
+                    .copy_from_slice(&src[..self.slab_bytes]);
+            }
+        } else {
+            let pi = rslot - self.ram_pinned_cap;
+            self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes]
+                .copy_from_slice(&src[..self.slab_bytes]);
+        }
+        Ok(())
+    }
+
+    /// Queues an async H2D DMA of Tier-1 RAM slot `rslot` -> `expert_pool[dst_vram_off]`.
+    /// When `rslot` is in pinned memory (default), this is a **zero-copy direct PCIe DMA** with
+    /// zero CPU memcpy and zero `dma_pinned` staging contention!
+    fn dma_ram_slot_to_vram(
+        &self,
+        rslot: usize,
+        dst_vram_off: usize,
+        dma_used: &mut usize,
+        stream: Stream,
+    ) -> Result<()> {
+        const RAM_CHUNK_SLOTS: usize = 128;
+        if rslot < self.ram_pinned_cap {
+            let ci = rslot / RAM_CHUNK_SLOTS;
+            let si = rslot % RAM_CHUNK_SLOTS;
+            self.backend.memcpy_h2d_async(
+                self.expert_pool,
+                dst_vram_off,
+                self.ram_pinned_chunks[ci].0,
+                si * self.slab_bytes,
+                self.slab_bytes,
+                stream,
+            )
+        } else {
+            let p_idx = *dma_used % self.dma_pinned_slots;
+            if *dma_used > 0 && p_idx == 0 {
+                self.backend.sync_stream(stream)?;
+            }
+            *dma_used += 1;
+            let pi = rslot - self.ram_pinned_cap;
+            let src = &self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes];
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes].copy_from_slice(src);
+            }
+            self.backend.memcpy_h2d_async(
+                self.expert_pool,
+                dst_vram_off,
+                self.dma_pinned,
+                p_idx * self.slab_bytes,
+                self.slab_bytes,
+                stream,
+            )
+        }
+    }
+
+    /// Tries to stage every unique missed expert across `rows` rows (`r_host[r*16..r*16+8]`) into
+    /// the Tier-0b Rescue Ring in a single pass. Returns `Ok(Some(temp_mapped))` if all misses fit
+    /// in `ring_cap` (fast single-launch GPU MoE path!), or `Ok(None)` without mutating state if
+    /// misses overflow `ring_cap` (caller falls back to `run_prefill_moe_grouped`).
+    pub fn try_ensure_routed_in_vram(
+        &mut self,
+        layer: usize,
+        route_host: &[u32],
+        rows: usize,
+        stream: Stream,
+    ) -> Result<Option<Vec<usize>>> {
+        if self.all_resident {
+            self.stats.vram_hits += (rows * 8) as u64;
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut misses: Vec<usize> = Vec::new();
+        let mut hit_count = 0u64;
+        for r in 0..rows {
+            for k in 0..8usize {
+                let e = route_host[r * 16 + k] as usize;
+                if e >= self.num_experts {
+                    continue;
+                }
+                if self.slot_tables_host[layer][e] != MISSING_SLOT {
+                    hit_count += 1;
+                } else if !misses.contains(&e) {
+                    misses.push(e);
+                }
+            }
+        }
+        if misses.len() > self.ring_cap {
+            return Ok(None);
+        }
+        // Record heat + hits now that we've committed to this fast path.
+        for r in 0..rows {
+            for k in 0..8usize {
+                let e = route_host[r * 16 + k] as usize;
+                if e < self.num_experts {
+                    self.heat[layer][e] += 1.0;
+                }
+            }
+        }
+        self.stats.vram_hits += hit_count;
+        if misses.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut temp_mapped = Vec::with_capacity(misses.len());
+        let mut dma_used = 0usize;
+        for (k, &e) in misses.iter().enumerate() {
+            let ring_slot = (self.vram_cap + k) as u32;
+            let dst_off = (ring_slot as usize) * self.slab_bytes;
+            match self.tier_map[layer][e] {
+                ExpertTier::RamWarm(rslot) => {
+                    self.stats.ram_rescues += 1;
+                    self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, stream)?;
+                }
+                ExpertTier::NvmeCold => {
+                    self.stats.nvme_rescues += 1;
+                    let p_idx = dma_used % self.dma_pinned_slots;
+                    if dma_used > 0 && p_idx == 0 {
+                        self.backend.sync_stream(stream)?;
+                    }
+                    dma_used += 1;
+                    self.db.as_ref().expect("nvme db").read_slab(layer, e, &mut self.nvme_buf)?;
+                    unsafe {
+                        let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                        dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes]
+                            .copy_from_slice(&self.nvme_buf.as_slice()[..self.slab_bytes]);
+                    }
+                    self.backend.memcpy_h2d_async(
+                        self.expert_pool,
+                        dst_off,
+                        self.dma_pinned,
+                        p_idx * self.slab_bytes,
+                        self.slab_bytes,
+                        stream,
+                    )?;
+                }
+                ExpertTier::VramResident(_) => continue,
+            }
+            self.slot_tables_host[layer][e] = ring_slot;
+            self.events.push(layer, e, EV_RESCUE, 0.0, None);
+            temp_mapped.push(e);
+        }
+
+        // Upload updated slot table from slot 0 (`off = 0`) of `slot_update_pinned`.
+        let st_bytes = self.num_experts * 4;
+        unsafe {
+            let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+            let src = std::slice::from_raw_parts(
+                self.slot_tables_host[layer].as_ptr() as *const u8,
+                st_bytes,
+            );
+            dst[..st_bytes].copy_from_slice(src);
+        }
+        self.backend.memcpy_h2d_async(
+            self.slot_tables_gpu[layer],
+            0,
+            self.slot_update_pinned,
+            0,
+            st_bytes,
+            stream,
+        )?;
+        Ok(Some(temp_mapped))
+    }
+
     /// Records routing heat and ensures every unique routed expert in `expert_ids` is mapped in
     /// `slot_tables_gpu[layer]` (using the Tier-0b Rescue Ring for any miss on 16 GB cards!).
     /// Returns a list of temporary rescue-ring mappings `(expert_id)` that `clear_rescues` unmaps
@@ -501,68 +707,70 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             });
         }
 
-        // Stage each missed expert from Tier-1 RAM (or Tier-2 NVMe) into rescue ring `[vram_cap + k]`.
+        // Stage each missed expert from Tier-1 RAM (zero-copy pinned DMA!) or Tier-2 NVMe into rescue ring `[vram_cap + k]`.
         let mut temp_mapped = Vec::with_capacity(misses.len());
+        let mut dma_used = 0usize;
         for (k, &e) in misses.iter().enumerate() {
             let ring_slot = (self.vram_cap + k) as u32;
-            let p_idx = k % self.dma_pinned_slots;
-            if k > 0 && p_idx == 0 {
-                self.backend.sync_stream(stream)?;
-            }
+            let dst_off = (ring_slot as usize) * self.slab_bytes;
             match self.tier_map[layer][e] {
                 ExpertTier::RamWarm(rslot) => {
                     self.stats.ram_rescues += 1;
-                    let src = &self.ram_data[rslot * self.slab_bytes..(rslot + 1) * self.slab_bytes];
-                    unsafe {
-                        let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
-                        dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes].copy_from_slice(src);
-                    }
+                    self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, stream)?;
                 }
                 ExpertTier::NvmeCold => {
                     self.stats.nvme_rescues += 1;
+                    let p_idx = dma_used % self.dma_pinned_slots;
+                    if dma_used > 0 && p_idx == 0 {
+                        self.backend.sync_stream(stream)?;
+                    }
+                    dma_used += 1;
                     self.db.as_ref().expect("nvme db").read_slab(layer, e, &mut self.nvme_buf)?;
                     unsafe {
                         let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
                         dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes]
                             .copy_from_slice(&self.nvme_buf.as_slice()[..self.slab_bytes]);
                     }
+                    self.backend.memcpy_h2d_async(
+                        self.expert_pool,
+                        dst_off,
+                        self.dma_pinned,
+                        p_idx * self.slab_bytes,
+                        self.slab_bytes,
+                        stream,
+                    )?;
                 }
                 ExpertTier::VramResident(_) => continue,
             }
-            self.backend.memcpy_h2d_async(
-                self.expert_pool,
-                (ring_slot as usize) * self.slab_bytes,
-                self.dma_pinned,
-                p_idx * self.slab_bytes,
-                self.slab_bytes,
-                stream,
-            )?;
             self.slot_tables_host[layer][e] = ring_slot;
             self.events.push(layer, e, EV_RESCUE, 0.0, None);
             temp_mapped.push(e);
         }
 
-        // Upload updated slot table for this layer.
+        // Upload updated slot table from slot 0 (`off = 0`) of `slot_update_pinned`.
+        let st_bytes = self.num_experts * 4;
         unsafe {
             let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
             let src = std::slice::from_raw_parts(
                 self.slot_tables_host[layer].as_ptr() as *const u8,
-                self.num_experts * 4,
+                st_bytes,
             );
-            dst[..self.num_experts * 4].copy_from_slice(src);
+            dst[..st_bytes].copy_from_slice(src);
         }
         self.backend.memcpy_h2d_async(
             self.slot_tables_gpu[layer],
             0,
             self.slot_update_pinned,
             0,
-            self.num_experts * 4,
+            st_bytes,
             stream,
         )?;
         Ok(temp_mapped)
     }
 
     /// Restores temporary rescue-ring entries back to `MISSING_SLOT` after the layer's MoE completes.
+    /// Uses slot 1 (`off = num_experts * 4`) of `slot_update_pinned` so it NEVER overwrites the
+    /// in-flight H2D copy queued by `ensure_routed_in_vram`!
     pub fn clear_rescues(&mut self, layer: usize, temp_mapped: &[usize], stream: Stream) -> Result<()> {
         if temp_mapped.is_empty() {
             return Ok(());
@@ -570,20 +778,21 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         for &e in temp_mapped {
             self.slot_tables_host[layer][e] = MISSING_SLOT;
         }
+        let st_bytes = self.num_experts * 4;
         unsafe {
             let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
             let src = std::slice::from_raw_parts(
                 self.slot_tables_host[layer].as_ptr() as *const u8,
-                self.num_experts * 4,
+                st_bytes,
             );
-            dst[..self.num_experts * 4].copy_from_slice(src);
+            dst[st_bytes..2 * st_bytes].copy_from_slice(src);
         }
         self.backend.memcpy_h2d_async(
             self.slot_tables_gpu[layer],
             0,
             self.slot_update_pinned,
-            0,
-            self.num_experts * 4,
+            st_bytes,
+            st_bytes,
             stream,
         )
     }
@@ -697,41 +906,39 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 }
                 let end = (pos + chunk_cap).min(missed.len());
                 let mut batch_refs: Vec<(u32, &[u32])> = Vec::with_capacity(end - pos);
+                let mut dma_used = 0usize;
                 for (k, (e, plist)) in missed[pos..end].iter().enumerate() {
                     let ring_slot = (self.vram_cap + k) as u32;
-                    let p_idx = k % self.dma_pinned_slots;
-                    if k > 0 && p_idx == 0 {
-                        self.backend.sync_stream(stream)?;
-                    }
+                    let dst_off = (ring_slot as usize) * self.slab_bytes;
                     match self.tier_map[layer][*e] {
                         ExpertTier::RamWarm(rslot) => {
                             self.stats.ram_rescues += plist.len() as u64;
-                            let src = &self.ram_data[rslot * self.slab_bytes..(rslot + 1) * self.slab_bytes];
-                            unsafe {
-                                let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
-                                dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes]
-                                    .copy_from_slice(src);
-                            }
+                            self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, stream)?;
                         }
                         ExpertTier::NvmeCold => {
                             self.stats.nvme_rescues += plist.len() as u64;
+                            let p_idx = dma_used % self.dma_pinned_slots;
+                            if dma_used > 0 && p_idx == 0 {
+                                self.backend.sync_stream(stream)?;
+                            }
+                            dma_used += 1;
                             self.db.as_ref().expect("nvme db").read_slab(layer, *e, &mut self.nvme_buf)?;
                             unsafe {
                                 let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
                                 dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes]
                                     .copy_from_slice(&self.nvme_buf.as_slice()[..self.slab_bytes]);
                             }
+                            self.backend.memcpy_h2d_async(
+                                self.expert_pool,
+                                dst_off,
+                                self.dma_pinned,
+                                p_idx * self.slab_bytes,
+                                self.slab_bytes,
+                                stream,
+                            )?;
                         }
                         ExpertTier::VramResident(_) => {}
                     }
-                    self.backend.memcpy_h2d_async(
-                        self.expert_pool,
-                        (ring_slot as usize) * self.slab_bytes,
-                        self.dma_pinned,
-                        p_idx * self.slab_bytes,
-                        self.slab_bytes,
-                        stream,
-                    )?;
                     batch_refs.push((ring_slot, plist.as_slice()));
                 }
                 if pos == 0 && !resident.is_empty() {
@@ -796,16 +1003,30 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 break;
             }
 
-            // Stage incoming expert into pinned DMA buffer.
-            let freed_ram_slot = match self.tier_map[in_l][in_e] {
+            match self.tier_map[in_l][in_e] {
                 ExpertTier::RamWarm(rslot) => {
                     rep.from_ram += 1;
-                    let src = &self.ram_data[rslot * self.slab_bytes..(rslot + 1) * self.slab_bytes];
+                    // Copy evicted expert straight from VRAM -> `dma_pinned[0]` (0 NVMe IO!),
+                    // DMA incoming expert directly from `rslot` -> VRAM `vslot`, then save evicted -> `rslot`.
                     unsafe {
-                        let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
-                        dst[..self.slab_bytes].copy_from_slice(src);
+                        let ev_dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                        self.backend.memcpy_d2h_sync(
+                            &mut ev_dst[..self.slab_bytes],
+                            self.expert_pool,
+                            vslot * self.slab_bytes,
+                            stream,
+                        )?;
                     }
-                    Some(rslot)
+                    let mut dma_used = 1usize; // slot 0 holds evicted slab
+                    self.dma_ram_slot_to_vram(rslot, vslot * self.slab_bytes, &mut dma_used, stream)?;
+                    self.backend.sync_stream(stream)?;
+                    let ev_copy = unsafe {
+                        let ev_src = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                        ev_src[..self.slab_bytes].to_vec()
+                    };
+                    self.write_ram_slot(rslot, &ev_copy)?;
+                    self.ram_slot_owner[rslot] = Some((ev_l, ev_e));
+                    self.tier_map[ev_l][ev_e] = ExpertTier::RamWarm(rslot);
                 }
                 ExpertTier::NvmeCold => {
                     rep.from_nvme += 1;
@@ -815,32 +1036,19 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         dst[..self.slab_bytes]
                             .copy_from_slice(&self.nvme_buf.as_slice()[..self.slab_bytes]);
                     }
-                    None
+                    self.backend.memcpy_h2d_async(
+                        self.expert_pool,
+                        vslot * self.slab_bytes,
+                        self.dma_pinned,
+                        0,
+                        self.slab_bytes,
+                        stream,
+                    )?;
+                    self.backend.sync_stream(stream)?;
+                    self.tier_map[ev_l][ev_e] = ExpertTier::NvmeCold;
                 }
                 ExpertTier::VramResident(_) => continue,
-            };
-
-            // If incoming came from RAM, move evicted expert into that freed RAM slot (demote VRAM -> RAM)!
-            if let Some(rslot) = freed_ram_slot {
-                self.db.as_ref().expect("nvme db").read_slab(ev_l, ev_e, &mut self.nvme_buf)?;
-                self.ram_data[rslot * self.slab_bytes..(rslot + 1) * self.slab_bytes]
-                    .copy_from_slice(&self.nvme_buf.as_slice()[..self.slab_bytes]);
-                self.ram_slot_owner[rslot] = Some((ev_l, ev_e));
-                self.tier_map[ev_l][ev_e] = ExpertTier::RamWarm(rslot);
-            } else {
-                self.tier_map[ev_l][ev_e] = ExpertTier::NvmeCold;
             }
-
-            // DMA incoming expert into `vslot` in VRAM.
-            self.backend.memcpy_h2d_async(
-                self.expert_pool,
-                vslot * self.slab_bytes,
-                self.dma_pinned,
-                0,
-                self.slab_bytes,
-                stream,
-            )?;
-            self.backend.sync_stream(stream)?;
 
             self.slot_tables_host[ev_l][ev_e] = MISSING_SLOT;
             self.slot_tables_host[in_l][in_e] = vslot as u32;
@@ -962,6 +1170,9 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         let _ = self.backend.free_device(self.expert_pool);
         for &b in &self.slot_tables_gpu {
             let _ = self.backend.free_device(b);
+        }
+        for &(pb, _) in &self.ram_pinned_chunks {
+            let _ = self.backend.free_pinned(pb);
         }
         let _ = self.backend.free_pinned(self.dma_pinned);
         let _ = self.backend.free_pinned(self.slot_update_pinned);

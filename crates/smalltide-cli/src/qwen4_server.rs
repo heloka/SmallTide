@@ -262,7 +262,7 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
     cfg.pager = Qwen4TidePagerConfig {
         vram_budget_mb,
         ram_budget_mb,
-        rescue_ring_slots: 32,
+        rescue_ring_slots: 48,
         vram_headroom_mb: 1024,
     };
     (cfg, prompt, max_tokens, temperature, thinking)
@@ -2274,7 +2274,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         let any_active = active.iter().any(|a| a.is_some());
         if !any_active && pending.is_empty() {
             if !rebalanced_since_work && !engine.pager.all_resident {
-                if let Ok(rep) = engine.adaptive_rebalance(64) {
+                if let Ok(rep) = engine.adaptive_rebalance(256) {
                     if rep.promoted > 0 {
                         eprintln!(
                             "[qwen4-tide] Rebalanced +{} experts ({} ram, {} nvme) in {:.1} ms",
