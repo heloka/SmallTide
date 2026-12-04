@@ -24,6 +24,9 @@ const KERNEL_FILES: &[&str] = &[
     "kernels/gemm_staged_ops.cuh",
     "kernels/drafter_ops.cuh",
     "kernels/vision_ops.cuh",
+    "kernels/exl3_ops.cuh",
+    "kernels/glm5_ops.cuh",
+    "kernels/qwen4_ops.cuh",
     "kernels/smalltide_cuda.cu",
 ];
 

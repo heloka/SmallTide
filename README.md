@@ -1,6 +1,6 @@
 # SmallTide
 
-**Adaptive native-weight multimodal MoE inference for [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) on 16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB) GPUs on Windows and Linux.**
+**Adaptive native-weight multimodal MoE inference for [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (35B total / 3B active, native 1M context, text + vision) and [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) on 16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB) GPUs on Windows and Linux.**
 
 ![The live expert map while the server decodes at 66 tokens a second: token routes climbing through the 48 layers, resident experts, rescues and background loads](docs/expert-map.png)
 
@@ -25,11 +25,24 @@ curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/ins
 ```
 
 Once running:
-- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `inkling-2-mini`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
+- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `inkling-2-mini` or `qwen4-35b-a3b`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
 - **Live Expert Map:** open **`http://127.0.0.1:8000/expert-map`** in your browser to watch routed experts, VRAM residency, inline rescues, and async promotions live.
 - **Next time you want to start it:** run `.\smalltide.cmd serve` (Windows) or `./smalltide.sh serve` (Linux) inside the `SmallTide` folder.
 
-*(Installer options: set `SMALLTIDE_DIR` to change the install directory, `SMALLTIDE_NO_SERVE=1` to stop after setup without starting the server, or `HF_TOKEN` for higher Hugging Face download limits. Prefer the stock checkpoint? Pass `--stock` to `setup` / `auto-profile` or `install.sh`.)*
+*(Installer options: set `SMALLTIDE_DIR` to change the install directory, `SMALLTIDE_NO_SERVE=1` to stop after setup without starting the server, or `HF_TOKEN` for higher Hugging Face download limits. Prefer the stock Inkling-2 checkpoint? Pass `--stock` to `setup` / `auto-profile` or `install.sh`.)*
+
+### Quick Start — Qwen4-35B-A3B-NVFP4 (Text + Vision + Tools + 1M Context)
+
+1. Download [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) into `models/Qwen4-35B-A3B-NVFP4` and (recommended, ~1 GB) [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) into `models/Qwen4-35B-A3B-Dflash2`. *(No DFlash 2? Set `SMALLTIDE_DRAFTER=mtp` or `auto` to use Qwen4's built-in MTP drafter with zero extra download.)*
+2. Copy the `.env.qwen4.<profile>.example` matching your GPU and serve:
+
+```powershell
+# Pick your profile: cuda-16gb-monitor | cuda-16gb-headless | cuda-24gb | rtx-5090 | rtx-pro-6000 | monitor | headless
+copy .env.qwen4.cuda-16gb-monitor.example .env.qwen4.cuda-16gb-monitor
+.\smalltide.cmd serve .env.qwen4.cuda-16gb-monitor
+```
+
+On first launch, SmallTide packs `experts_nvfp4.stide` automatically (one-time) and reads the 19.1 GB PLE n-gram embedding table zero-copy directly from safetensors on NVMe (**0 GiB VRAM**). Qwen4 defaults to its official thinking sampling parameters (`temperature=1.0`, `top_p=0.95`, `top_k=20`; override per-request or via `SMALLTIDE_TEMPERATURE`).
 
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
@@ -53,7 +66,7 @@ Inspect or regenerate your `.env` anytime without re-downloading weights:
 .\smalltide.cmd auto-profile --force     # overwrite .env after changing display setup or upgrading hardware
 ```
 
-**Manual profile templates:** all `.env.*.example` templates (`.env.cuda-16gb-monitor.example`, `.env.cuda-16gb-headless.example`, `.env.cuda-24gb.example`, `.env.rtx-5090.example`, `.env.rtx-pro-6000.example`, `.env.monitor.example`, `.env.headless.example`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
+**Manual profile templates:** all `.env.<engine>.<profile>.example` templates (`<engine>` = `inkling2` or `qwen4`; `<profile>` = `cuda-16gb-monitor`, `cuda-16gb-headless`, `cuda-24gb`, `rtx-5090`, `rtx-pro-6000`, `monitor`, `headless`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. The engine is chosen via `SMALLTIDE_ENGINE` in `.env` (`inkling2` by default, `qwen4`, or `auto`), so `serve` and `run` work identically across engines. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
 
 **One-shot CLI test:**
 
@@ -82,7 +95,9 @@ See [Linux Notes](#linux-notes) below for native Linux build details (`./smallti
 
 ---
 
-Inkling-2-Mini's routed experts (~14.7 GB across 3,072 native NVFP4 & MXFP8 experts) plus dense weights, KV cache, vision tower, and drafter (~7+ GB) exceed a 16 GB consumer GPU. SmallTide runs the **original Hugging Face checkpoint weights with zero GGUF re-quantization** using [TideLM](https://github.com/raspy135/tideLM)-style adaptive expert residency and custom native **NVIDIA CUDA** (`sm_120`, `sm_89`, `sm_86`, `sm_80`) and **AMD RDNA 4 HIP** (`gfx1201`, `gfx1200`) kernels on Windows and Linux:
+Modern sparse MoE checkpoints — **Qwen4-35B-A3B-NVFP4** (10,240 NVFP4 experts across 40 hybrid Gated DeltaNet + Qwen Sparse Attention layers, 16.9 GiB experts + 19.1 GiB PLE n-gram table) and **Inkling-2-Mini** (3,072 native NVFP4 & MXFP8 experts, ~14.7 GiB + ~7+ GiB dense/KV/vision/drafter) — exceed a 16 GB consumer GPU. SmallTide runs the **original Hugging Face checkpoint weights with zero GGUF re-quantization** using [TideLM](https://github.com/raspy135/tideLM)-style adaptive expert residency and custom native **NVIDIA CUDA** (`sm_120`, `sm_89`, `sm_86`, `sm_80`) and **AMD RDNA 4 HIP** (`gfx1201`, `gfx1200`) kernels on Windows and Linux:
+
+- **Qwen4-35B-A3B-NVFP4 Full Engine (Text + Vision + XML Tools + 1M Context):** native 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (`QSA` indexer + paged FP8 KV up to **1,048,576 tokens**), 4-stream hyper-connections, zero-copy NVMe PLE n-gram store (`0 GiB VRAM`, configurable RAM LRU), official `<tool_call>` XML parser, **0-idle-VRAM** 27L BF16 vision tower, true multi-lane batched decode (`c=2..8`), and lossless speculative decoding via **DFlash 2** (default, **182–645 tok/s** on RTX PRO 6000) or built-in **MTP** (`SMALLTIDE_DRAFTER=mtp`). Both `fp8` (`2.18 GiB`, ideal for 16 GB cards) and exact native `bf16` (`4.49 GiB`) dense/`lm_head` modes are selectable via `.env`.
 
 - **Native precision on 16 GB GPUs — near-zero quality loss:** whether on a **16 GB NVIDIA RTX 5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB** or an **AMD RX 9070 XT / 9060 XT 16 GB**, SmallTide keeps the highest-value native NVFP4/MXFP8 experts resident in dedicated VRAM, promotes hot misses asynchronously from host RAM/NVMe, and rescues high-weight misses inline on the GPU (~96% top-1 agreement with the full exact model, without 3-bit GGUF degradation). On 24–96 GB cards (RTX 4090 / 3090 / 5090 / RTX PRO 6000 / R9700), all 3,072 experts fit 100% resident in VRAM.
 - **Anti-Loop Default Checkpoint (`Inkling-2-Mini-Unbound-noloop`):** `setup` now downloads [`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) by default — a weight-level anti-loop checkpoint on top of Unbound v3 (**0/50 loops** on our held-out stress suite with `SMALLTIDE_LOOP_DETECT=0`, **18× higher hard-prompt completion** vs stock base, and **`155/198` (`78.3%`) on GPQA Diamond**). You can switch to stock [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) anytime via `-Repo` / `--repo`.
@@ -94,9 +109,25 @@ Pre-built releases embed the compiled GPU kernels directly inside a single `smal
 
 ## Measured Performance
 
-### NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
+### Qwen4-35B-A3B-NVFP4 — NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
 
-Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.5, the settings of `.env.rtx-pro-6000.example` (`SMALLTIDE_DENSE_FMT=bf16`, `SMALLTIDE_KV_FMT=fp8`, `SMALLTIDE_MOE_NATIVE=0`, 100% resident experts, 0% skipped routing weight, `22/22` reference parity verified), running `Inkling-2-Mini-Unbound-noloop`:
+Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (`DFlash 2` with lossless Leviathan rejection sampling), the settings of `.env.qwen4.rtx-pro-6000.example` (**1M context**, **4 concurrent batched lanes**, paged prefix cache + host-RAM parking, 0-VRAM-at-rest offloaded Vision, official XML tool calling, `SMALLTIDE_QWEN4_DENSE=fp8`, `SMALLTIDE_MOE_NATIVE=1`, 100% resident NVFP4 experts, 0% skipped routing weight), running `Qwen4-35B-A3B-NVFP4` + `Qwen4-35B-A3B-Dflash2`:
+
+| Workload | Prompt / output | Decode (DFlash 2) | TTFT |
+| --- | ---: | ---: | ---: |
+| `prose` (essay, thinking off) | 58 / 1,024 | **181.7 tok/s** *(peak 186.3)* | 49 ms |
+| `code` (LRU cache + tests, thinking off) | 70 / 1,024 | **337.3 tok/s** *(peak 380.8)* | 67 ms |
+| `edit` (refactor 1.2K-token file, thinking off) | 1,176 / 1,024 | **645.0 tok/s** *(peak 659.3)* | 130 ms |
+| `code --thinking` (reasoning on) | 67 / 1,024 | **248.7 tok/s** *(peak 273.7)* | 60 ms |
+| `random` (8K-token random prompt, thinking off) | 8,234 / 1,024 | **259.6 tok/s** *(peak 272.6)* | 0.79 s *(10.5K tok/s)* |
+| `angry-birds` (one-shot HTML game, thinking off) | 69 / 8,192 | **471.8 tok/s** | 57 ms |
+| `mario` (one-shot HTML game, thinking off) | 60 / 5,288 *(stop)* | **449.4 tok/s** | 52 ms |
+
+*Prefill throughput on RTX PRO 6000 reaches **10,500–11,800 tok/s** end-to-end HTTP TTFT (`pp2048` 195 ms, `pp4096` 348 ms, `pp8192` 707–785 ms; **12,969 tok/s** warm CLI), greedy decode reaches **208.2 tok/s** baseline / **539.5 tok/s** (`AL=5.36`, exact match) with DFlash 2, and true batched `c=4` concurrency reaches **351.4 tok/s** aggregate (`87.8 tok/s`/lane at 1M context). Built-in native MTP is also supported with zero extra download (`SMALLTIDE_DRAFTER=mtp`, `188–295 tok/s`), with DFlash 2 as the default. 16 GB VRAM + 16 GB RAM GPUs run via `.env.qwen4.{headless,monitor}.example` (AMD RDNA 4) and `.env.qwen4.cuda-16gb-{headless,monitor}.example` (NVIDIA CUDA) (`32K–64K` ctx, `2` lanes, TideLM 3-tier adaptive NVFP4 experts, NVMe PLE with `64 MiB` RAM LRU, and 0-VRAM-at-rest Vision).*
+
+### Inkling-2-Mini — NVIDIA CUDA (RTX PRO 6000 Blackwell 96 GB, Windows 11)
+
+Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on (DFlash 2), CUDA driver 13.5, the settings of `.env.inkling2.rtx-pro-6000.example` (`SMALLTIDE_DENSE_FMT=bf16`, `SMALLTIDE_KV_FMT=fp8`, `SMALLTIDE_MOE_NATIVE=0`, 100% resident experts, 0% skipped routing weight, `22/22` reference parity verified), running `Inkling-2-Mini-Unbound-noloop`:
 
 | Workload | Prompt / output | Decode (DFlash 2) | TTFT |
 | --- | ---: | ---: | ---: |
@@ -128,11 +159,11 @@ Measured with `bench/bench.py` (thanks to [@limegreenpeper1](https://x.com/limeg
 | `prose` (essay, thinking off) | 58 / 1,024 | **98.6 tok/s** *(peak 98.9)* | 139 ms |
 | `code` (LRU cache + tests, thinking off) | 74 / 1,024 | **136.8 tok/s** *(peak 140.5)* | 119 ms |
 
-*16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.cuda-16gb-headless.example` / `.env.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
+*16 GB NVIDIA GPUs (RTX 5080 / 5070 Ti / 5060 Ti 16 GB / 4080 / 4070 Ti SUPER / 4060 Ti 16 GB) use the same TideLM adaptive expert loading, elastic 32K→192K/128K `k8v4` KV, FP8 dense weights, and DFlash 2 speculative decoding as the 16 GB RX 9070 XT below (`.env.inkling2.cuda-16gb-headless.example` / `.env.inkling2.cuda-16gb-monitor.example`), delivering the same ~96% top-1 native-weight fidelity without GGUF re-quantization.*
 
 ### AMD RDNA 4 (RX 9070 XT 16 GB, Windows 11)
 
-Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on, AMD Adrenalin 26.10.44 driver, the settings of `.env.headless.example`, and the monitor on the motherboard output so the card holds nothing but the model (see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard)). *Decode* is generation speed; *TTFT* is the time to the first token (it includes reading the prompt).
+Measured with `bench/bench.py`: median of 3 runs after a warmup (the two games: 1 run each), temperature 0.6, speculative decoding on, AMD Adrenalin 26.10.44 driver, the settings of `.env.inkling2.headless.example`, and the monitor on the motherboard output so the card holds nothing but the model (see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard)). *Decode* is generation speed; *TTFT* is the time to the first token (it includes reading the prompt).
 
 | Workload | Prompt / output | Decode (DFlash 2) | Decode (DSpark) | TTFT |
 | --- | ---: | ---: | ---: | ---: |
@@ -177,7 +208,7 @@ The test says how often the top choice changes, not whether the answers are wors
   - **AMD Windows:** **AMD Software: Adrenalin Edition 26.10.44 (ROCm / AI preview, `32.0.31044.16`)** (ships `amdhip64_7.dll` and fixes the `ROCm/TheRock#7221` WDDM ~9–10 GB residency cap bug — no ROCm SDK needed). Note: mainstream gaming Adrenalin branches such as `26.11.2` may still hit that ~9–10 GB cap; if staying on a gaming branch, set `SMALLTIDE_RESIDENT_CAP=reservation` in `.env` (see [LIMITATIONS.md](LIMITATIONS.md)).
   - **AMD Linux:** kernel `amdgpu` driver with `/dev/kfd` and `/dev/dri` access (`video` / `render` groups), plus either the turnkey Docker/Podman container ([docker/README.md](docker/README.md)) or a host **ROCm HIP runtime** (6.x / 7.x / 10.x with RDNA 4 support, `libamdhip64.so`).
 - **System RAM:** 32 GB recommended on 16 GB GPUs (10–16 GB holds the warm RAM expert tier so misses rescue over PCIe instead of NVMe)
-- **Disk:** ~36 GB free on NVMe (~20.2 GB Hugging Face checkpoint + ~14.7 GB packed `experts.stide`)
+- **Disk:** ~36 GB free on NVMe for Inkling-2-Mini (~20.2 GB checkpoint + ~14.7 GB `experts.stide`), or ~66 GB for Qwen4-35B-A3B-NVFP4 (~46.9 GB checkpoint + ~16.9 GB `experts_nvfp4.stide` + ~1 GB optional DFlash 2)
 
 ### Supported cards
 
@@ -185,14 +216,14 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 
 | Card | Backend / Kernel | Recommended `.env` Profile | Status |
 | --- | --- | --- | --- |
-| **RTX 5080 / 5070 Ti / 5060 Ti (16 GB)** | CUDA `sm_120` | `.env.cuda-16gb-monitor` / `.env.cuda-16gb-headless` | Target 16 GB Blackwell profile (TideLM adaptive residency, near-zero loss). |
-| **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.cuda-16gb-monitor` / `.env.cuda-16gb-headless` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA). |
-| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.cuda-24gb` | ~98–100% resident experts, full FP8 KV, elastic 32K→192K. |
-| **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.rtx-5090` | 100% resident experts + exact native BF16 dense + FP8 KV. |
-| **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.rtx-pro-6000` | **Developed & measured on this card** (156–303 tok/s median, 326 tok/s peak, 22/22 ref parity). |
-| **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.headless` / `.env.monitor` | **Developed & measured on this card** (87–126 tok/s, ~96% top-1). |
-| **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.monitor` / `.env.headless` | **Verified (community report on Windows 11):** 48–71 tok/s median, 97.3–98.3% hit rate. |
-| **Radeon RX 9070 / AI PRO R9700 (32 GB)** | HIP `gfx1201` | `.env.headless` | Same `gfx1201` kernels (R9700 fits 100% experts + BF16 dense). |
+| **RTX 5080 / 5070 Ti / 5060 Ti (16 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Blackwell profile (TideLM adaptive residency, near-zero loss). |
+| **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA). |
+| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | ~98–100% resident experts, full FP8 KV (Inkling-2: elastic 32K→192K; Qwen4: 128K). |
+| **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-5090` | 100% resident experts (Inkling-2: 256K BF16 dense; Qwen4: 256K FP8/BF16 dense). |
+| **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-pro-6000` | **Developed & measured on this card** (Inkling-2: 156–303 tok/s; Qwen4: 182–645 tok/s). |
+| **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.{headless,monitor}` | **Developed & measured on this card** (Inkling-2: 87–126 tok/s; Qwen4 HIP compiled, experimental). |
+| **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.{inkling2,qwen4}.{monitor,headless}` | **Verified (community report on Windows 11):** Inkling-2 48–71 tok/s median, 97.3–98.3% hit rate. |
+| **Radeon RX 9070 / AI PRO R9700 (32 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.headless` | Same `gfx1201` kernels (R9700 fits 100% experts + BF16 dense). |
 
 <details>
 <summary><strong>Community Benchmark — RX 9060 XT 16 GB (<code>gfx1200</code>, Windows 11, monitor on GPU)</strong></summary>
@@ -222,7 +253,7 @@ The RX 9070 GRE is `gfx1201` as well and loads the same kernels as the RX 9070 X
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions (streaming SSE & non-streaming, `reasoning_content`, `reasoning_effort`, tool calls, image input, `cache_prompt`) |
 | `POST /v1/completions` | OpenAI Legacy Completions (streaming & non-streaming) |
-| `GET  /v1/models` | Lists `inkling-2-mini` |
+| `GET  /v1/models` | Lists the active served model (`inkling-2-mini` or `qwen4-35b-a3b`) |
 | `GET  /expert-map` | Live WebGL/Grid expert residency & routing visualizer |
 | `GET  /v1/tide/stats` | Live TideLM telemetry (tok/s, hit rates by zone, rescues, skipped weight, VRAM) |
 | `POST /v1/tide/config` | Live runtime tuning of `rescue_mode`, `rescue_threshold` and `rescue_auto_gate` |
@@ -240,7 +271,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ## Image Input
 
-Inkling-2-Mini reads images, and SmallTide runs its vision tower on demand: the tower's weights (636 MB) stay in the checkpoint file and are streamed through the GPU a layer at a time while an image is encoded, then everything is freed. Nothing of it is resident in RAM or VRAM, so text-only use is unaffected.
+Both **Qwen4-35B-A3B** (27-layer BF16 ViT, 32×32 merged patches, ~0.2 s/image on RTX PRO 6000) and **Inkling-2-Mini** (23-layer BF16 ViT, 636 MB, 40×40 patches) read images on demand: the vision tower stays on disk and streams through the GPU one layer at a time while an image is encoded, then all temporary buffers are freed immediately. Nothing stays resident in RAM or VRAM, so text-only use is unaffected.
 
 Send images as content parts of a user (or tool) message, in the OpenAI format with a base64 `data:` URL:
 
@@ -275,7 +306,11 @@ Edit `.env` and restart `.\smalltide.cmd serve` (Windows) or `./smalltide.sh ser
 
 | Setting | Default | What it controls |
 | --- | --- | --- |
-| `SMALLTIDE_MAX_CTX` / `SMALLTIDE_KV_TOKENS` | `196608` *(headless)* / `131072` *(monitor)* | Context length & unified paged KV pool ceiling across all lanes (`192K` headless default, extendable up to `262144` / 256K; `128K` on display GPU so desktop VRAM doesn't starve experts). |
+| `SMALLTIDE_ENGINE` | `inkling2` | Engine selection: `inkling2` (default), `qwen4`, or `auto` (detects model type from `SMALLTIDE_MODEL_DIR/config.json`). |
+| `SMALLTIDE_MAX_CTX` / `SMALLTIDE_KV_TOKENS` | `196608` *(headless)* / `131072` *(monitor)* | *(Inkling-2)* Context length & unified paged KV pool ceiling across all lanes (`192K` headless default, up to `262144` / 256K; `128K` on display GPU). *(Qwen4 uses `SMALLTIDE_MAX_SEQ`, up to `1048576` / 1M.)* |
+| `SMALLTIDE_QWEN4_DENSE` / `SMALLTIDE_QWEN4_LM_HEAD` | `fp8` / `fp8` | *(Qwen4)* Dense & `lm_head` precision: `fp8` (`2.18 GiB`, recommended on 16 GB cards) or `bf16` (`4.49 GiB`, exact native checkpoint weights). |
+| `SMALLTIDE_EXPERT_VRAM_MB` / `SMALLTIDE_EXPERT_RAM_MB` / `SMALLTIDE_PLE_RAM_MB` | `0` / `4096` / `64` | *(Qwen4)* TideLM Tier-0 VRAM expert cap (`0` = auto-fill remaining VRAM), Tier-1 warm RAM expert cap (`0` = off when 100% VRAM resident), and hot-row RAM LRU for the zero-copy NVMe PLE n-gram table. |
+| `SMALLTIDE_TEMPERATURE` | `1.0` *(Qwen4)* / `0.6` *(Inkling-2)* | Default sampling temperature when a request omits `temperature`. |
 | `SMALLTIDE_KV_INITIAL_TOKENS` / `SMALLTIDE_KV_IDLE_SHRINK_SECS` | `32768` / `300` | Elastic KV starting size in VRAM and idle timeout (seconds, `0` = off) before offloading expanded lanes to RAM prefix cache and shrinking back to baseline. |
 | `SMALLTIDE_KV_FMT` | `k8v4` | Global KV format: `k8v4` (FP8 keys + Q4 values, saves ~708 MiB @ 192K / ~944 MiB @ 256K) or `fp8` (full FP8 K/V). |
 | `SMALLTIDE_DENSE_FMT` | `fp8` | Dense weight precision (attention projections, loop controllers, `unembed`): `fp8` (~1.10 GiB VRAM; recommended on 16 GB) or `bf16` (~2.15 GiB, exact native checkpoint weights for 32 GB R9700 / parity evals). |
@@ -292,7 +327,7 @@ Edit `.env` and restart `.\smalltide.cmd serve` (Windows) or `./smalltide.sh ser
 | `SMALLTIDE_BATCH_RESCUE` | `1` | Two requests at once are decoded as one batch; `1` rescues missing experts for the batch like a draft-verify pass, `0` skips them (faster, lower fidelity). |
 | `SMALLTIDE_IDLE_HEARTBEAT_MS` | `1000` | Idle GPU heartbeat; keep it on when no monitor is plugged into the card (see below). `0` turns it off. |
 | `SMALLTIDE_SPEC` | `1` | Enable (`1`) or disable (`0`) speculative decoding. |
-| `SMALLTIDE_DRAFTER` | `auto` | Drafter backend: `auto` (DFlash 2 if `models/Inkling-2-Mini-DFlash2` is present, else DSpark), `dflash2`, or `dspark`. Set `SMALLTIDE_DFLASH2_DIR` to use a custom DFlash 2 checkpoint path. |
+| `SMALLTIDE_DRAFTER` | `auto` *(Inkling-2)* / `dflash2` *(Qwen4)* | Drafter backend: `dflash2`, `dspark` *(Inkling-2)*, `mtp` *(Qwen4 built-in, depth `SMALLTIDE_MTP_K`, default `3`)*, `auto`, or `none`. Set `SMALLTIDE_DFLASH2_DIR` for a custom DFlash 2 path. |
 | `SMALLTIDE_VISION` / `SMALLTIDE_VISION_MAX_TOKENS` | `1` / `1536` | Image input on (`1`) or off (`0`), and the most tokens one image takes (larger images are scaled down). |
 | `SMALLTIDE_RAM_PINNED_GB` | `0` | Experimental. This much of the RAM tier in page-locked memory: those experts upload to the card without a copy into the staging buffer (`2`: about 3% faster decode on a 12K-token prompt). Capped at 3; with 5 the server lost the GPU context, see [LIMITATIONS.md](LIMITATIONS.md). |
 | `SMALLTIDE_RAM_GB` | `16` | Host RAM tier for non-VRAM experts. It has to hold every expert that is not on the card (about 4.8 MiB each) with room to spare; `16` holds all 3,072. Set `10` when the monitor is on the motherboard (see below). |
@@ -320,14 +355,14 @@ Where the monitor cable goes decides how much of the 16 GB the model gets. A 4K 
 **Setting it up with the monitor on the motherboard**
 
 1. Move the cable to the motherboard's video output and **reboot**: programs keep using the graphics card they started on, so until then the desktop still sits on the 9070 XT.
-2. Copy `.env.headless.example` to `.env.headless` (`copy` on Windows / `cp` on Linux) and set `SMALLTIDE_RAM_GB=10`: the desktop now lives in system RAM too.
+2. Copy `.env.inkling2.headless.example` to `.env.headless` (`copy` on Windows / `cp` on Linux) and set `SMALLTIDE_RAM_GB=10`: the desktop now lives in system RAM too.
 3. Start the server (`.\smalltide.cmd serve .env.headless` on Windows, `./smalltide.sh serve .env.headless` on Linux). The startup line should show `VRAM free: … /15.92 GiB` (the engine picks the discrete card by itself; `SMALLTIDE_HIP_DEVICE` overrides it) and a resident count well above 2,000.
 4. *(Windows)* Leave `SMALLTIDE_IDLE_HEARTBEAT_MS=1000` at its default. Radeon drivers 26.5.1 and later put a card with no display to sleep about 10 seconds after its last GPU work, and Windows first moves everything in the card's memory - the whole model - into system RAM, which exhausts a 32 GB machine within seconds ([ROCm/TheRock#7221](https://github.com/ROCm/TheRock/issues/7221)). The heartbeat is a few milliseconds of GPU work once a second from the moment the server starts, loading included, and keeps the card awake. AMD reports the driver bug fixed in Adrenalin 26.9.2; that was not verified here, and 26.10.44 (build 32.0.31044.16) still has it.
 5. Run one server at a time. A second one would load a second copy of the model next to the first; it now stops at once with `cannot listen on …`.
 
 **Keeping the monitor on the RX 9070 XT (avoiding glitches and interference)**
 
-1. Copy `.env.monitor.example` to `.env.monitor` and launch with `.\smalltide.cmd serve .env.monitor` (Windows) or `./smalltide.sh serve .env.monitor` (Linux). It uses elastic 128K KV starting at 32K (`SMALLTIDE_KV_INITIAL_TOKENS=32768`), `SMALLTIDE_PREFILL_CHUNK=512`, and `SMALLTIDE_ATTN_VTILES=local` to reclaim VRAM for resident experts while leaving headroom for the desktop. (Use `.env.headless.example` → `.env.headless` for elastic 192K — extendable up to 256K — when the monitor is on the motherboard.)
+1. Copy `.env.inkling2.monitor.example` to `.env.monitor` and launch with `.\smalltide.cmd serve .env.monitor` (Windows) or `./smalltide.sh serve .env.monitor` (Linux). It uses elastic 128K KV starting at 32K (`SMALLTIDE_KV_INITIAL_TOKENS=32768`), `SMALLTIDE_PREFILL_CHUNK=512`, and `SMALLTIDE_ATTN_VTILES=local` to reclaim VRAM for resident experts while leaving headroom for the desktop. (Use `.env.inkling2.headless.example` → `.env.headless` for elastic 192K — extendable up to 256K — when the monitor is on the motherboard.)
 2. *(Windows)* **Move your browser / chat client to integrated graphics** if your CPU has an iGPU. Running Edge/Chromium on the 9070 XT alongside HIP compute can cause AMD D3D11/MPO speckled tile glitches inside browser windows and lowers decode tok/s because every streamed token repaints on the same GPU:
    - Open **Windows Settings → System → Display → Graphics**.
    - Select your browser or chat app. If it is not in the list, click **Add desktop app** (or **Browse**) and pick its `.exe` — for Microsoft Edge, `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`.
@@ -384,7 +419,7 @@ git clone https://github.com/raspy135/SmallTide.git
 cd SmallTide
 .\smalltide.cmd build
 .\smalltide.cmd setup
-.\smalltide.cmd serve .env.cuda-16gb-monitor   # or .env.cuda-16gb-headless / .env.monitor / .env.headless
+.\smalltide.cmd serve .env.inkling2.cuda-16gb-monitor   # or .env.qwen4.rtx-pro-6000 / .env.inkling2.headless
 
 # Standalone Windows release zip (for GitHub Releases):
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Backend cuda
@@ -422,4 +457,4 @@ See [LIMITATIONS.md](LIMITATIONS.md) for known constraints, [CREDITS.md](CREDITS
 
 ## License
 
-Repository code is [MIT-licensed](LICENSE). Inkling-2-Mini model weights are governed by [Thinking Machines' license](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
+Repository code is [MIT-licensed](LICENSE). Inkling-2-Mini model weights are governed by [Thinking Machines' license](https://huggingface.co/thinkingmachines/Inkling-2-Mini); Qwen4-35B-A3B and [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) are Apache-2.0 licensed.

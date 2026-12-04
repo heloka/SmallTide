@@ -1,0 +1,2947 @@
+//! CLI runner, benchmark harness, and OpenAI-compatible HTTP server for Qwen4-35B-A3B
+//! (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), supporting both
+//! CUDA (`sm_120`) and ROCm HIP (`gfx1201`) backends via `ComputeBackend`!
+
+use crate::chat_format::StopMatcher;
+use crate::gpu::GpuBackend;
+use crate::image::{load_url as load_image_url, prepare_qwen4, Prepared as PreparedImage};
+use crate::lane_prefix_cache::{
+    best_checkpoint_in, common_prefix_len, select_idle_lane, KvSnapshotLike, LanePrefixState,
+    ParkedConv, ParkedConvPool, PrefixCheckpointLike,
+};
+use crate::qwen4_chat::{
+    encode_qwen4_chat, encode_qwen4_chat_full, load_qwen4_tokenizer, Qwen4ChatMessage,
+    Qwen4ContentPart, Qwen4EncodeOptions, Qwen4ParseEvent, Qwen4ResponseParser, Qwen4ToolCall,
+    QWEN4_IMAGE_PAD,
+};
+use smalltide_core::ComputeBackend;
+use smalltide_io::tokenizer::Utf8Stream;
+use smalltide_model_qwen4::{
+    argmax_logits, pack_qwen4_model, sample_from_logits, sample_from_logits_penalized,
+    BatchDecodeReq, DensePrecision, Qwen4Engine, Qwen4EngineConfig, Qwen4ImageSpan,
+    Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4TidePagerConfig, Qwen4VisionTower,
+};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+impl PrefixCheckpointLike for Qwen4PrefixCheckpoint {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+    fn has_logits(&self) -> bool {
+        self.logits.is_some()
+    }
+    fn host_bytes(&self) -> usize {
+        Qwen4PrefixCheckpoint::host_bytes(self)
+    }
+}
+
+impl KvSnapshotLike for Qwen4KvSnapshot {
+    fn host_bytes(&self) -> usize {
+        Qwen4KvSnapshot::host_bytes(self)
+    }
+}
+
+pub fn is_qwen4_model_dir(dir: &Path) -> bool {
+    let p = dir.join("config.json");
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    raw.contains("\"qwen4_moe\"") || raw.contains("\"qwen4_moe_text\"")
+}
+
+pub fn run_qwen4_pack(model_dir: &Path, force: bool) {
+    match pack_qwen4_model(model_dir, force) {
+        Ok(stats) => {
+            println!(
+                "Packed Qwen4-35B-A3B in {:.2}s:\n  experts_nvfp4.stide: {} experts x {} B = {:.2} GiB\n  ple_ngram.bin:       {} rows = {:.2} GiB",
+                stats.elapsed_secs,
+                stats.experts_packed,
+                stats.slab_bytes,
+                stats.stide_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                stats.ple_rows,
+                stats.ple_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+        Err(e) => {
+            eprintln!("error: pack-qwen4 failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, usize, f32, bool) {
+    let mut model_dir = std::env::var("SMALLTIDE_MODEL_DIR")
+        .unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-NVFP4".to_string());
+    let mut dflash2_dir = std::env::var("SMALLTIDE_DFLASH2_DIR").ok().filter(|s| !s.is_empty());
+    let mut drafter_mode = std::env::var("SMALLTIDE_DRAFTER")
+        .unwrap_or_else(|_| "auto".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let mut mtp_k: usize = std::env::var("SMALLTIDE_MTP_K")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let mut max_seq: usize = std::env::var("SMALLTIDE_MAX_SEQ")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32_768);
+    let mut lanes: usize = std::env::var("SMALLTIDE_LANES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let mut vram_budget_mb: usize = std::env::var("SMALLTIDE_EXPERT_VRAM_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut ram_budget_mb: usize = std::env::var("SMALLTIDE_EXPERT_RAM_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
+    let mut ple_ram_mb: usize = std::env::var("SMALLTIDE_PLE_RAM_MB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let mut prefill_chunk: usize = std::env::var("SMALLTIDE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let mut dense_prec = match std::env::var("SMALLTIDE_QWEN4_DENSE")
+        .unwrap_or_else(|_| "fp8".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "bf16" => DensePrecision::Bf16,
+        _ => DensePrecision::Fp8,
+    };
+    let mut lm_head_prec = match std::env::var("SMALLTIDE_QWEN4_LM_HEAD")
+        .unwrap_or_else(|_| "fp8".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "bf16" => DensePrecision::Bf16,
+        _ => DensePrecision::Fp8,
+    };
+    let mut prompt = "Write a concise Rust function that computes the Fibonacci sequence iteratively.".to_string();
+    let mut max_tokens: usize = 256;
+    let mut temperature: f32 = 0.0;
+    let mut thinking = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--model" if i + 1 < args.len() => {
+                model_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--dflash2" if i + 1 < args.len() => {
+                let v = args[i + 1].clone();
+                dflash2_dir = if v == "none" || v == "off" { None } else { Some(v) };
+                i += 2;
+            }
+            "--drafter" if i + 1 < args.len() => {
+                let v = args[i + 1].clone();
+                let vl = v.trim().to_ascii_lowercase();
+                if matches!(vl.as_str(), "auto" | "dflash2" | "mtp" | "none" | "off") {
+                    drafter_mode = vl;
+                } else {
+                    dflash2_dir = Some(v);
+                    drafter_mode = "dflash2".to_string();
+                }
+                i += 2;
+            }
+            "--mtp-k" if i + 1 < args.len() => {
+                mtp_k = args[i + 1].parse().unwrap_or(mtp_k);
+                i += 2;
+            }
+            "--max-seq" if i + 1 < args.len() => {
+                max_seq = args[i + 1].parse().unwrap_or(max_seq);
+                i += 2;
+            }
+            "--lanes" if i + 1 < args.len() => {
+                lanes = args[i + 1].parse().unwrap_or(lanes);
+                i += 2;
+            }
+            "--vram-mb" if i + 1 < args.len() => {
+                vram_budget_mb = args[i + 1].parse().unwrap_or(vram_budget_mb);
+                i += 2;
+            }
+            "--ram-mb" if i + 1 < args.len() => {
+                ram_budget_mb = args[i + 1].parse().unwrap_or(ram_budget_mb);
+                i += 2;
+            }
+            "--ple-ram-mb" if i + 1 < args.len() => {
+                ple_ram_mb = args[i + 1].parse().unwrap_or(ple_ram_mb);
+                i += 2;
+            }
+            "--prefill-chunk" if i + 1 < args.len() => {
+                prefill_chunk = args[i + 1].parse().unwrap_or(prefill_chunk);
+                i += 2;
+            }
+            "--dense" if i + 1 < args.len() => {
+                dense_prec = if args[i + 1].eq_ignore_ascii_case("bf16") {
+                    DensePrecision::Bf16
+                } else {
+                    DensePrecision::Fp8
+                };
+                i += 2;
+            }
+            "--lm-head" if i + 1 < args.len() => {
+                lm_head_prec = if args[i + 1].eq_ignore_ascii_case("bf16") {
+                    DensePrecision::Bf16
+                } else {
+                    DensePrecision::Fp8
+                };
+                i += 2;
+            }
+            "-p" | "--prompt" if i + 1 < args.len() => {
+                prompt = args[i + 1].clone();
+                i += 2;
+            }
+            "-n" | "--max-tokens" if i + 1 < args.len() => {
+                max_tokens = args[i + 1].parse().unwrap_or(max_tokens);
+                i += 2;
+            }
+            "--temp" | "--temperature" if i + 1 < args.len() => {
+                temperature = args[i + 1].parse().unwrap_or(temperature);
+                i += 2;
+            }
+            "--no-think" => {
+                thinking = false;
+                i += 1;
+            }
+            other if !other.starts_with('-') && i == 0 => {
+                model_dir = other.to_string();
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let mut cfg = Qwen4EngineConfig::new(PathBuf::from(model_dir));
+    let dflash_path = dflash2_dir.map(PathBuf::from);
+    match drafter_mode.as_str() {
+        "mtp" => {
+            cfg.dflash2_dir = None;
+            cfg.enable_mtp = true;
+        }
+        "dflash2" => {
+            cfg.dflash2_dir = dflash_path;
+            cfg.enable_mtp = false;
+        }
+        "none" | "off" => {
+            cfg.dflash2_dir = None;
+            cfg.enable_mtp = false;
+        }
+        _ => {
+            if dflash_path.as_ref().is_some_and(|p| p.exists()) {
+                cfg.dflash2_dir = dflash_path;
+                cfg.enable_mtp = false;
+            } else {
+                cfg.dflash2_dir = None;
+                cfg.enable_mtp = true;
+            }
+        }
+    }
+    cfg.mtp_k = mtp_k.clamp(1, 7);
+    cfg.max_seq = max_seq;
+    cfg.lanes = lanes.max(1);
+    cfg.prefill_chunk = prefill_chunk;
+    cfg.dense_precision = dense_prec;
+    cfg.lm_head_precision = lm_head_prec;
+    cfg.ple_ram_cache_mb = ple_ram_mb;
+    cfg.pager = Qwen4TidePagerConfig {
+        vram_budget_mb,
+        ram_budget_mb,
+        rescue_ring_slots: 32,
+        vram_headroom_mb: 1024,
+    };
+    (cfg, prompt, max_tokens, temperature, thinking)
+}
+
+/// Runs a single prompt generation + full speed/residency/DFlash2 benchmark.
+pub fn run_qwen4_generate(args: &[String]) {
+    let (ecfg, prompt, max_tokens, temperature, thinking) = build_qwen4_config_from_args(args);
+    let tok = match load_qwen4_tokenizer(&ecfg.model_dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: load Qwen4 tokenizer: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let backend = Arc::new(GpuBackend::new_auto().unwrap_or_else(|e| {
+        eprintln!("error: init GPU backend: {e}");
+        std::process::exit(1);
+    }));
+    let bench_suite = args.iter().any(|a| a == "--bench-suite");
+    let bench_prefill: Option<usize> = args
+        .windows(2)
+        .find(|w| w[0] == "--bench-prefill")
+        .and_then(|w| w[1].parse().ok());
+    run_qwen4_generate_with(backend, ecfg, &tok, &prompt, max_tokens, temperature, thinking, bench_suite, bench_prefill);
+}
+
+fn run_qwen4_generate_with<B: ComputeBackend>(
+    backend: Arc<B>,
+    ecfg: Qwen4EngineConfig,
+    tok: &smalltide_io::tokenizer::BpeTokenizer,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    thinking: bool,
+    bench_suite: bool,
+    bench_prefill: Option<usize>,
+) {
+    let info = backend.device_info().unwrap();
+    eprintln!(
+        "[qwen4] Backend: {} ({}, {:.2} GiB total, {:.2} GiB free)",
+        info.backend_name,
+        info.device_name,
+        info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    let mut engine = match Qwen4Engine::load(backend, ecfg) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: load Qwen4Engine: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let msgs = vec![Qwen4ChatMessage::simple("user", prompt)];
+    let prompt_ids = encode_qwen4_chat(tok, &msgs, thinking, None);
+    eprintln!("[qwen4] Prompt: {} tokens", prompt_ids.len());
+
+    if let Some(target_len) = bench_prefill {
+        let mut long_ids = Vec::with_capacity(target_len);
+        while long_ids.len() < target_len {
+            let take = (target_len - long_ids.len()).min(prompt_ids.len());
+            long_ids.extend_from_slice(&prompt_ids[..take]);
+        }
+        for pass in ["cold", "warm"] {
+            engine.reset().expect("reset pf");
+            if let Some(ref p) = engine.ple {
+                let _ = p.take_io_ms();
+            }
+            let t0 = Instant::now();
+            let _ = engine.prefill(&long_ids).expect("prefill bench");
+            let sec = t0.elapsed().as_secs_f64();
+            let ple_ms = engine.ple.as_ref().map(|p| p.take_io_ms()).unwrap_or(0.0);
+            eprintln!(
+                "[bench-prefill] {} ({} tok, chunk={}): {:.1} ms = {:.1} tok/s (ple_io={:.1}ms)",
+                pass,
+                long_ids.len(),
+                engine.prefill_chunk,
+                sec * 1000.0,
+                long_ids.len() as f64 / sec.max(1e-6),
+                ple_ms,
+            );
+        }
+        return;
+    }
+
+    if bench_suite {
+        use smalltide_model_qwen4::forward::DFlashTapMode;
+        let run_len = max_tokens.min(128);
+        // 1. Baseline greedy without DFlash2 (records exact reference token sequence + warm PLE pass!)
+        let saved_df = engine.dflash2.take();
+        engine.reset().expect("reset base");
+        if let Some(ref p) = engine.ple {
+            let _ = p.take_io_ms();
+        }
+        let first_tok = argmax_logits(engine.prefill(&prompt_ids).expect("prefill"));
+        let mut base_toks = vec![first_tok];
+        let mut cur = first_tok;
+        let t0 = Instant::now();
+        while base_toks.len() < run_len && !engine.is_stop_token(cur) {
+            cur = engine.decode_step_greedy(cur).expect("decode");
+            base_toks.push(cur);
+        }
+        let dt_base = t0.elapsed().as_secs_f64();
+        let ple_cold = engine.ple.as_ref().map(|p| p.take_io_ms()).unwrap_or(0.0);
+        eprintln!(
+            "[bench] Baseline (no DFlash2, cold PLE): {} tok in {:.3}s = {:.1} tok/s (ple_io={:.1}ms)",
+            base_toks.len() - 1,
+            dt_base,
+            (base_toks.len() - 1) as f64 / dt_base.max(1e-6),
+            ple_cold
+        );
+        // Repeat baseline with warm PLE cache so we see pure GPU single-token decode tok/s!
+        engine.reset().expect("reset base2");
+        if let Some(ref p) = engine.ple {
+            let _ = p.take_io_ms();
+        }
+        let first_tok2 = argmax_logits(engine.prefill(&prompt_ids).expect("prefill2"));
+        let mut cur2 = first_tok2;
+        let mut cnt2 = 1usize;
+        let t1 = Instant::now();
+        while cnt2 < run_len && !engine.is_stop_token(cur2) {
+            cur2 = engine.decode_step_greedy(cur2).expect("decode2");
+            cnt2 += 1;
+        }
+        let dt_base2 = t1.elapsed().as_secs_f64();
+        let ple_warm = engine.ple.as_ref().map(|p| p.take_io_ms()).unwrap_or(0.0);
+        eprintln!(
+            "[bench] Baseline (no DFlash2, warm PLE): {} tok in {:.3}s = {:.1} tok/s (ple_io={:.1}ms)",
+            cnt2 - 1,
+            dt_base2,
+            (cnt2 - 1) as f64 / dt_base2.max(1e-6),
+            ple_warm
+        );
+        engine.dflash2 = saved_df;
+
+        if engine.dflash2.is_some() {
+            let modes = [
+                ("next_attn", DFlashTapMode::NextAttnMix),
+                ("mlp_mix", DFlashTapMode::MlpMix),
+                ("final_mix", DFlashTapMode::FinalMixer),
+                ("mlp_out", DFlashTapMode::MlpOut),
+                ("sum", DFlashTapMode::SumStreams),
+                ("mean", DFlashTapMode::MeanStreams),
+                ("stream0", DFlashTapMode::Stream0),
+            ];
+            let mut best_mode = DFlashTapMode::MlpMix;
+            let mut best_al = 0.0f64;
+            for (name, mode) in modes {
+                engine.reset().expect("reset df");
+                engine.tap_mode = mode;
+                engine.spec_stats = Default::default();
+                if let Some(ref p) = engine.ple {
+                    let _ = p.take_io_ms();
+                }
+                let f0 = argmax_logits(engine.prefill(&prompt_ids).expect("prefill df"));
+                let mut toks = vec![f0];
+                let mut cur = f0;
+                let td = Instant::now();
+                while toks.len() < run_len && !engine.is_stop_token(cur) {
+                    let em = engine.speculative_step_greedy(cur).expect("spec");
+                    for &t in &em {
+                        if toks.len() >= run_len {
+                            break;
+                        }
+                        toks.push(t);
+                        cur = t;
+                        if engine.is_stop_token(t) {
+                            break;
+                        }
+                    }
+                }
+                let sec = td.elapsed().as_secs_f64();
+                let ple_ms = engine.ple.as_ref().map(|p| p.take_io_ms()).unwrap_or(0.0);
+                let st = &engine.spec_stats;
+                let al = st.avg_accept_len();
+                let tps = (toks.len() - 1) as f64 / sec.max(1e-6);
+                let first_diff = toks
+                    .iter()
+                    .zip(base_toks.iter())
+                    .position(|(a, b)| a != b);
+                let parity = match first_diff {
+                    None if toks.len() == base_toks.len() => "EXACT MATCH".to_string(),
+                    Some(p) => format!("DIFF@{p} (df={} vs base={})", toks[p], base_toks[p]),
+                    None => format!("LEN {} vs {}", toks.len(), base_toks.len()),
+                };
+                let steps = st.steps.max(1) as f64;
+                eprintln!(
+                    "[bench] DFlash2 tap={:<9} | AL={:.2} | {:>5.1} tok/s | draft={:.2}ms ver={:.2}ms (ple={:.2}ms) rb={:.2}ms/step | {}",
+                    name,
+                    al,
+                    tps,
+                    st.draft_ms / steps,
+                    st.verify_ms / steps,
+                    ple_ms / steps,
+                    st.rollback_ms / steps,
+                    parity,
+                );
+                if al > best_al {
+                    best_al = al;
+                    best_mode = mode;
+                }
+            }
+            // Run longer 256-token pass on winning tap mode (twice: cold PLE + warm PLE!)
+            for pass in ["cold", "warm"] {
+                engine.reset().expect("reset best");
+                engine.tap_mode = best_mode;
+                engine.spec_stats = Default::default();
+                if let Some(ref p) = engine.ple {
+                    let _ = p.take_io_ms();
+                }
+                let f0 = argmax_logits(engine.prefill(&prompt_ids).expect("prefill best"));
+                let mut toks = vec![f0];
+                let mut cur = f0;
+                let td = Instant::now();
+                while toks.len() < max_tokens && !engine.is_stop_token(cur) {
+                    let em = engine.speculative_step_greedy(cur).expect("spec best");
+                    for &t in &em {
+                        if toks.len() >= max_tokens {
+                            break;
+                        }
+                        toks.push(t);
+                        cur = t;
+                        if engine.is_stop_token(t) {
+                            break;
+                        }
+                    }
+                }
+                let sec = td.elapsed().as_secs_f64();
+                let ple_ms = engine.ple.as_ref().map(|p| p.take_io_ms()).unwrap_or(0.0);
+                let st = &engine.spec_stats;
+                let steps = st.steps.max(1) as f64;
+                eprintln!(
+                    "[bench] WINNER ({:?}, {}, {} tok): AL={:.2} | {:.1} tok/s ({:.3}s) | draft={:.2}ms ver={:.2}ms (ple={:.2}ms) rb={:.2}ms/step",
+                    best_mode,
+                    pass,
+                    toks.len() - 1,
+                    st.avg_accept_len(),
+                    (toks.len() - 1) as f64 / sec.max(1e-6),
+                    sec,
+                    st.draft_ms / steps,
+                    st.verify_ms / steps,
+                    ple_ms / steps,
+                    st.rollback_ms / steps,
+                );
+                if pass == "warm" {
+                    println!("{}", tok.decode(&toks));
+                }
+            }
+        }
+        return;
+    }
+
+    let t_pf = Instant::now();
+    let first_logits = engine.prefill(&prompt_ids).expect("prefill failed");
+    let pf_secs = t_pf.elapsed().as_secs_f64();
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let first_tok = if temperature <= 1e-4 {
+        argmax_logits(first_logits)
+    } else {
+        sample_from_logits(first_logits, temperature, 0.95, 20, &mut rng)
+    };
+    eprintln!(
+        "[qwen4] Prefill: {} tok in {:.1} ms ({:.1} tok/s)",
+        prompt_ids.len(),
+        pf_secs * 1000.0,
+        prompt_ids.len() as f64 / pf_secs.max(1e-6),
+    );
+
+    let mut generated = vec![first_tok];
+    let mut utf8 = Utf8Stream::default();
+    let s0 = utf8.push(tok.token_bytes(first_tok));
+    if !s0.is_empty() {
+        print!("{s0}");
+        let _ = std::io::stdout().flush();
+    }
+
+    let t_dec = Instant::now();
+    let mut cur = first_tok;
+    let use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
+    while generated.len() < max_tokens && !engine.is_stop_token(cur) {
+        if use_dflash {
+            let emitted = if temperature <= 1e-4 {
+                engine
+                    .speculative_step_greedy(cur)
+                    .expect("speculative_step_greedy failed")
+            } else {
+                engine
+                    .speculative_step_sampled(cur, temperature, 0.95, 20, &mut rng)
+                    .expect("speculative_step_sampled failed")
+            };
+            for &tid in &emitted {
+                if generated.len() >= max_tokens {
+                    break;
+                }
+                generated.push(tid);
+                cur = tid;
+                if engine.is_stop_token(tid) {
+                    break;
+                }
+                let s = utf8.push(tok.token_bytes(tid));
+                if !s.is_empty() {
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        } else {
+            let next = if temperature <= 1e-4 {
+                engine.decode_step_greedy(cur).expect("decode_step_greedy failed")
+            } else {
+                let lg = engine.decode_step(cur).expect("decode_step failed");
+                sample_from_logits(lg, temperature, 0.95, 20, &mut rng)
+            };
+            generated.push(next);
+            cur = next;
+            if engine.is_stop_token(next) {
+                break;
+            }
+            let s = utf8.push(tok.token_bytes(next));
+            if !s.is_empty() {
+                print!("{s}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    let tail = utf8.finish();
+    if !tail.is_empty() {
+        print!("{tail}");
+    }
+    println!();
+    let dec_secs = t_dec.elapsed().as_secs_f64();
+    let gen_dec = generated.len().saturating_sub(1);
+    let ps = &engine.pager.stats;
+    let total_acc = ps.vram_hits + ps.ram_rescues + ps.nvme_rescues;
+    let hit_pct = if total_acc > 0 {
+        100.0 * ps.vram_hits as f64 / total_acc as f64
+    } else {
+        100.0
+    };
+    let ple_info = engine
+        .ple
+        .as_ref()
+        .map(|p| {
+            let (h, m) = p.cache_stats();
+            format!(" | PLE cache: {h} hits / {m} nvme")
+        })
+        .unwrap_or_default();
+    let spec_info = if use_dflash {
+        format!(
+            " | DFlash2: AL={:.2} ({} steps, {}/{} drafts)",
+            engine.spec_stats.avg_accept_len(),
+            engine.spec_stats.steps,
+            engine.spec_stats.accepted,
+            engine.spec_stats.drafted,
+        )
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "[qwen4] Decode: {} tok in {:.2}s ({:.1} tok/s) | VRAM hit: {:.1}% (res={}/{}, ram_res={}, nvme_res={}){}{}",
+        gen_dec,
+        dec_secs,
+        gen_dec as f64 / dec_secs.max(1e-6),
+        hit_pct,
+        ps.vram_resident,
+        ps.total_experts,
+        ps.ram_rescues,
+        ps.nvme_rescues,
+        spec_info,
+        ple_info,
+    );
+}
+
+/// Multi-lane concurrent OpenAI-compatible HTTP server with common paged prefix cache for Qwen4.
+pub fn run_qwen4_serve(args: &[String]) {
+    let (mut ecfg, _prompt, _max_tokens, _temp, _thinking) = build_qwen4_config_from_args(args);
+    let mut host = std::env::var("SMALLTIDE_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let mut port: u16 = std::env::var("SMALLTIDE_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8080);
+    let explicit_lanes = std::env::var("SMALLTIDE_LANES").is_ok()
+        || args.iter().any(|a| a == "--lanes");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(port);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let tok = load_qwen4_tokenizer(&ecfg.model_dir).expect("load Qwen4 tokenizer");
+    let backend = Arc::new(GpuBackend::new_auto().unwrap_or_else(|e| {
+        eprintln!("error: init GPU backend: {e}");
+        std::process::exit(1);
+    }));
+    if !explicit_lanes {
+        let total_vram = backend.device_info().map(|d| d.total_vram_bytes).unwrap_or(0);
+        ecfg.lanes = if total_vram >= 40 * 1024 * 1024 * 1024 { 4 } else { 2 };
+    }
+    run_qwen4_serve_with(backend, ecfg, tok, &host, port);
+}
+
+fn parse_thinking_controls(
+    json: &serde_json::Value,
+) -> (Option<bool>, Option<String>, bool) {
+    let kwargs = json.get("chat_template_kwargs");
+    let enable_thinking = json
+        .get("enable_thinking")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            kwargs
+                .and_then(|k| k.get("enable_thinking"))
+                .and_then(|v| v.as_bool())
+        });
+    let reasoning_effort = json
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            kwargs
+                .and_then(|k| k.get("reasoning_effort"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.to_string());
+    let preserve_thinking = json
+        .get("preserve_thinking")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            kwargs
+                .and_then(|k| k.get("preserve_thinking"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(true);
+    (enable_thinking, reasoning_effort, preserve_thinking)
+}
+
+fn parse_stop_strings(json: &serde_json::Value) -> Vec<String> {
+    match json.get("stop") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parses OpenAI `tools` + `tool_choice` + `parallel_tool_calls`.
+/// Returns `(effective_tools, forced_tool, require_tool, single_tool_call)`.
+fn parse_tools_and_choice(
+    json: &serde_json::Value,
+) -> (Vec<serde_json::Value>, Option<String>, bool, bool) {
+    let raw_tools: Vec<serde_json::Value> = json
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if raw_tools.is_empty() {
+        return (Vec::new(), None, false, false);
+    }
+    let parallel = json
+        .get("parallel_tool_calls")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match json.get("tool_choice") {
+        Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("none") => {
+            (Vec::new(), None, false, false)
+        }
+        Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("required") => {
+            (raw_tools, None, true, !parallel)
+        }
+        Some(serde_json::Value::Object(obj)) => {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("name").and_then(|v| v.as_str()))
+                .map(str::to_string);
+            if let Some(fname) = name {
+                let filtered: Vec<serde_json::Value> = raw_tools
+                    .iter()
+                    .filter(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| t.get("name"))
+                            .and_then(|v| v.as_str())
+                            == Some(fname.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let eff = if filtered.is_empty() { raw_tools } else { filtered };
+                (eff, Some(fname), true, true)
+            } else {
+                (raw_tools, None, false, !parallel)
+            }
+        }
+        _ => (raw_tools, None, false, !parallel),
+    }
+}
+
+fn default_qwen4_max_tokens() -> usize {
+    std::env::var("SMALLTIDE_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(131_072)
+}
+
+fn default_qwen4_temperature() -> f32 {
+    std::env::var("SMALLTIDE_TEMPERATURE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0)
+}
+
+#[derive(Debug)]
+enum TokEvent {
+    Token(u32),
+    Done {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: &'static str,
+    },
+    Error(String),
+}
+
+enum ServerMsg {
+    Job(ChatJob),
+    ExpertMap {
+        ask: crate::expert_map::Ask,
+        include_text: bool,
+        reply: mpsc::Sender<String>,
+    },
+    TideConfig {
+        req: serde_json::Value,
+        reply: mpsc::Sender<String>,
+    },
+}
+
+struct ChatJob {
+    prompt_ids: Vec<u32>,
+    /// Decoded & preprocessed images as `(start_token_pos, PreparedImage)` in sorted prompt order.
+    images: Vec<(usize, PreparedImage)>,
+    /// Sorted token positions strictly inside `(0, prompt_ids.len())` where prefill should pause
+    /// and capture a prefix checkpoint (e.g. end of system prompt, right before `<think>`).
+    checkpoint_cuts: Vec<usize>,
+    max_tokens: usize,
+    max_tokens_from_client: bool,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    repetition_penalty: f32,
+    cache_prompt: bool,
+    rng: u64,
+    tx: mpsc::Sender<TokEvent>,
+    submitted_at: Instant,
+}
+
+enum LanePhase {
+    Prefill {
+        off: usize,
+        cached_tokens: usize,
+        exact_logits: Option<Vec<f32>>,
+    },
+    Decode {
+        cur: u32,
+        generated: usize,
+        cached_tokens: usize,
+        pf_ms: f64,
+        t_dec: Instant,
+        recent_tokens: Vec<u32>,
+    },
+}
+
+struct ActiveJob {
+    job: ChatJob,
+    phase: LanePhase,
+}
+
+#[derive(Default)]
+struct PrefixStats {
+    live_hits: u64,
+    park_hits: u64,
+    misses: u64,
+    cached_tokens_total: u64,
+}
+
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
+fn write_http_json(stream: &mut TcpStream, status: &str, payload: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n{CORS_HEADERS}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn write_http_html(stream: &mut TcpStream, html: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn handle_http_client(
+    mut stream: TcpStream,
+    tok: Arc<smalltide_io::tokenizer::BpeTokenizer>,
+    msg_tx: mpsc::Sender<ServerMsg>,
+    stats_json: Arc<Mutex<String>>,
+    vision_enabled: bool,
+    vision_max_tokens: usize,
+) {
+    let is_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    let Ok(cloned) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+
+    let mut req_parts = req_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let raw_target = req_parts.next().unwrap_or("");
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    if method == "OPTIONS" {
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n{CORS_HEADERS}Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
+    if method == "GET" && path == "/health" {
+        write_http_json(&mut stream, "200 OK", r#"{"status":"ok","model":"qwen4-35b-a3b"}"#);
+        return;
+    }
+    if method == "GET" && path == "/v1/models" {
+        write_http_json(
+            &mut stream,
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model"}]}"#,
+        );
+        return;
+    }
+    if method == "GET" && path == "/expert-map" {
+        write_http_html(&mut stream, crate::expert_map::PAGE);
+        return;
+    }
+    if method == "GET" && path == "/v1/expert-map" {
+        let ask = crate::expert_map::Ask::parse(query);
+        let (tx, rx) = mpsc::channel::<String>();
+        if msg_tx
+            .send(ServerMsg::ExpertMap {
+                ask,
+                include_text: is_loopback,
+                reply: tx,
+            })
+            .is_err()
+        {
+            write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
+            Err(_) => write_http_json(&mut stream, "504 Gateway Timeout", r#"{"error":"expert-map timeout"}"#),
+        }
+        return;
+    }
+    if method == "GET" && path == "/v1/tide/stats" {
+        let payload = stats_json.lock().unwrap().clone();
+        write_http_json(&mut stream, "200 OK", &payload);
+        return;
+    }
+    if method == "POST" && path == "/v1/tide/config" {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<String>();
+        if msg_tx
+            .send(ServerMsg::TideConfig { req: json, reply: tx })
+            .is_err()
+        {
+            write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
+            Err(_) => write_http_json(&mut stream, "504 Gateway Timeout", r#"{"error":"config timeout"}"#),
+        }
+        return;
+    }
+    if method == "POST" && path == "/v1/debug/prompt" {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+            return;
+        };
+        let (messages, raw_images) =
+            match parse_messages_and_images(&json, vision_enabled, vision_max_tokens) {
+                Ok(v) => v,
+                Err(e) => {
+                    let payload = serde_json::json!({"error": e}).to_string();
+                    write_http_json(&mut stream, "400 Bad Request", &payload);
+                    return;
+                }
+            };
+        let (enable_thinking, reasoning_effort, preserve_thinking) =
+            parse_thinking_controls(&json);
+        let (tools, forced_tool, require_tool, _) = parse_tools_and_choice(&json);
+        let opts = Qwen4EncodeOptions {
+            enable_thinking,
+            reasoning_effort: reasoning_effort.as_deref(),
+            preserve_thinking,
+            tools: &tools,
+            forced_tool: forced_tool.as_deref(),
+            require_tool,
+        };
+        let enc = encode_qwen4_chat_full(&tok, &messages, &opts);
+        let (prompt_ids, _) = expand_qwen4_images(enc.token_ids, raw_images);
+        let payload = serde_json::json!({"prompt_tokens": prompt_ids.len()}).to_string();
+        write_http_json(&mut stream, "200 OK", &payload);
+        return;
+    }
+
+    // ---- POST /v1/completions (raw non-chat completions, e.g. FIM) ----
+    if method == "POST" && path == "/v1/completions" {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+            return;
+        };
+        let prompt_str = match json.get("prompt") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .first()
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        };
+        let prompt_ids = tok.encode(&prompt_str);
+        let client_max_tokens = json
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|&v| v > 0);
+        let max_tokens = client_max_tokens.unwrap_or_else(default_qwen4_max_tokens);
+        let max_tokens_from_client = client_max_tokens.is_some();
+        let temperature = json
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or_else(default_qwen4_temperature);
+        let top_p = json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
+        let top_k = json.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+        let repetition_penalty = json
+            .get("repetition_penalty")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let cache_prompt = json
+            .get("cache_prompt")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let stop_strings = parse_stop_strings(&json);
+        let is_stream = json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rng = json
+            .get("seed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0xCAFE_BABE)
+            })
+            ^ 0x9E37_79B9_7F4A_7C15;
+
+        let (ev_tx, ev_rx) = mpsc::channel::<TokEvent>();
+        let job = ChatJob {
+            prompt_ids,
+            images: Vec::new(),
+            checkpoint_cuts: Vec::new(),
+            max_tokens: max_tokens.max(1),
+            max_tokens_from_client,
+            temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            cache_prompt,
+            rng,
+            tx: ev_tx,
+            submitted_at: Instant::now(),
+        };
+        if msg_tx.send(ServerMsg::Job(job)).is_err() {
+            write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+            return;
+        }
+        let mut utf8 = Utf8Stream::default();
+        let mut stopper = StopMatcher::new(stop_strings);
+        if is_stream {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(hdr.as_bytes()).is_err() {
+                return;
+            }
+            let mut prompt_tokens = 0usize;
+            let mut cached_tokens = 0usize;
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "stop";
+            while let Ok(ev) = ev_rx.recv() {
+                match ev {
+                    TokEvent::Token(tid) => {
+                        completion_tokens += 1;
+                        let piece = utf8.push(tok.token_bytes(tid));
+                        if !piece.is_empty() {
+                            let (out, stopped) = stopper.push(&piece);
+                            if !out.is_empty() {
+                                let chunk = serde_json::json!({
+                                    "id": "cmpl-q4",
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": "qwen4-35b-a3b",
+                                    "choices": [{"index": 0, "text": out, "finish_reason": null}]
+                                });
+                                if write!(stream, "data: {}\n\n", chunk).is_err()
+                                    || stream.flush().is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if stopped {
+                                finish_reason = "stop";
+                                break;
+                            }
+                        }
+                    }
+                    TokEvent::Done {
+                        prompt_tokens: pt,
+                        cached_tokens: ct,
+                        completion_tokens: comp,
+                        finish_reason: fr,
+                    } => {
+                        prompt_tokens = pt;
+                        cached_tokens = ct;
+                        completion_tokens = comp;
+                        finish_reason = fr;
+                        let tail = utf8.finish();
+                        let (out1, stopped) = stopper.push(&tail);
+                        let mut rem = out1;
+                        if !stopped {
+                            rem.push_str(&stopper.finish());
+                        }
+                        if !rem.is_empty() {
+                            let chunk = serde_json::json!({
+                                "id": "cmpl-q4",
+                                "object": "text_completion",
+                                "created": created,
+                                "model": "qwen4-35b-a3b",
+                                "choices": [{"index": 0, "text": rem, "finish_reason": null}]
+                            });
+                            let _ = write!(stream, "data: {}\n\n", chunk);
+                        }
+                        break;
+                    }
+                    TokEvent::Error(_) => {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+            }
+            let done = serde_json::json!({
+                "id": "cmpl-q4",
+                "object": "text_completion",
+                "created": created,
+                "model": "qwen4-35b-a3b",
+                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }
+            });
+            let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", done);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        } else {
+            let mut text = String::new();
+            let mut prompt_tokens = 0usize;
+            let mut cached_tokens = 0usize;
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "stop";
+            while let Ok(ev) = ev_rx.recv() {
+                match ev {
+                    TokEvent::Token(tid) => {
+                        completion_tokens += 1;
+                        let piece = utf8.push(tok.token_bytes(tid));
+                        if !piece.is_empty() {
+                            let (out, stopped) = stopper.push(&piece);
+                            text.push_str(&out);
+                            if stopped {
+                                finish_reason = "stop";
+                                break;
+                            }
+                        }
+                    }
+                    TokEvent::Done {
+                        prompt_tokens: pt,
+                        cached_tokens: ct,
+                        completion_tokens: comp,
+                        finish_reason: fr,
+                    } => {
+                        prompt_tokens = pt;
+                        cached_tokens = ct;
+                        completion_tokens = comp;
+                        finish_reason = fr;
+                        let tail = utf8.finish();
+                        let (out1, stopped) = stopper.push(&tail);
+                        text.push_str(&out1);
+                        if !stopped {
+                            text.push_str(&stopper.finish());
+                        }
+                        break;
+                    }
+                    TokEvent::Error(e) => {
+                        let payload = serde_json::json!({"error": e}).to_string();
+                        write_http_json(&mut stream, "500 Internal Server Error", &payload);
+                        return;
+                    }
+                }
+            }
+            let payload = serde_json::json!({
+                "id": "cmpl-q4",
+                "object": "text_completion",
+                "created": created,
+                "model": "qwen4-35b-a3b",
+                "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }
+            })
+            .to_string();
+            write_http_json(&mut stream, "200 OK", &payload);
+        }
+        return;
+    }
+
+    if !(method == "POST" && path == "/v1/chat/completions") {
+        write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+        return;
+    }
+
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+        return;
+    };
+    let (messages, raw_images) =
+        match parse_messages_and_images(&json, vision_enabled, vision_max_tokens) {
+            Ok(v) => v,
+            Err(e) => {
+                let payload = serde_json::json!({"error": e}).to_string();
+                write_http_json(&mut stream, "400 Bad Request", &payload);
+                return;
+            }
+        };
+    let client_max_tokens = json
+        .get("max_completion_tokens")
+        .or_else(|| json.get("max_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .filter(|&v| v > 0);
+    let max_tokens = client_max_tokens.unwrap_or_else(default_qwen4_max_tokens);
+    let max_tokens_from_client = client_max_tokens.is_some();
+    let temperature = json
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or_else(default_qwen4_temperature);
+    let top_p = json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
+    let top_k = json.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let repetition_penalty = json
+        .get("repetition_penalty")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    let cache_prompt = json
+        .get("cache_prompt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let stop_strings = parse_stop_strings(&json);
+    let is_stream = json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (enable_thinking, reasoning_effort, preserve_thinking) = parse_thinking_controls(&json);
+    let (tools, forced_tool, require_tool, single_tool_call) = parse_tools_and_choice(&json);
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rng = json
+        .get("seed")
+        .and_then(|v| v.as_u64())
+        .map(|s| s ^ 0x9E37_79B9_7F4A_7C15)
+        .unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0xCAFE_BABE);
+            nanos ^ 0x9E37_79B9_7F4A_7C15
+        });
+
+    let opts = Qwen4EncodeOptions {
+        enable_thinking,
+        reasoning_effort: reasoning_effort.as_deref(),
+        preserve_thinking,
+        tools: &tools,
+        forced_tool: forced_tool.as_deref(),
+        require_tool,
+    };
+    let enc = encode_qwen4_chat_full(&tok, &messages, &opts);
+    let (prompt_ids, images) = expand_qwen4_images(enc.token_ids, raw_images);
+    let mut checkpoint_cuts: Vec<usize> = Vec::new();
+    // 1. Shared system/tools boundaries (leading effort+tools turn and optional user system turn).
+    let mut sys_cuts = 0usize;
+    for (idx, &id) in prompt_ids.iter().enumerate() {
+        if id == crate::qwen4_chat::QWEN4_IM_END {
+            let cut = (idx + 2).min(prompt_ids.len());
+            if cut >= 64 && cut < prompt_ids.len() {
+                checkpoint_cuts.push(cut);
+            }
+            sys_cuts += 1;
+            if sys_cuts >= 2 {
+                break;
+            }
+        }
+    }
+    // 2. Pre-`<think>` assistant-turn boundary so multi-turn follow-ups reuse 100% of the prompt!
+    if let Some(think_idx) = prompt_ids
+        .iter()
+        .rposition(|&id| id == crate::qwen4_chat::QWEN4_THINK_START)
+    {
+        if think_idx >= 64 && think_idx < prompt_ids.len() {
+            checkpoint_cuts.push(think_idx);
+        }
+    }
+    checkpoint_cuts.sort_unstable();
+    checkpoint_cuts.dedup();
+
+    let (ev_tx, ev_rx) = mpsc::channel::<TokEvent>();
+    let trace_file_path = std::env::var("SMALLTIDE_TRACE_FILE").ok().filter(|s| !s.trim().is_empty());
+    let mut trace_f: Option<std::fs::File> = trace_file_path.as_ref().and_then(|p| {
+        std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+    });
+    if let Some(ref mut f) = trace_f {
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .and_then(|fn_obj| fn_obj.get("name"))
+                    .or_else(|| t.get("name"))
+                    .and_then(|v| v.as_str())
+            })
+            .collect();
+        let _ = writeln!(
+            f,
+            "\n==================== REQ created={created} stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} top_p={top_p:.2} top_k={top_k} tools={} ({tool_names:?}) ====================",
+            prompt_ids.len(),
+            max_tokens.max(1),
+            if max_tokens_from_client { "client" } else { "default" },
+            tools.len(),
+        );
+        let _ = f.flush();
+    }
+    eprintln!(
+        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} top_p={top_p:.2} top_k={top_k} stop={}",
+        prompt_ids.len(),
+        max_tokens.max(1),
+        if max_tokens_from_client { "client" } else { "default" },
+        stop_strings.len(),
+    );
+    let job = ChatJob {
+        prompt_ids,
+        images,
+        checkpoint_cuts,
+        max_tokens: max_tokens.max(1),
+        max_tokens_from_client,
+        temperature,
+        top_p,
+        top_k,
+        repetition_penalty,
+        cache_prompt,
+        rng,
+        tx: ev_tx,
+        submitted_at: Instant::now(),
+    };
+    if msg_tx.send(ServerMsg::Job(job)).is_err() {
+        write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+        return;
+    }
+
+    let mut parser =
+        Qwen4ResponseParser::new(enc.started_in_think, tools, enc.prefilled_tool_prefix);
+    let mut stopper = StopMatcher::new(stop_strings);
+
+    if is_stream {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        let emit_events = |stream: &mut TcpStream,
+                           evs: Vec<Qwen4ParseEvent>,
+                           stopper: &mut StopMatcher,
+                           single_tool: bool|
+         -> Result<bool, ()> {
+            let mut should_stop = false;
+            for ev in evs {
+                match ev {
+                    Qwen4ParseEvent::Reasoning(r) => {
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-q4",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": "qwen4-35b-a3b",
+                            "choices": [{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": null}]
+                        });
+                        if write!(stream, "data: {}\n\n", chunk).is_err() {
+                            return Err(());
+                        }
+                    }
+                    Qwen4ParseEvent::Content(c) => {
+                        let (safe, stopped) = stopper.push(&c);
+                        if !safe.is_empty() {
+                            let chunk = serde_json::json!({
+                                "id": "chatcmpl-q4",
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": "qwen4-35b-a3b",
+                                "choices": [{"index": 0, "delta": {"content": safe}, "finish_reason": null}]
+                            });
+                            if write!(stream, "data: {}\n\n", chunk).is_err() {
+                                return Err(());
+                            }
+                        }
+                        if stopped {
+                            should_stop = true;
+                            break;
+                        }
+                    }
+                    Qwen4ParseEvent::ToolCall {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        let rem = stopper.finish();
+                        if !rem.is_empty() {
+                            let chunk = serde_json::json!({
+                                "id": "chatcmpl-q4",
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": "qwen4-35b-a3b",
+                                "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": null}]
+                            });
+                            if write!(stream, "data: {}\n\n", chunk).is_err() {
+                                return Err(());
+                            }
+                        }
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-q4",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": "qwen4-35b-a3b",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": index,
+                                        "id": id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": name,
+                                            "arguments": arguments
+                                        }
+                                    }]
+                                },
+                                "finish_reason": null
+                            }]
+                        });
+                        if write!(stream, "data: {}\n\n", chunk).is_err() {
+                            return Err(());
+                        }
+                        if single_tool {
+                            should_stop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if stream.flush().is_err() {
+                return Err(());
+            }
+            Ok(should_stop)
+        };
+
+        let mut prompt_tokens = 0usize;
+        let mut cached_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "stop";
+        let mut trace_utf8 = Utf8Stream::default();
+
+        while let Ok(ev) = ev_rx.recv() {
+            match ev {
+                TokEvent::Token(tid) => {
+                    completion_tokens += 1;
+                    if let Some(ref mut f) = trace_f {
+                        if tid >= 248044 {
+                            let rem = trace_utf8.finish();
+                            if !rem.is_empty() {
+                                let _ = f.write_all(rem.as_bytes());
+                            }
+                            let _ = write!(f, "<<TOK:{tid}>>");
+                            let _ = f.flush();
+                        } else {
+                            let piece = trace_utf8.push(tok.token_bytes(tid));
+                            if !piece.is_empty() {
+                                let _ = f.write_all(piece.as_bytes());
+                            }
+                            if completion_tokens % 64 == 0 {
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                    let evs = parser.feed(tid, tok.token_bytes(tid));
+                    if let Some(ref mut f) = trace_f {
+                        for e in &evs {
+                            if let Qwen4ParseEvent::ToolCall { index, name, arguments, .. } = e {
+                                let _ = writeln!(
+                                    f,
+                                    "\n[PARSED_TOOL_CALL idx={index} name={name} args_len={}]",
+                                    arguments.len()
+                                );
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                    if !evs.is_empty() {
+                        match emit_events(&mut stream, evs, &mut stopper, single_tool_call) {
+                            Ok(true) => {
+                                finish_reason = if parser.emitted_tool_calls > 0 {
+                                    "tool_calls"
+                                } else {
+                                    "stop"
+                                };
+                                eprintln!(
+                                    "[qwen4-server] sse early stop: reason={finish_reason} gen={completion_tokens}"
+                                );
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(()) => {
+                                eprintln!(
+                                    "[qwen4-server] sse write failed (client closed) at gen={completion_tokens}"
+                                );
+                                if let Some(ref mut f) = trace_f {
+                                    let _ = writeln!(f, "\n[END: sse write failed at gen={completion_tokens}]");
+                                    let _ = f.flush();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                TokEvent::Done {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    completion_tokens: comp,
+                    finish_reason: fr,
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                    completion_tokens = comp;
+                    let tail = parser.finish();
+                    if let Some(ref mut f) = trace_f {
+                        let rem = trace_utf8.finish();
+                        if !rem.is_empty() {
+                            let _ = f.write_all(rem.as_bytes());
+                        }
+                        for e in &tail {
+                            if let Qwen4ParseEvent::ToolCall { index, name, arguments, .. } = e {
+                                let _ = writeln!(
+                                    f,
+                                    "\n[PARSED_TOOL_CALL_ON_FINISH idx={index} name={name} args_len={}]",
+                                    arguments.len()
+                                );
+                            }
+                        }
+                        let _ = writeln!(
+                            f,
+                            "\n[END: finish_reason={fr} prompt={pt} cached={ct} gen={comp} emitted_tool_calls={}]",
+                            parser.emitted_tool_calls
+                        );
+                        let _ = f.flush();
+                    }
+                    if !tail.is_empty() {
+                        let _ = emit_events(&mut stream, tail, &mut stopper, false);
+                    }
+                    let rem = stopper.finish();
+                    if !rem.is_empty() {
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-q4",
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": "qwen4-35b-a3b",
+                            "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": null}]
+                        });
+                        let _ = write!(stream, "data: {}\n\n", chunk);
+                    }
+                    finish_reason = if parser.emitted_tool_calls > 0 && fr != "length" {
+                        "tool_calls"
+                    } else {
+                        fr
+                    };
+                    break;
+                }
+                TokEvent::Error(_) => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+            }
+        }
+        let done = serde_json::json!({
+            "id": "chatcmpl-q4",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": "qwen4-35b-a3b",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+        });
+        let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", done);
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    } else {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+        let mut prompt_tokens = 0usize;
+        let mut cached_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "stop";
+
+        let mut apply_events = |evs: Vec<Qwen4ParseEvent>, stopper: &mut StopMatcher| -> bool {
+            for ev in evs {
+                match ev {
+                    Qwen4ParseEvent::Reasoning(r) => reasoning.push_str(&r),
+                    Qwen4ParseEvent::Content(c) => {
+                        let (safe, stopped) = stopper.push(&c);
+                        content.push_str(&safe);
+                        if stopped {
+                            return true;
+                        }
+                    }
+                    Qwen4ParseEvent::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } => {
+                        content.push_str(&stopper.finish());
+                        tool_calls.push(serde_json::json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments,
+                            }
+                        }));
+                        if single_tool_call {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        while let Ok(ev) = ev_rx.recv() {
+            match ev {
+                TokEvent::Token(tid) => {
+                    completion_tokens += 1;
+                    let evs = parser.feed(tid, tok.token_bytes(tid));
+                    if !evs.is_empty() && apply_events(evs, &mut stopper) {
+                        finish_reason = if !tool_calls.is_empty() {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        };
+                        break;
+                    }
+                }
+                TokEvent::Done {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    completion_tokens: comp,
+                    finish_reason: fr,
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                    completion_tokens = comp;
+                    let tail = parser.finish();
+                    if !tail.is_empty() {
+                        apply_events(tail, &mut stopper);
+                    }
+                    content.push_str(&stopper.finish());
+                    finish_reason = if !tool_calls.is_empty() && fr != "length" {
+                        "tool_calls"
+                    } else {
+                        fr
+                    };
+                    break;
+                }
+                TokEvent::Error(e) => {
+                    let payload = serde_json::json!({"error": e}).to_string();
+                    write_http_json(&mut stream, "500 Internal Server Error", &payload);
+                    return;
+                }
+            }
+        }
+        let mut msg = serde_json::json!({
+            "role": "assistant",
+            "content": if content.is_empty() && !tool_calls.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(content)
+            }
+        });
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = serde_json::Value::String(reasoning);
+        }
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = serde_json::Value::Array(tool_calls);
+        }
+        let payload = serde_json::json!({
+            "id": "chatcmpl-q4",
+            "object": "chat.completion",
+            "created": created,
+            "model": "qwen4-35b-a3b",
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+        })
+        .to_string();
+        write_http_json(&mut stream, "200 OK", &payload);
+    }
+}
+
+fn extract_image_bytes(part: &serde_json::Value) -> Result<Vec<u8>, String> {
+    if let Some(u) = part.get("image_url").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("url").and_then(|x| x.as_str()))
+    }) {
+        return load_image_url(u);
+    }
+    if let Some(u) = part
+        .get("url")
+        .or_else(|| part.get("image"))
+        .and_then(|v| v.as_str())
+    {
+        return load_image_url(u);
+    }
+    if let Some(src) = part.get("source") {
+        if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+            return crate::image::b64(data);
+        }
+        if let Some(u) = src.get("url").and_then(|v| v.as_str()) {
+            return load_image_url(u);
+        }
+    }
+    Err("image part missing image_url / data".into())
+}
+
+fn extract_reasoning_text(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                } else if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(s);
+                } else {
+                    out.push_str(&item.to_string());
+                }
+            }
+            Some(out)
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn parse_messages_and_images(
+    json: &serde_json::Value,
+    vision_enabled: bool,
+    vision_max_tokens: usize,
+) -> Result<(Vec<Qwen4ChatMessage>, Vec<PreparedImage>), String> {
+    let mut messages = Vec::new();
+    let mut images = Vec::new();
+    let Some(arr) = json.get("messages").and_then(|v| v.as_array()) else {
+        return Ok((messages, images));
+    };
+    for m in arr {
+        let role = m
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_string();
+        let reasoning_content = m
+            .get("reasoning_content")
+            .or_else(|| m.get("reasoning"))
+            .and_then(extract_reasoning_text);
+        let tool_call_id = m
+            .get("tool_call_id")
+            .or_else(|| m.get("id"))
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Null => None,
+                other => Some(other.to_string()),
+            });
+        let mut tool_calls = Vec::new();
+        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                let id = tc.get("id").and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Null => None,
+                    other => Some(other.to_string()),
+                });
+                let (name, arguments) = if let Some(f) = tc.get("function") {
+                    (
+                        f.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        f.get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                } else {
+                    (
+                        tc.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        tc.get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                };
+                if !name.is_empty() {
+                    tool_calls.push(Qwen4ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+        }
+        match m.get("content") {
+            Some(serde_json::Value::String(s)) => {
+                messages.push(Qwen4ChatMessage {
+                    role,
+                    content: s.clone(),
+                    parts: Vec::new(),
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                });
+            }
+            Some(serde_json::Value::Array(items)) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        parts.push(Qwen4ContentPart::Text(s.to_string()));
+                        continue;
+                    }
+                    let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match ty {
+                        "text" | "input_text" => {
+                            let s = item
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            parts.push(Qwen4ContentPart::Text(s));
+                        }
+                        "image_url" | "image" | "input_image" => {
+                            if !vision_enabled {
+                                return Err("vision is disabled on this server".into());
+                            }
+                            let bytes = extract_image_bytes(item)?;
+                            let prep = prepare_qwen4(&bytes, vision_max_tokens)?;
+                            images.push(prep);
+                            parts.push(Qwen4ContentPart::Image);
+                        }
+                        _ => {
+                            if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                                parts.push(Qwen4ContentPart::Text(s.to_string()));
+                            }
+                        }
+                    }
+                }
+                messages.push(Qwen4ChatMessage {
+                    role,
+                    content: String::new(),
+                    parts,
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                });
+            }
+            Some(serde_json::Value::Null) | None => {
+                messages.push(Qwen4ChatMessage {
+                    role,
+                    content: String::new(),
+                    parts: Vec::new(),
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                });
+            }
+            Some(other) => {
+                messages.push(Qwen4ChatMessage {
+                    role,
+                    content: other.to_string(),
+                    parts: Vec::new(),
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                });
+            }
+        }
+    }
+    Ok((messages, images))
+}
+
+/// Expands each `QWEN4_IMAGE_PAD` placeholder into `im.tokens()` synthetic digest-keyed IDs
+/// (`bit 31 = 1`) so live & parked prefix caches hit on repeated images and miss on distinct
+/// same-size images; returns `(expanded_prompt_ids, [(start_pos, PreparedImage)])`.
+fn expand_qwen4_images(
+    raw_ids: Vec<u32>,
+    images: Vec<PreparedImage>,
+) -> (Vec<u32>, Vec<(usize, PreparedImage)>) {
+    if images.is_empty() {
+        return (raw_ids, Vec::new());
+    }
+    let extra: usize = images.iter().map(|im| im.tokens()).sum();
+    let mut out = Vec::with_capacity(raw_ids.len() + extra);
+    let mut placed = Vec::with_capacity(images.len());
+    let mut it = images.into_iter();
+    for id in raw_ids {
+        if id == QWEN4_IMAGE_PAD {
+            if let Some(im) = it.next() {
+                let start = out.len();
+                let n = im.tokens();
+                let lo = im.digest as u64;
+                let hi = (im.digest >> 64) as u64;
+                for j in 0..n {
+                    let mut h = lo
+                        ^ hi.rotate_left(17)
+                        ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    h ^= h >> 30;
+                    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    out.push(0x8000_0000u32 | ((h as u32) & 0x7FFF_FFFFu32));
+                }
+                placed.push((start, im));
+                continue;
+            }
+        }
+        out.push(id);
+    }
+    (out, placed)
+}
+
+fn format_tide_stats<B: ComputeBackend>(
+    engine: &Qwen4Engine<B>,
+    pstats: &PrefixStats,
+    parked: &ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>,
+) -> String {
+    let ps = &engine.pager.stats;
+    let tot = ps.vram_hits + ps.ram_rescues + ps.nvme_rescues;
+    let hit_pct = if tot > 0 {
+        100.0 * ps.vram_hits as f64 / tot as f64
+    } else {
+        100.0
+    };
+    let rescues = ps.ram_rescues + ps.nvme_rescues;
+    let bytes_xferred = rescues * engine.pager.slab_bytes as u64;
+    let st = &engine.spec_stats;
+    let steps = st.steps.max(1) as f64;
+    serde_json::json!({
+        "vram_hit_rate_pct": hit_pct,
+        "prelude_hit_rate_pct": hit_pct,
+        "loop_core_hit_rate_pct": hit_pct,
+        "coda_hit_rate_pct": hit_pct,
+        "routed_weight_total": tot as f64,
+        "routed_weight_skipped": 0.0,
+        "stage1_sync_rescues": rescues,
+        "stage1_bytes_transferred": bytes_xferred,
+        "stage2_disk_reads": ps.nvme_rescues,
+        "rescue_disk_reads": ps.nvme_rescues,
+        "lanes": engine.num_lanes(),
+        "max_seq": engine.max_seq(),
+        "prefix_cache": {
+            "live_hits": pstats.live_hits,
+            "park_hits": pstats.park_hits,
+            "misses": pstats.misses,
+            "cached_tokens_total": pstats.cached_tokens_total,
+            "parked_convs": parked.entries.len(),
+            "parked_mib": parked.total_bytes() as f64 / (1024.0 * 1024.0),
+        },
+        "last_req": {
+            "spec_steps": st.steps,
+            "tokens_per_step": st.avg_accept_len(),
+            "draft_ms": st.draft_ms / steps,
+            "verify_ms": st.verify_ms / steps,
+        }
+    })
+    .to_string()
+}
+
+fn park_lane_if_eligible<B: ComputeBackend>(
+    engine: &Qwen4Engine<B>,
+    lane: usize,
+    lm: &mut LanePrefixState<Qwen4PrefixCheckpoint>,
+    parked: &mut ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>,
+    max_checkpoints: usize,
+) {
+    if !lm.cacheable || lm.cached_tokens.len() < parked.min_tokens || parked.budget_bytes == 0 {
+        return;
+    }
+    let pos = engine.lane_pos(lane);
+    if pos == 0 || pos != lm.cached_tokens.len() {
+        return;
+    }
+    if lm.checkpoints.last().map_or(0, |c| c.pos) < pos {
+        if let Ok(cp) = engine.capture_checkpoint_lane(lane, lm.cached_tokens.clone(), None) {
+            lm.store_checkpoint(cp, max_checkpoints);
+        }
+    }
+    if lm.checkpoints.is_empty() {
+        return;
+    }
+    if let Ok(kv) = engine.capture_kv_snapshot_lane(lane) {
+        let cp_bytes: usize = lm.checkpoints.iter().map(|c| c.host_bytes()).sum();
+        let bytes = kv.host_bytes() + cp_bytes + lm.cached_tokens.len() * 4;
+        let conv = ParkedConv {
+            tokens: std::mem::take(&mut lm.cached_tokens),
+            checkpoints: std::mem::take(&mut lm.checkpoints),
+            kv,
+            prompt_end: lm.live_prompt_end,
+            resumes: lm.live_resumes,
+            tick: 0,
+            bytes,
+        };
+        let (kept, evicted) = parked.insert(conv);
+        if kept {
+            eprintln!(
+                "[qwen4-prefix] Parked lane {lane} ({pos} tok, {:.1} MiB; pool={}/{} convs, {:.1} MiB, evicted={evicted})",
+                bytes as f64 / (1024.0 * 1024.0),
+                parked.entries.len(),
+                parked.max_convs,
+                parked.total_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+}
+
+fn run_qwen4_serve_with<B: ComputeBackend>(
+    backend: Arc<B>,
+    ecfg: Qwen4EngineConfig,
+    tok: smalltide_io::tokenizer::BpeTokenizer,
+    host: &str,
+    port: u16,
+) {
+    let model_dir = ecfg.model_dir.clone();
+    let mut engine = Qwen4Engine::load(backend, ecfg).expect("load Qwen4Engine");
+    let n_lanes = engine.num_lanes();
+    let max_seq = engine.max_seq();
+
+    let vision_on = std::env::var("SMALLTIDE_VISION")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let vision_max_tokens: usize = std::env::var("SMALLTIDE_VISION_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1536);
+    let vision_tower: Option<Qwen4VisionTower> = if vision_on {
+        match Qwen4VisionTower::open(&model_dir, engine.cfg.hidden_size) {
+            Ok(vt) => {
+                eprintln!(
+                    "[qwen4-vision] Offloaded 27L BF16 ViT ready (0 MiB VRAM at rest, max_tokens={vision_max_tokens})"
+                );
+                Some(vt)
+            }
+            Err(e) => {
+                eprintln!("[qwen4-vision] Vision tower unavailable ({e}); text-only mode");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let vision_enabled = vision_tower.is_some();
+
+    let prefix_cache_on = std::env::var("SMALLTIDE_PREFIX_CACHE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let cache_mib: usize = std::env::var("SMALLTIDE_PREFIX_CACHE_MIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
+    let cache_convs: usize = std::env::var("SMALLTIDE_PREFIX_CACHE_CONVS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let park_min_tok: usize = std::env::var("SMALLTIDE_PREFIX_CACHE_MIN_TOK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let max_checkpoints: usize = std::env::var("SMALLTIDE_PREFIX_CHECKPOINTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+
+    let mut parked: ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot> =
+        ParkedConvPool::new(cache_mib * 1024 * 1024, cache_convs, park_min_tok);
+    let mut pstats = PrefixStats::default();
+    let stats_json = Arc::new(Mutex::new(format_tide_stats(&engine, &pstats, &parked)));
+
+    let listener = TcpListener::bind((host, port)).expect("bind HTTP listener");
+    eprintln!(
+        "[qwen4-server] Listening on http://{host}:{port} (lanes={n_lanes}, max_seq={max_seq}, vision={vision_enabled}, prefix_cache={prefix_cache_on} [{cache_mib} MiB / {cache_convs} convs])"
+    );
+    eprintln!("  GET  http://127.0.0.1:{port}/expert-map");
+    eprintln!("  GET  http://127.0.0.1:{port}/health");
+    eprintln!("  GET  http://127.0.0.1:{port}/v1/models");
+    eprintln!("  POST http://127.0.0.1:{port}/v1/completions");
+    eprintln!("  POST http://127.0.0.1:{port}/v1/chat/completions");
+    eprintln!("  GET  http://127.0.0.1:{port}/v1/tide/stats");
+    eprintln!("  POST http://127.0.0.1:{port}/v1/tide/config");
+
+    let (msg_tx, msg_rx) = mpsc::channel::<ServerMsg>();
+    let tok_arc = Arc::new(tok);
+    let tok_worker = Arc::clone(&tok_arc);
+    let stats_clone = Arc::clone(&stats_json);
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else { continue };
+            let t = Arc::clone(&tok_arc);
+            let tx = msg_tx.clone();
+            let st = Arc::clone(&stats_clone);
+            std::thread::spawn(move || {
+                handle_http_client(stream, t, tx, st, vision_enabled, vision_max_tokens)
+            });
+        }
+    });
+
+    let mut pending: VecDeque<ChatJob> = VecDeque::new();
+    let mut active: Vec<Option<ActiveJob>> = (0..n_lanes).map(|_| None).collect();
+    let mut lane_meta: Vec<LanePrefixState<Qwen4PrefixCheckpoint>> =
+        (0..n_lanes).map(|_| LanePrefixState::default()).collect();
+    let mut tick: u64 = 0;
+    let mut rebalanced_since_work = true;
+    let mut use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
+    let mut prefix_cache_enabled = prefix_cache_on;
+    let mut last_map_poll: Option<Instant> = None;
+    let mut last_prefill_info: Option<(usize, f64, f64)> = None;
+
+    let handle_admin = |msg: ServerMsg,
+                            engine: &mut Qwen4Engine<B>,
+                            pending: &mut VecDeque<ChatJob>,
+                            active: &[Option<ActiveJob>],
+                            use_dflash: &mut bool,
+                            prefix_cache_enabled: &mut bool,
+                            last_map_poll: &mut Option<Instant>,
+                            last_prefill_info: Option<(usize, f64, f64)>| {
+        match msg {
+            ServerMsg::Job(j) => pending.push_back(j),
+            ServerMsg::ExpertMap {
+                ask,
+                include_text,
+                reply,
+            } => {
+                *last_map_poll = Some(Instant::now());
+                engine.set_watch_routes(true);
+                let busy = !pending.is_empty() || active.iter().any(|a| a.is_some());
+                let m = engine.expert_map(busy, ask.since, ask.events_since);
+                let text = |id: u32| tok_worker.decode(&[id]);
+                let mut v = crate::expert_map::json(
+                    &m,
+                    "qwen4-35b-a3b",
+                    "qwen4",
+                    &ask,
+                    include_text.then_some(&text as &dyn Fn(u32) -> String),
+                );
+                if let Some((toks, tps, pure_tps)) = last_prefill_info {
+                    v["prefill"] = serde_json::json!({
+                        "tokens": toks,
+                        "tok_s": tps,
+                        "pure_tok_s": pure_tps
+                    });
+                }
+                let _ = reply.send(v.to_string());
+            }
+            ServerMsg::TideConfig { req, reply } => {
+                if let Some(b) = req.get("dflash2").and_then(|v| v.as_bool()) {
+                    *use_dflash = b && (engine.dflash2.is_some() || engine.mtp.is_some());
+                }
+                if let Some(b) = req.get("prefix_cache").and_then(|v| v.as_bool()) {
+                    *prefix_cache_enabled = b;
+                }
+                let mut rebalanced = 0usize;
+                if req.get("rebalance").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && !engine.pager.all_resident
+                {
+                    let swaps = req
+                        .get("max_swaps")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(64) as usize;
+                    if let Ok(rep) = engine.adaptive_rebalance(swaps) {
+                        rebalanced = rep.promoted;
+                    }
+                }
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "dflash2": *use_dflash,
+                    "prefix_cache": *prefix_cache_enabled,
+                    "rebalanced": rebalanced,
+                    "lanes": n_lanes,
+                    "max_seq": max_seq,
+                })
+                .to_string();
+                let _ = reply.send(resp);
+            }
+        }
+    };
+
+    loop {
+        // Auto-disable live route capture when `/expert-map` hasn't polled in 10s (0 overhead!).
+        if let Some(t_poll) = last_map_poll {
+            if t_poll.elapsed() > std::time::Duration::from_secs(10) {
+                engine.set_watch_routes(false);
+                last_map_poll = None;
+            }
+        }
+
+        // 1. Drain newly arrived HTTP requests & admin queries (blocking when completely idle).
+        let any_active = active.iter().any(|a| a.is_some());
+        if !any_active && pending.is_empty() {
+            if !rebalanced_since_work && !engine.pager.all_resident {
+                if let Ok(rep) = engine.adaptive_rebalance(64) {
+                    if rep.promoted > 0 {
+                        eprintln!(
+                            "[qwen4-tide] Rebalanced +{} experts ({} ram, {} nvme) in {:.1} ms",
+                            rep.promoted, rep.from_ram, rep.from_nvme, rep.elapsed_ms
+                        );
+                    }
+                }
+                rebalanced_since_work = true;
+            }
+            match msg_rx.recv() {
+                Ok(m) => handle_admin(
+                    m,
+                    &mut engine,
+                    &mut pending,
+                    &active,
+                    &mut use_dflash,
+                    &mut prefix_cache_enabled,
+                    &mut last_map_poll,
+                    last_prefill_info,
+                ),
+                Err(_) => break,
+            }
+        }
+        while let Ok(m) = msg_rx.try_recv() {
+            handle_admin(
+                m,
+                &mut engine,
+                &mut pending,
+                &active,
+                &mut use_dflash,
+                &mut prefix_cache_enabled,
+                &mut last_map_poll,
+                last_prefill_info,
+            );
+        }
+
+        // 2. Admit pending requests into idle lanes using common paged prefix cache!
+        while !pending.is_empty() {
+            let lane_busy: Vec<bool> = active.iter().map(|a| a.is_some()).collect();
+            if lane_busy.iter().all(|&b| b) {
+                break;
+            }
+            let job = pending.pop_front().unwrap();
+            if job.prompt_ids.is_empty() {
+                let _ = job.tx.send(TokEvent::Error("empty prompt".into()));
+                continue;
+            }
+            if job.prompt_ids.len() + 2 > max_seq {
+                let _ = job.tx.send(TokEvent::Error(format!(
+                    "prompt {} exceeds max_seq {}",
+                    job.prompt_ids.len(),
+                    max_seq
+                )));
+                continue;
+            }
+            tick += 1;
+            rebalanced_since_work = false;
+            let use_pc = prefix_cache_enabled && job.cache_prompt;
+
+            let Some((lane, live_reuse)) =
+                select_idle_lane(&lane_meta, &lane_busy, &job.prompt_ids, use_pc)
+            else {
+                pending.push_front(job);
+                break;
+            };
+
+            let park_hit = if use_pc {
+                parked.find_best(&job.prompt_ids, live_reuse)
+            } else {
+                None
+            };
+
+            let mut start_off = 0usize;
+            let mut cached_tokens = 0usize;
+            let mut exact_logits: Option<Vec<f32>> = None;
+
+            if let Some((park_idx, park_reuse)) = park_hit {
+                park_lane_if_eligible(
+                    &engine,
+                    lane,
+                    &mut lane_meta[lane],
+                    &mut parked,
+                    max_checkpoints,
+                );
+                let _ = engine.reset_lane(lane);
+                lane_meta[lane].clear();
+
+                let mut conv = parked.take(park_idx);
+                let lcp = common_prefix_len(&job.prompt_ids, &conv.tokens);
+                if let Some(cp_idx) = best_checkpoint_in(&job.prompt_ids, lcp, &conv.checkpoints) {
+                    let cp_pos = conv.checkpoints[cp_idx].pos;
+                    let ok_kv = engine.restore_kv_snapshot_lane(lane, &conv.kv).is_ok();
+                    let ok_cp = ok_kv
+                        && engine
+                            .restore_checkpoint_lane(lane, &conv.checkpoints[cp_idx])
+                            .is_ok();
+                    if ok_cp {
+                        if cp_pos == job.prompt_ids.len() {
+                            exact_logits = conv.checkpoints[cp_idx].logits.clone();
+                        }
+                        conv.tokens.truncate(cp_pos);
+                        conv.checkpoints.retain(|c| c.pos <= cp_pos);
+                        lane_meta[lane].cached_tokens = conv.tokens;
+                        lane_meta[lane].checkpoints = conv.checkpoints;
+                        lane_meta[lane].live_prompt_end = conv.prompt_end.min(cp_pos);
+                        lane_meta[lane].live_resumes = conv.resumes + 1;
+                        lane_meta[lane].cacheable = true;
+                        start_off = cp_pos;
+                        cached_tokens = cp_pos;
+                        pstats.park_hits += 1;
+                        pstats.cached_tokens_total += cached_tokens as u64;
+                        eprintln!(
+                            "[qwen4-prefix] Unparked onto lane {lane}: reused {park_reuse}/{} tok",
+                            job.prompt_ids.len()
+                        );
+                    } else {
+                        let _ = engine.reset_lane(lane);
+                        lane_meta[lane].clear();
+                        pstats.misses += 1;
+                    }
+                } else {
+                    pstats.misses += 1;
+                }
+            } else if live_reuse > 0 {
+                let lm = &mut lane_meta[lane];
+                let lcp = common_prefix_len(&job.prompt_ids, &lm.cached_tokens);
+                if lcp == lm.cached_tokens.len()
+                    && lcp < job.prompt_ids.len()
+                    && engine.lane_pos(lane) == lcp
+                {
+                    start_off = lcp;
+                    cached_tokens = lcp;
+                    lm.live_resumes += 1;
+                    pstats.live_hits += 1;
+                    pstats.cached_tokens_total += cached_tokens as u64;
+                } else if let Some(cp_idx) = lm.best_checkpoint(&job.prompt_ids, lcp) {
+                    let cp_pos = lm.checkpoints[cp_idx].pos;
+                    if engine.restore_checkpoint_lane(lane, &lm.checkpoints[cp_idx]).is_ok() {
+                        if cp_pos == job.prompt_ids.len() {
+                            exact_logits = lm.checkpoints[cp_idx].logits.clone();
+                        }
+                        lm.cached_tokens.truncate(cp_pos);
+                        lm.checkpoints.retain(|c| c.pos <= cp_pos);
+                        lm.live_resumes += 1;
+                        start_off = cp_pos;
+                        cached_tokens = cp_pos;
+                        pstats.live_hits += 1;
+                        pstats.cached_tokens_total += cached_tokens as u64;
+                    } else {
+                        let _ = engine.reset_lane(lane);
+                        lm.clear();
+                        pstats.misses += 1;
+                    }
+                } else {
+                    if prefix_cache_enabled {
+                        park_lane_if_eligible(
+                            &engine,
+                            lane,
+                            lm,
+                            &mut parked,
+                            max_checkpoints,
+                        );
+                    }
+                    let _ = engine.reset_lane(lane);
+                    lm.clear();
+                    pstats.misses += 1;
+                }
+            } else {
+                if prefix_cache_enabled {
+                    park_lane_if_eligible(
+                        &engine,
+                        lane,
+                        &mut lane_meta[lane],
+                        &mut parked,
+                        max_checkpoints,
+                    );
+                }
+                let _ = engine.reset_lane(lane);
+                lane_meta[lane].clear();
+                pstats.misses += 1;
+            }
+
+            lane_meta[lane].last_used_tick = tick;
+            lane_meta[lane].cacheable = use_pc;
+            if !job.images.is_empty() {
+                let spans: Vec<Qwen4ImageSpan> = job
+                    .images
+                    .iter()
+                    .map(|(st, im)| Qwen4ImageSpan {
+                        start: *st,
+                        rows: im.rows,
+                        cols: im.cols,
+                    })
+                    .collect();
+                let mut img_rows: Vec<(usize, Vec<f32>)> = Vec::new();
+                let mut enc_err: Option<String> = None;
+                for (img_start, im) in &job.images {
+                    if img_start + im.tokens() <= start_off {
+                        continue;
+                    }
+                    let Some(ref vt) = vision_tower else {
+                        enc_err = Some("vision tower is unavailable".into());
+                        break;
+                    };
+                    match engine.vision_encode(vt, &im.patches, im.rows, im.cols) {
+                        Ok((emb, st)) => {
+                            eprintln!(
+                                "[qwen4-vision] lane={lane} encoded {}x{} ({} tok) in {:.1} ms ({:.1} MiB transient VRAM)",
+                                im.rows,
+                                im.cols,
+                                st.tokens,
+                                st.ms,
+                                st.device_bytes as f64 / (1024.0 * 1024.0),
+                            );
+                            img_rows.push((*img_start, emb));
+                        }
+                        Err(e) => {
+                            enc_err = Some(format!("vision encode failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(msg) = enc_err {
+                    let _ = job.tx.send(TokEvent::Error(msg));
+                    continue;
+                }
+                engine.set_lane_images(lane, img_rows, spans);
+            } else {
+                engine.clear_lane_image_rows(lane);
+            }
+            if active.iter().all(|a| a.is_none()) {
+                engine.spec_stats = Default::default();
+            }
+
+            active[lane] = Some(ActiveJob {
+                job,
+                phase: LanePhase::Prefill {
+                    off: start_off,
+                    cached_tokens,
+                    exact_logits,
+                },
+            });
+        }
+
+        // 3a. Step all lanes currently in Prefill (1 chunk per lane for responsive interleaving).
+        for lane in 0..n_lanes {
+            if !matches!(active[lane], Some(ActiveJob { phase: LanePhase::Prefill { .. }, .. })) {
+                continue;
+            }
+            let Some(mut act) = active[lane].take() else { continue };
+            let mut keep_active = true;
+            let use_pc = prefix_cache_enabled && act.job.cache_prompt;
+
+            if let LanePhase::Prefill {
+                off,
+                cached_tokens,
+                ref mut exact_logits,
+            } = act.phase
+            {
+                let n = act.job.prompt_ids.len();
+                let finish_prefill =
+                    |logits: &[f32],
+                     job: &mut ChatJob,
+                     engine: &Qwen4Engine<B>,
+                     lm: &mut LanePrefixState<Qwen4PrefixCheckpoint>,
+                     last_pf: &mut Option<(usize, f64, f64)>|
+                     -> Option<LanePhase> {
+                        let pf_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;
+                        let computed = n.saturating_sub(cached_tokens);
+                        if computed > 0 && pf_ms > 0.0 {
+                            let tps = computed as f64 / (pf_ms / 1000.0);
+                            *last_pf = Some((computed, tps, tps));
+                        }
+                        lm.live_prompt_end = n;
+                        if use_pc && n >= 64 {
+                            if let Ok(cp) = engine.capture_checkpoint_lane(
+                                lane,
+                                lm.cached_tokens.clone(),
+                                Some(logits.to_vec()),
+                            ) {
+                                lm.store_checkpoint(cp, max_checkpoints);
+                            }
+                        }
+                        let first_tok = sample_from_logits_penalized(
+                            logits,
+                            job.temperature,
+                            job.top_p,
+                            job.top_k,
+                            job.repetition_penalty,
+                            &[],
+                            &mut job.rng,
+                        );
+                        let is_stop = engine.is_stop_token(first_tok);
+                        if !is_stop && job.tx.send(TokEvent::Token(first_tok)).is_err() {
+                            return None;
+                        }
+                        if is_stop || job.max_tokens <= 1 {
+                            let _ = job.tx.send(TokEvent::Done {
+                                prompt_tokens: n,
+                                cached_tokens,
+                                completion_tokens: usize::from(!is_stop),
+                                finish_reason: if is_stop { "stop" } else { "length" },
+                            });
+                            eprintln!(
+                                "[qwen4-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms) gen={}",
+                                usize::from(!is_stop)
+                            );
+                            return None;
+                        }
+                        Some(LanePhase::Decode {
+                            cur: first_tok,
+                            generated: 1,
+                            cached_tokens,
+                            pf_ms,
+                            t_dec: Instant::now(),
+                            recent_tokens: vec![first_tok],
+                        })
+                    };
+
+                if let Some(lg) = exact_logits.take() {
+                    engine.clear_lane_image_rows(lane);
+                    match finish_prefill(
+                        &lg,
+                        &mut act.job,
+                        &engine,
+                        &mut lane_meta[lane],
+                        &mut last_prefill_info,
+                    ) {
+                        Some(next_phase) => act.phase = next_phase,
+                        None => keep_active = false,
+                    }
+                } else {
+                    let mut take = (n - off).min(engine.prefill_chunk);
+                    let mut hit_cut = false;
+                    if use_pc {
+                        if let Some(&next_cut) =
+                            act.job.checkpoint_cuts.iter().find(|&&c| c > off && c < n)
+                        {
+                            if off + take >= next_cut {
+                                take = next_cut - off;
+                                hit_cut = true;
+                            }
+                        }
+                    }
+                    let is_last = off + take == n;
+                    let chunk = &act.job.prompt_ids[off..off + take];
+                    match engine
+                        .prefill_chunk_lane(lane, chunk, is_last)
+                        .map(|o| o.map(|s| s.to_vec()))
+                    {
+                        Ok(opt_logits) => {
+                            lane_meta[lane].cached_tokens.extend_from_slice(chunk);
+                            if hit_cut && !is_last {
+                                if let Ok(cp) = engine.capture_checkpoint_lane(
+                                    lane,
+                                    lane_meta[lane].cached_tokens.clone(),
+                                    None,
+                                ) {
+                                    lane_meta[lane].store_checkpoint(cp, max_checkpoints);
+                                }
+                            }
+                            if is_last {
+                                engine.clear_lane_image_rows(lane);
+                                let lg = opt_logits.unwrap();
+                                match finish_prefill(
+                                    &lg,
+                                    &mut act.job,
+                                    &engine,
+                                    &mut lane_meta[lane],
+                                    &mut last_prefill_info,
+                                ) {
+                                    Some(next_phase) => act.phase = next_phase,
+                                    None => keep_active = false,
+                                }
+                            } else {
+                                act.phase = LanePhase::Prefill {
+                                    off: off + take,
+                                    cached_tokens,
+                                    exact_logits: None,
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[qwen4-server] lane={lane} prefill error: {e}");
+                            let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
+                            let _ = engine.reset_lane(lane);
+                            lane_meta[lane].clear();
+                            keep_active = false;
+                        }
+                    }
+                }
+            }
+            if keep_active {
+                active[lane] = Some(act);
+            } else {
+                lane_meta[lane].last_used_tick = tick;
+            }
+        }
+
+        // 3b. Step all Decode lanes:
+        //   - Single active decode lane -> DFlash2 speculative decoding (337-645 tok/s)!
+        //   - 2+ active decode lanes   -> True hardware-batched multi-lane decode (`decode_step_batch`)
+        //                                 sharing 100% of dense + MoE + lm_head weight reads!
+        let decode_lanes: Vec<usize> = (0..n_lanes)
+            .filter(|&l| matches!(active[l], Some(ActiveJob { phase: LanePhase::Decode { .. }, .. })))
+            .collect();
+
+        let finalize_emitted_lane = |lane: usize,
+                                     mut act: ActiveJob,
+                                     emitted: &[u32],
+                                     engine: &Qwen4Engine<B>,
+                                     lm: &mut LanePrefixState<Qwen4PrefixCheckpoint>|
+         -> Option<ActiveJob> {
+            let LanePhase::Decode {
+                mut cur,
+                mut generated,
+                cached_tokens,
+                pf_ms,
+                t_dec,
+                mut recent_tokens,
+            } = act.phase
+            else {
+                return Some(act);
+            };
+            lm.cached_tokens.push(cur);
+            if emitted.len() > 1 {
+                lm.cached_tokens.extend_from_slice(&emitted[..emitted.len() - 1]);
+            }
+            debug_assert_eq!(lm.cached_tokens.len(), engine.lane_pos(lane));
+
+            let mut finished = false;
+            let mut finish_reason = "length";
+            let mut finish_detail = "max_tokens";
+            let mut disconnected = false;
+
+            for &tid in emitted {
+                if generated >= act.job.max_tokens {
+                    finished = true;
+                    finish_reason = "length";
+                    finish_detail = "max_tokens";
+                    break;
+                }
+                cur = tid;
+                if engine.is_stop_token(tid) {
+                    finished = true;
+                    finish_reason = "stop";
+                    finish_detail = "eos_token";
+                    break;
+                }
+                generated += 1;
+                if recent_tokens.len() >= 256 {
+                    recent_tokens.remove(0);
+                }
+                recent_tokens.push(tid);
+                if act.job.tx.send(TokEvent::Token(tid)).is_err() {
+                    disconnected = true;
+                    break;
+                }
+                if generated >= act.job.max_tokens {
+                    finished = true;
+                    finish_reason = "length";
+                    finish_detail = "max_tokens";
+                    break;
+                }
+            }
+
+            if !finished && engine.lane_pos(lane) + 2 >= max_seq {
+                finished = true;
+                finish_reason = "length";
+                finish_detail = "max_seq";
+            }
+
+            if disconnected {
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let dec_n = generated.saturating_sub(1);
+                eprintln!(
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms) gen={generated} ({:.1} tok/s) finish=disconnected pos={}/{max_seq} max_tokens={} ({})",
+                    act.job.prompt_ids.len(),
+                    dec_n as f64 / dec_s.max(1e-6),
+                    engine.lane_pos(lane),
+                    act.job.max_tokens,
+                    if act.job.max_tokens_from_client { "client" } else { "default" },
+                );
+                None
+            } else if finished {
+                let use_pc = prefix_cache_enabled && act.job.cache_prompt;
+                if use_pc
+                    && engine.lane_pos(lane) > lm.live_prompt_end
+                    && engine.lane_pos(lane) == lm.cached_tokens.len()
+                {
+                    if let Ok(cp) =
+                        engine.capture_checkpoint_lane(lane, lm.cached_tokens.clone(), None)
+                    {
+                        lm.store_checkpoint(cp, max_checkpoints);
+                    }
+                }
+                let _ = act.job.tx.send(TokEvent::Done {
+                    prompt_tokens: act.job.prompt_ids.len(),
+                    cached_tokens,
+                    completion_tokens: generated,
+                    finish_reason,
+                });
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let dec_n = generated.saturating_sub(1);
+                eprintln!(
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms) gen={generated} ({:.1} tok/s) finish={finish_reason}({finish_detail}, last_tok={cur}) pos={}/{max_seq} max_tokens={} ({})",
+                    act.job.prompt_ids.len(),
+                    dec_n as f64 / dec_s.max(1e-6),
+                    engine.lane_pos(lane),
+                    act.job.max_tokens,
+                    if act.job.max_tokens_from_client { "client" } else { "default" },
+                );
+                if cur == crate::qwen4_chat::QWEN4_ENDOFTEXT {
+                    let tail_n = recent_tokens.len().min(24);
+                    let tail_ids = &recent_tokens[recent_tokens.len() - tail_n..];
+                    let mut tail_bytes = Vec::new();
+                    for &t in tail_ids {
+                        tail_bytes.extend_from_slice(tok_worker.token_bytes(t));
+                    }
+                    eprintln!(
+                        "[qwen4-server] WARNING: unexpected <|endoftext|> (248044) after gen={generated}: last_{tail_n}_ids={tail_ids:?} text={:?}",
+                        String::from_utf8_lossy(&tail_bytes),
+                    );
+                }
+                None
+            } else {
+                act.phase = LanePhase::Decode {
+                    cur,
+                    generated,
+                    cached_tokens,
+                    pf_ms,
+                    t_dec,
+                    recent_tokens,
+                };
+                Some(act)
+            }
+        };
+
+        if decode_lanes.len() == 1 {
+            let lane = decode_lanes[0];
+            if let Some(mut act) = active[lane].take() {
+                let step_res = if let LanePhase::Decode {
+                    cur,
+                    ref recent_tokens,
+                    ..
+                } = act.phase
+                {
+                    let has_rep = (act.job.repetition_penalty - 1.0).abs() > 1e-4;
+                    if use_dflash && !has_rep {
+                        engine.speculative_step_sampled_lane(
+                            lane,
+                            cur,
+                            act.job.temperature,
+                            act.job.top_p,
+                            act.job.top_k,
+                            &mut act.job.rng,
+                        )
+                    } else if act.job.temperature <= 1e-4 && !has_rep {
+                        engine.decode_step_greedy_lane(lane, cur).map(|t| vec![t])
+                    } else {
+                        let recent = recent_tokens.clone();
+                        engine.decode_step_lane(lane, cur).map(|lg| {
+                            vec![sample_from_logits_penalized(
+                                lg,
+                                act.job.temperature,
+                                act.job.top_p,
+                                act.job.top_k,
+                                act.job.repetition_penalty,
+                                &recent,
+                                &mut act.job.rng,
+                            )]
+                        })
+                    }
+                } else {
+                    Ok(Vec::new())
+                };
+                match step_res {
+                    Ok(emitted) => {
+                        if let Some(next_act) =
+                            finalize_emitted_lane(lane, act, &emitted, &engine, &mut lane_meta[lane])
+                        {
+                            active[lane] = Some(next_act);
+                        } else {
+                            lane_meta[lane].last_used_tick = tick;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4-server] lane={lane} decode error: {e}");
+                        let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
+                        let _ = engine.reset_lane(lane);
+                        lane_meta[lane].clear();
+                        lane_meta[lane].last_used_tick = tick;
+                    }
+                }
+            }
+        } else if decode_lanes.len() >= 2 {
+            // True batched multi-lane concurrency (up to 8 lanes per GPU pass)!
+            for chunk_lanes in decode_lanes.chunks(8) {
+                let mut taken: Vec<(usize, ActiveJob)> = Vec::with_capacity(chunk_lanes.len());
+                for &lane in chunk_lanes {
+                    if let Some(act) = active[lane].take() {
+                        taken.push((lane, act));
+                    }
+                }
+                if taken.is_empty() {
+                    continue;
+                }
+                let mut reqs: Vec<BatchDecodeReq<'_>> = taken
+                    .iter()
+                    .map(|(lane, act)| {
+                        let LanePhase::Decode {
+                            cur,
+                            ref recent_tokens,
+                            ..
+                        } = act.phase
+                        else {
+                            unreachable!()
+                        };
+                        BatchDecodeReq {
+                            lane: *lane,
+                            token: cur,
+                            temperature: act.job.temperature,
+                            top_p: act.job.top_p,
+                            top_k: act.job.top_k,
+                            repetition_penalty: act.job.repetition_penalty,
+                            recent_tokens: recent_tokens.as_slice(),
+                            rng_state: act.job.rng,
+                        }
+                    })
+                    .collect();
+                let batch_res = engine.decode_step_batch(&mut reqs);
+                let updated_rngs: Vec<u64> = reqs.iter().map(|r| r.rng_state).collect();
+                drop(reqs);
+
+                match batch_res {
+                    Ok(next_toks) => {
+                        for ((lane, mut act), (tok_id, new_rng)) in
+                            taken.into_iter().zip(next_toks.into_iter().zip(updated_rngs))
+                        {
+                            act.job.rng = new_rng;
+                            if let Some(next_act) = finalize_emitted_lane(
+                                lane,
+                                act,
+                                &[tok_id],
+                                &engine,
+                                &mut lane_meta[lane],
+                            ) {
+                                active[lane] = Some(next_act);
+                            } else {
+                                lane_meta[lane].last_used_tick = tick;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4-server] batched decode error: {e}");
+                        for (lane, act) in taken {
+                            let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
+                            let _ = engine.reset_lane(lane);
+                            lane_meta[lane].clear();
+                            lane_meta[lane].last_used_tick = tick;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Refresh lock-free `/v1/tide/stats` JSON snapshot.
+        *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
+    }
+}

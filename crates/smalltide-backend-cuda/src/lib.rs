@@ -8,5 +8,5 @@ pub mod ffi;
 #[cfg(windows)]
 pub mod wddm;
 
-pub use backend::CudaBackend;
+pub use backend::{CudaBackend, Glm5DsaPagedSlice, Glm5KdaMultiSlice};
 pub use ffi::{CudaDeviceSummary, CudaRuntime};

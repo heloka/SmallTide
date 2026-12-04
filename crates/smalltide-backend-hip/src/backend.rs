@@ -418,7 +418,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -2379,11 +2379,11 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.vit_gemm_bf16, (nn.div_ceil(64), mm.div_ceil(128), 1), 256, &mut args, stream, "launch(vit_gemm_bf16)")
     }
 
-    fn vit_epilogue(&self, out: DeviceBuf, y: DeviceBuf, bias: Option<DeviceBuf>, gamma: Option<DeviceBuf>,
-        residual: Option<DeviceBuf>, m: usize, n: usize, gelu: bool, stream: Stream) -> Result<()> {
+    fn vit_epilogue_mode(&self, out: DeviceBuf, y: DeviceBuf, bias: Option<DeviceBuf>, gamma: Option<DeviceBuf>,
+        residual: Option<DeviceBuf>, m: usize, n: usize, gelu_mode: u32, stream: Stream) -> Result<()> {
         let (mut a, mut b, mut c, mut d, mut e) = (self.dev_ptr(out)?, self.dev_ptr(y)?, self.opt_dev_ptr(bias)?,
             self.opt_dev_ptr(gamma)?, self.opt_dev_ptr(residual)?);
-        let (mut mm, mut nn, mut g) = (m as u32, n as u32, gelu as u32);
+        let (mut mm, mut nn, mut g) = (m as u32, n as u32, gelu_mode);
         let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut d), p(&mut e), p(&mut mm), p(&mut nn), p(&mut g)];
         self.launch(self.kernels.vit_epilogue, (nn.div_ceil(256), mm, 1), 256, &mut args, stream, "launch(vit_epilogue)")
     }
@@ -2404,11 +2404,26 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.vit_rope, (r, 1, 1), 256, &mut args, stream, "launch(vit_rope)")
     }
 
+    fn vit_rope_neox(&self, qkv: DeviceBuf, rows: usize, heads: usize, head_dim: usize, cs: DeviceBuf, sn: DeviceBuf,
+        stream: Stream) -> Result<()> {
+        let (mut a, mut c, mut d) = (self.dev_ptr(qkv)?, self.dev_ptr(cs)?, self.dev_ptr(sn)?);
+        let (mut r, mut h, mut hd) = (rows as u32, heads as u32, head_dim as u32);
+        let mut args = [p(&mut a), p(&mut r), p(&mut h), p(&mut hd), p(&mut c), p(&mut d)];
+        self.launch(self.kernels.vit_rope_neox, (r, 1, 1), 256, &mut args, stream, "launch(vit_rope_neox)")
+    }
+
     fn vit_attn(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> {
         let (mut a, mut b) = (self.dev_ptr(out)?, self.dev_ptr(qkv)?);
         let (mut r, mut h) = (rows as u32, heads as u32);
         let mut args = [p(&mut a), p(&mut b), p(&mut r), p(&mut h)];
         self.launch(self.kernels.vit_attn, (r.div_ceil(64), h, 1), 64, &mut args, stream, "launch(vit_attn)")
+    }
+
+    fn vit_attn_hd72(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> {
+        let (mut a, mut b) = (self.dev_ptr(out)?, self.dev_ptr(qkv)?);
+        let (mut r, mut h) = (rows as u32, heads as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut r), p(&mut h)];
+        self.launch(self.kernels.vit_attn_hd72, (r.div_ceil(64), h, 1), 64, &mut args, stream, "launch(vit_attn_hd72)")
     }
 
     fn f32_to_f16(&self, out: DeviceBuf, x: DeviceBuf, n: usize, stream: Stream) -> Result<()> {
@@ -2648,7 +2663,7 @@ impl ComputeBackend for HipBackend {
         let mut args = [p(&mut o), p(&mut po), p(&mut pm), p(&mut pl), p(&mut qq), p(&mut a), p(&mut b),
             p(&mut c), p(&mut cs), p(&mut d), p(&mut ds), p(&mut pv), p(&mut lv), p(&mut wv), p(&mut rg),
             p(&mut n1), p(&mut n2), p(&mut nb), p(&mut ns), p(&mut sc), p(&mut vq4), p(&mut pt)];
-        self.launch(self.kernels.dflash2_attn_fp8_split, (n2, ns, 1), 256, &mut args, stream, "launch(dflash2_attn_fp8_split)")?;
+        self.launch(self.kernels.dflash2_attn_fp8_split, ((n1 / 4).max(1), ns, 1), 256, &mut args, stream, "launch(dflash2_attn_fp8_split)")?;
         if num_splits > 1 {
             let (mut o2, mut po2, mut pm2, mut pl2, mut n1b, mut ns2) = (o, po, pm, pl, nh as u32, num_splits);
             let mut rargs = [p(&mut o2), p(&mut po2), p(&mut pm2), p(&mut pl2), p(&mut n1b), p(&mut ns2)];
@@ -3149,6 +3164,647 @@ impl ComputeBackend for HipBackend {
         let mut h = hidden as u32;
         let mut args = [p(&mut a), p(&mut b), p(&mut h)];
         self.launch(self.kernels.moe_reduce_rows, (h.div_ceil(256), rows as u32, 1), 256, &mut args, stream, "launch(moe_reduce_rows)")
+    }
+
+    // ---- Qwen4-35B-A3B (`qwen4_ops.hip`) ----
+
+    fn qwen4_rmsnorm_1plus(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        rows: usize,
+        groups: usize,
+        group_size: usize,
+        weight_per_group: bool,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || groups == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px, mut pw) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(weight)?);
+        let (mut r, mut g, mut gs, mut wpg, mut ep) = (
+            rows as u32,
+            groups as u32,
+            group_size as u32,
+            if weight_per_group { 1u32 } else { 0u32 },
+            eps,
+        );
+        let block = if group_size <= 256 { 64u32 } else { 256u32 };
+        let mut args = [p(&mut po), p(&mut px), p(&mut pw), p(&mut r), p(&mut g), p(&mut gs), p(&mut wpg), p(&mut ep)];
+        self.launch(self.kernels.qwen4_rmsnorm_1plus_f32, (g, r, 1), block, &mut args, stream, "launch(qwen4_rmsnorm_1plus)")
+    }
+
+    fn qwen4_repeat_hc(
+        &self,
+        out: DeviceBuf,
+        emb: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe) = (self.dev_ptr(out)?, self.dev_ptr(emb)?);
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [p(&mut po), p(&mut pe), p(&mut r), p(&mut c), p(&mut h)];
+        self.launch(self.kernels.qwen4_repeat_hc_f32, ((h >> 2).div_ceil(256), r, 1), 256, &mut args, stream, "launch(qwen4_repeat_hc)")
+    }
+
+    fn qwen4_scale_silu(&self, x: DeviceBuf, scale: f32, n: usize, stream: Stream) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut px, mut sc, mut nn) = (self.dev_ptr(x)?, scale, n as u32);
+        let mut args = [p(&mut px), p(&mut sc), p(&mut nn)];
+        self.launch(self.kernels.qwen4_scale_silu_f32, (nn.div_ceil(256), 1, 1), 256, &mut args, stream, "launch(qwen4_scale_silu)")
+    }
+
+    fn qwen4_hc_mix_reduce(
+        &self,
+        out: DeviceBuf,
+        w_up: DeviceBuf,
+        h_norm: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pwu, mut phn) = (self.dev_ptr(out)?, self.dev_ptr(w_up)?, self.dev_ptr(h_norm)?);
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [p(&mut po), p(&mut pwu), p(&mut phn), p(&mut r), p(&mut c), p(&mut h)];
+        self.launch(self.kernels.qwen4_hc_mix_reduce_f32, ((h >> 2).div_ceil(256), r, 1), 256, &mut args, stream, "launch(qwen4_hc_mix_reduce)")
+    }
+
+    fn qwen4_hc_inject(
+        &self,
+        hyper: DeviceBuf,
+        y: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut ph, mut py, mut pi) = (self.dev_ptr(hyper)?, self.dev_ptr(y)?, self.dev_ptr(inj_raw)?);
+        let (mut pno, mut pnw, mut ep) = match next_norm {
+            Some((no, nw, eps)) => (self.dev_ptr(no)?, self.dev_ptr(nw)?, eps),
+            None => (ptr::null_mut(), ptr::null_mut(), 1e-6f32),
+        };
+        let (mut psho, mut pshg) = match shared_add {
+            Some((so, sg)) => (self.dev_ptr(so)?, self.dev_ptr(sg)?),
+            None => (ptr::null_mut(), ptr::null_mut()),
+        };
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [
+            p(&mut ph),
+            p(&mut py),
+            p(&mut pi),
+            p(&mut pno),
+            p(&mut pnw),
+            p(&mut psho),
+            p(&mut pshg),
+            p(&mut r),
+            p(&mut c),
+            p(&mut h),
+            p(&mut ep),
+        ];
+        self.launch(self.kernels.qwen4_hc_inject_f32, (c, r, 1), 256, &mut args, stream, "launch(qwen4_hc_inject)")
+    }
+
+    fn qwen4_ple_gate(
+        &self,
+        gv_out: DeviceBuf,
+        key_normed: DeviceBuf,
+        query_normed: DeviceBuf,
+        value: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pgv, mut pk, mut pq, mut pv) = (
+            self.dev_ptr(gv_out)?,
+            self.dev_ptr(key_normed)?,
+            self.dev_ptr(query_normed)?,
+            self.dev_ptr(value)?,
+        );
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [p(&mut pgv), p(&mut pk), p(&mut pq), p(&mut pv), p(&mut r), p(&mut c), p(&mut h)];
+        self.launch(self.kernels.qwen4_ple_gate_f32, (c, r, 1), 256, &mut args, stream, "launch(qwen4_ple_gate)")
+    }
+
+    fn qwen4_ple_conv_add(
+        &self,
+        hyper: DeviceBuf,
+        state: DeviceBuf,
+        gv: DeviceBuf,
+        gv_norm: DeviceBuf,
+        weight: DeviceBuf,
+        hist: Option<DeviceBuf>,
+        dim: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut ph, mut pst, mut pgv, mut pgvn, mut pw, mut phist) = (
+            self.dev_ptr(hyper)?,
+            self.dev_ptr(state)?,
+            self.dev_ptr(gv)?,
+            self.dev_ptr(gv_norm)?,
+            self.dev_ptr(weight)?,
+            self.opt_dev_ptr(hist)?,
+        );
+        let (mut d, mut r) = (dim as u32, rows as u32);
+        let mut args = [p(&mut ph), p(&mut pst), p(&mut pgv), p(&mut pgvn), p(&mut pw), p(&mut phist), p(&mut d), p(&mut r)];
+        self.launch(self.kernels.qwen4_ple_conv_add_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "launch(qwen4_ple_conv_add)")
+    }
+
+    fn qwen4_gdn_conv1d_silu(
+        &self,
+        out: DeviceBuf,
+        state: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        hist: Option<DeviceBuf>,
+        dim: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pst, mut px, mut pw, mut phist) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.opt_dev_ptr(hist)?,
+        );
+        let (mut d, mut r) = (dim as u32, rows as u32);
+        if rows >= 128 && hist.is_none() {
+            let mut pargs = [p(&mut po), p(&mut pst), p(&mut px), p(&mut pw), p(&mut d), p(&mut r)];
+            return self.launch(
+                self.kernels.qwen4_gdn_conv1d_silu_prefill_f32,
+                (d.div_ceil(256), r.div_ceil(64), 1),
+                256,
+                &mut pargs,
+                stream,
+                "launch(qwen4_gdn_conv1d_silu_prefill)",
+            );
+        }
+        let mut args = [p(&mut po), p(&mut pst), p(&mut px), p(&mut pw), p(&mut phist), p(&mut d), p(&mut r)];
+        self.launch(self.kernels.qwen4_gdn_conv1d_silu_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "launch(qwen4_gdn_conv1d_silu)")
+    }
+
+    fn qwen4_gdn_gate(
+        &self,
+        beta_out: DeviceBuf,
+        g_out: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pb, mut pg, mut pa, mut pbr, mut pal, mut pdt) = (
+            self.dev_ptr(beta_out)?,
+            self.dev_ptr(g_out)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nv, mut r) = (num_v_heads as u32, rows as u32);
+        let mut args = [p(&mut pb), p(&mut pg), p(&mut pa), p(&mut pbr), p(&mut pal), p(&mut pdt), p(&mut nv), p(&mut r)];
+        self.launch(self.kernels.qwen4_gdn_gate_f32, ((nv * r).div_ceil(256), 1, 1), 256, &mut args, stream, "launch(qwen4_gdn_gate)")
+    }
+
+    fn qwen4_gdn_recurrent(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        beta: DeviceBuf,
+        g: DeviceBuf,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pso, mut psi, mut pqkv, mut pb, mut pg) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(beta)?,
+            self.dev_ptr(g)?,
+        );
+        let (mut nk, mut nv, mut r) = (num_k_heads as u32, num_v_heads as u32, rows as u32);
+        let mut args = [p(&mut po), p(&mut pso), p(&mut psi), p(&mut pqkv), p(&mut pb), p(&mut pg), p(&mut nk), p(&mut nv), p(&mut r)];
+        self.launch(self.kernels.qwen4_gdn_recurrent_f32, (nv, 8, 1), 128, &mut args, stream, "launch(qwen4_gdn_recurrent)")
+    }
+
+    fn qwen4_rmsnorm_gated(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        z: DeviceBuf,
+        weight: DeviceBuf,
+        num_v_heads: usize,
+        rows: usize,
+        eps: f32,
+        use_silu: bool,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px, mut pz, mut pw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(z)?,
+            self.dev_ptr(weight)?,
+        );
+        let (mut nv, mut r, mut ep, mut us) = (num_v_heads as u32, rows as u32, eps, if use_silu { 1u32 } else { 0u32 });
+        let mut args = [p(&mut po), p(&mut px), p(&mut pz), p(&mut pw), p(&mut nv), p(&mut r), p(&mut ep), p(&mut us)];
+        self.launch(self.kernels.qwen4_rmsnorm_gated_f32, (nv, r, 1), 32, &mut args, stream, "launch(qwen4_rmsnorm_gated)")
+    }
+
+    fn qwen4_qsa_prep(
+        &self,
+        q_out: DeviceBuf,
+        gate_out: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        qg_in: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        q_norm_w: DeviceBuf,
+        k_norm_w: DeviceBuf,
+        page_table: DeviceBuf,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        pos0: usize,
+        rows: usize,
+        rope_theta: f32,
+        eps: f32,
+        pos_thw: Option<DeviceBuf>,
+        rope_delta: i32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pq, mut pg, mut pkc, mut pks, mut pvc, mut pvs) = (
+            self.dev_ptr(q_out)?,
+            self.dev_ptr(gate_out)?,
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+        );
+        let (mut pqg, mut pki, mut pvi, mut pqnw, mut pknw, mut ppt) = (
+            self.dev_ptr(qg_in)?,
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(q_norm_w)?,
+            self.dev_ptr(k_norm_w)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut nq, mut nkv, mut p0, mut r, mut l2t, mut ep) = (
+            n_q_heads as u32,
+            n_kv_heads as u32,
+            pos0 as u32,
+            rows as u32,
+            rope_theta.log2(),
+            eps,
+        );
+        let mut pthw = self.opt_dev_ptr(pos_thw)?;
+        let mut rdelta = rope_delta;
+        let mut args = [
+            p(&mut pq), p(&mut pg), p(&mut pkc), p(&mut pks), p(&mut pvc), p(&mut pvs),
+            p(&mut pqg), p(&mut pki), p(&mut pvi), p(&mut pqnw), p(&mut pknw), p(&mut ppt),
+            p(&mut nq), p(&mut nkv), p(&mut p0), p(&mut r), p(&mut l2t), p(&mut ep),
+            p(&mut pthw), p(&mut rdelta),
+        ];
+        self.launch(self.kernels.qwen4_qsa_prep_f32, (nq + nkv, r, 1), 64, &mut args, stream, "launch(qwen4_qsa_prep)")
+    }
+
+    fn qwen4_qsa_indexer(
+        &self,
+        iq_scratch: DeviceBuf,
+        scores_scratch: DeviceBuf,
+        topk_groups_out: DeviceBuf,
+        ik_comp: DeviceBuf,
+        ik_tail: DeviceBuf,
+        index_qk: DeviceBuf,
+        q_ln_w: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        score_stride: usize,
+        budget_groups: usize,
+        rope_theta: f32,
+        eps: f32,
+        pos_thw: Option<DeviceBuf>,
+        rope_delta: i32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut piq, mut psc, mut ptg, mut pikc, mut pikt, mut pqk, mut pqw, mut pkw) = (
+            self.dev_ptr(iq_scratch)?,
+            self.dev_ptr(scores_scratch)?,
+            self.dev_ptr(topk_groups_out)?,
+            self.dev_ptr(ik_comp)?,
+            self.dev_ptr(ik_tail)?,
+            self.dev_ptr(index_qk)?,
+            self.dev_ptr(q_ln_w)?,
+            self.dev_ptr(k_ln_w)?,
+        );
+        let (mut p0, mut r, mut ss, mut bg, mut l2t, mut ep) = (
+            pos0 as u32,
+            rows as u32,
+            score_stride as u32,
+            budget_groups as u32,
+            rope_theta.log2(),
+            eps,
+        );
+        let mut pthw = self.opt_dev_ptr(pos_thw)?;
+        let mut rdelta = rope_delta;
+        let mut ak = [p(&mut pikc), p(&mut pikt), p(&mut pqk), p(&mut pkw), p(&mut p0), p(&mut r), p(&mut l2t), p(&mut ep), p(&mut pthw), p(&mut rdelta)];
+        self.launch(self.kernels.qwen4_qsa_indexer_k_f32, (1, 1, 1), 32, &mut ak, stream, "launch(qwen4_qsa_indexer_k)")?;
+
+        let max_complete_groups = (pos0 + rows) / 4;
+        if max_complete_groups <= budget_groups {
+            return Ok(());
+        }
+        let mut aq = [p(&mut piq), p(&mut pqk), p(&mut pqw), p(&mut p0), p(&mut r), p(&mut l2t), p(&mut ep), p(&mut pthw), p(&mut rdelta)];
+        self.launch(self.kernels.qwen4_qsa_indexer_q_f32, (4, r, 1), 32, &mut aq, stream, "launch(qwen4_qsa_indexer_q)")?;
+        let mut asc = [p(&mut psc), p(&mut piq), p(&mut pikc), p(&mut p0), p(&mut r), p(&mut ss)];
+        self.launch(self.kernels.qwen4_qsa_indexer_score_f32, ((max_complete_groups as u32).div_ceil(8), r, 1), 256, &mut asc, stream, "launch(qwen4_qsa_indexer_score)")?;
+        let mut atk = [p(&mut ptg), p(&mut psc), p(&mut p0), p(&mut r), p(&mut ss), p(&mut bg)];
+        self.launch(self.kernels.qwen4_qsa_topk_groups_f32, (r, 1, 1), 256, &mut atk, stream, "launch(qwen4_qsa_topk_groups)")
+    }
+
+    fn qwen4_qsa_attn(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        gate: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_groups: Option<DeviceBuf>,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        pos0: usize,
+        rows: usize,
+        budget_groups: usize,
+        num_splits: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let ns = num_splits.max(1) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq, mut pg) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+            self.dev_ptr(gate)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptg) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_groups)?,
+        );
+        let (mut nq, mut nkv, mut p0, mut r, mut bg, mut nsp) = (
+            n_q_heads as u32,
+            n_kv_heads as u32,
+            pos0 as u32,
+            rows as u32,
+            budget_groups as u32,
+            ns,
+        );
+        let mut args = [
+            p(&mut pout), p(&mut ppo), p(&mut ppm), p(&mut ppl), p(&mut pq), p(&mut pg),
+            p(&mut pkc), p(&mut pks), p(&mut pvc), p(&mut pvs), p(&mut ppt), p(&mut ptg),
+            p(&mut nq), p(&mut nkv), p(&mut p0), p(&mut r), p(&mut bg), p(&mut nsp),
+        ];
+        self.launch(self.kernels.qwen4_qsa_attn_split_f32, (nq.div_ceil(4), r, nsp), 128, &mut args, stream, "launch(qwen4_qsa_attn_split)")?;
+        if nsp > 1 {
+            let mut rargs = [p(&mut pout), p(&mut ppo), p(&mut ppm), p(&mut ppl), p(&mut pg), p(&mut nq), p(&mut r), p(&mut nsp)];
+            self.launch(self.kernels.qwen4_qsa_attn_reduce_f32, (nq, r, 1), 64, &mut rargs, stream, "launch(qwen4_qsa_attn_reduce)")?;
+        }
+        Ok(())
+    }
+
+    fn qwen4_router_softmax_topk8(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        num_experts: usize,
+        rows: usize,
+        row_stride_words: usize,
+        norm_topk_prob: bool,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pr, mut pl) = (self.dev_ptr(route)?, self.dev_ptr(logits)?);
+        let (mut ne, mut nr, mut rsw, mut ntp) = (
+            num_experts as u32,
+            rows as u32,
+            row_stride_words as u32,
+            if norm_topk_prob { 1u32 } else { 0u32 },
+        );
+        let mut args = [p(&mut pr), p(&mut pl), p(&mut ne), p(&mut nr), p(&mut rsw), p(&mut ntp)];
+        self.launch(self.kernels.qwen4_router_softmax_topk8_f32, (nr, 1, 1), 256, &mut args, stream, "launch(qwen4_router_softmax_topk8)")
+    }
+
+    fn qwen4_moe_rows_grouped_256(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 64 {
+            return Err(SmallTideError::Backend { backend: "hip", message: format!("qwen4_moe_rows_grouped_256: {rows} rows") });
+        }
+        let (mut w, mut pr, mut rt, mut stb, mut nr) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            rows as u32,
+        );
+        let (mut xo, mut xi, mut nn) = (self.dev_ptr(xscratch)?, self.dev_ptr(x)?, (rows * mp.hidden_size) as u32);
+        let mut gargs = [p(&mut w), p(&mut pr), p(&mut rt), p(&mut stb), p(&mut nr), p(&mut xo), p(&mut xi), p(&mut nn)];
+        self.launch(self.kernels.qwen4_moe_group_rows_256, (1, 1, 1), 256, &mut gargs, stream, "launch(qwen4_moe_group_rows_256)")?;
+        let n_work = if rows <= 16 { (rows * 8) as u32 } else { 256u32 };
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 0.0f32, 0.0f32);
+        let mut args = [p(&mut a), p(&mut x16), p(&mut c), p(&mut d), p(&mut e), p(&mut st), p(&mut h), p(&mut i), p(&mut gc), p(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(128), 1), 256, &mut args, stream, "launch(moe_w13_grouped_wmma2)")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, self.dev_ptr(mid)?, self.dev_ptr(pool)?, w, pr, 0u64);
+        let mut args2 = [p(&mut a2), p(&mut bm), p(&mut c2), p(&mut d2), p(&mut e2), p(&mut f2), p(&mut st), p(&mut h), p(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(128), 1), 256, &mut args2, stream, "launch(moe_w2_grouped_wmma2)")
+    }
+
+    fn qwen4_shared_gate_add(
+        &self,
+        out: DeviceBuf,
+        routed: DeviceBuf,
+        shared: DeviceBuf,
+        gate_scalar: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pr, mut ps, mut pg) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(routed)?,
+            self.dev_ptr(shared)?,
+            self.dev_ptr(gate_scalar)?,
+        );
+        let (mut r, mut h) = (rows as u32, hidden as u32);
+        let mut args = [p(&mut po), p(&mut pr), p(&mut ps), p(&mut pg), p(&mut r), p(&mut h)];
+        self.launch(self.kernels.qwen4_shared_gate_add_f32, ((h >> 2).div_ceil(256), r, 1), 256, &mut args, stream, "launch(qwen4_shared_gate_add)")
+    }
+
+    fn qwen4_moe_group_prefill_256(
+        &self,
+        desc: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        rows: usize,
+        item_pairs: usize,
+        pairs_off_bytes: usize,
+        max_work: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pd, mut pr, mut ps) = (self.dev_ptr(desc)?, self.dev_ptr(route)?, self.dev_ptr(slot_table)?);
+        let (mut r, mut ip, mut po, mut mw) = (rows as u32, item_pairs as u32, (pairs_off_bytes / 4) as u32, max_work as u32);
+        let mut args = [p(&mut pd), p(&mut pr), p(&mut ps), p(&mut r), p(&mut ip), p(&mut po), p(&mut mw)];
+        self.launch(self.kernels.qwen4_moe_group_prefill_256, (1, 1, 1), 256, &mut args, stream, "launch(qwen4_moe_group_prefill_256)")
+    }
+
+    fn qwen4_hc_up_mix_reduce_fp8(
+        &self,
+        x_mixed: DeviceBuf,
+        hc_down: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        h_norm: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pxm, mut phd, mut pw, mut psc, mut phn) = (
+            self.dev_ptr(x_mixed)?,
+            self.dev_ptr(hc_down)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+            self.dev_ptr(h_norm)?,
+        );
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [p(&mut pxm), p(&mut phd), p(&mut pw), p(&mut psc), p(&mut phn), p(&mut r), p(&mut c), p(&mut h)];
+        self.launch(self.kernels.qwen4_hc_up_mix_reduce_fp8_f32, (h.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(qwen4_hc_up_mix_reduce_fp8)")
+    }
+
+    fn qwen4_hc_down_inj_fp8(
+        &self,
+        y_down: DeviceBuf,
+        y_inj: DeviceBuf,
+        x: DeviceBuf,
+        w_down: DeviceBuf,
+        sc_down: DeviceBuf,
+        w_inj: DeviceBuf,
+        sc_inj: DeviceBuf,
+        rows: usize,
+        n_down: usize,
+        n_inj: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pyd, mut pyi, mut px, mut pwd, mut psd, mut pwi, mut psi) = (
+            self.dev_ptr(y_down)?,
+            self.dev_ptr(y_inj)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_down)?,
+            self.dev_ptr(sc_down)?,
+            self.dev_ptr(w_inj)?,
+            self.dev_ptr(sc_inj)?,
+        );
+        let (mut r, mut nd, mut ni, mut k) = (rows as u32, n_down as u32, n_inj as u32, k_cols as u32);
+        let mut args = [
+            p(&mut pyd), p(&mut pyi), p(&mut px),
+            p(&mut pwd), p(&mut psd), p(&mut pwi), p(&mut psi),
+            p(&mut r), p(&mut nd), p(&mut ni), p(&mut k),
+        ];
+        self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (nd + ni, 1, 1), 256, &mut args, stream, "launch(qwen4_hc_down_inj_fp8)")
     }
 }
 

@@ -280,6 +280,9 @@ extern "C" __global__ void smalltide_moe_w13_nvf4(
                    slab + hdr->w13_weight_offset + static_cast<size_t>(n0) * wst, wst,
                    slab + hdr->w13_scale_offset + static_cast<size_t>(n0) * sst, sst, hidden >> 6, np);
     float osc = hdr->w13_outer_scale;
+    float osc_u = slab_w3_outer(hdr);
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         uint32_t i_lo = wr * 64u + 16u * r + g, i_hi = i_lo + 8u;
@@ -287,11 +290,12 @@ extern "C" __global__ void smalltide_moe_w13_nvf4(
         uint32_t pr_lo = sm.pair[i_lo], pr_hi = sm.pair[i_hi];
         bool v_lo = i_lo < np, v_hi = i_hi < np;
         float s_lo = osc * xo[pr_lo >> 3], s_hi = osc * xo[pr_hi >> 3];
+        float su_lo = osc_u * xo[pr_lo >> 3], su_hi = osc_u * xo[pr_hi >> 3];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             uint32_t rr = ((n0 + wn * 32u + 8u * j) >> 1) + t; // outputs 2 rr (gate), 2 rr + 1 (up)
-            if (v_lo) mid[static_cast<size_t>(pr_lo) * inter + rr] = situ_f32(c[r][j][0] * s_lo, c[r][j][1] * s_lo, gate_cap, up_cap);
-            if (v_hi) mid[static_cast<size_t>(pr_hi) * inter + rr] = situ_f32(c[r][j][2] * s_hi, c[r][j][3] * s_hi, gate_cap, up_cap);
+            if (v_lo) mid[static_cast<size_t>(pr_lo) * inter + rr] = situ_f32(c[r][j][0] * s_lo, c[r][j][1] * su_lo, gc, uc);
+            if (v_hi) mid[static_cast<size_t>(pr_hi) * inter + rr] = situ_f32(c[r][j][2] * s_hi, c[r][j][3] * su_hi, gc, uc);
         }
     }
 }

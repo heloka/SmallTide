@@ -166,3 +166,140 @@ extern "C" __global__ void smalltide_gemm_bf16_staged(
         }
     }
 }
+
+// Chunked-prefill dense GEMM over FP8 E4M3FN row-scaled weights with cp.async double-buffered tiles.
+// Identical 16-warp tile architecture to `smalltide_gemm_bf16_staged`, using FP16 `x16` (64 B/span)
+// and FP8 `w` (32 B/span -> HALF the weight SMEM!), decoded in registers via `decode_fp8x2_half2_bits`
+// and accumulated via `st_mma_m16n8k16_f16` (f32 accum) with `row_scales` applied in the epilogue.
+// k_cols a multiple of 32, 1 <= tr <= GS_MAX_ROWS, tn a multiple of 32 up to GS_MAX_OUTS.
+// Grid (ceil(n_rows / tn), ceil(m_rows / tr)), block GS_THREADS, shared 2 * (tr * 128 + tn * 64) bytes.
+extern "C" __global__ void smalltide_gemm_fp8_staged(
+    float* __restrict__ y,
+    const uint16_t* __restrict__ x16,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t tr,
+    uint32_t tn
+) {
+    extern __shared__ __align__(16) uint8_t gsm[];
+    const uint32_t RB_A = GS_SPS * 64u; // 128 B/row/stage (64 FP16)
+    const uint32_t RB_B = GS_SPS * 32u; //  64 B/out/stage (64 FP8)
+    const uint32_t STAGE = tr * RB_A + tn * RB_B;
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const uint32_t wr = warp / GS_WN, wn = warp % GS_WN;
+    const uint32_t m0 = blockIdx.y * tr, n0 = blockIdx.x * tn;
+    const uint32_t rows_blk = min(tr, m_rows - m0), outs_blk = min(tn, n_rows - n0);
+    const bool active = wr * 16u * GS_TR < rows_blk && wn * 8u * GS_TN < outs_blk;
+    const uint32_t spans = k_cols >> 5, stages = (spans + GS_SPS - 1u) / GS_SPS;
+    const uint8_t* xa = reinterpret_cast<const uint8_t*>(x16) + static_cast<size_t>(m0) * k_cols * 2u;
+    const uint8_t* wb = w + static_cast<size_t>(n0) * k_cols;
+    const size_t a_row_bytes = static_cast<size_t>(k_cols) * 2u;
+    const size_t b_row_bytes = static_cast<size_t>(k_cols);
+
+    auto stage = [&](uint32_t q) {
+        uint8_t* sa = gsm + (q & 1u) * STAGE;
+        uint8_t* sb = sa + tr * RB_A;
+        const uint32_t nsp_q = min(GS_SPS, spans - q * GS_SPS);
+        const uint32_t units_a = nsp_q * 4u; // 4 x 16B per 32-elem FP16 span
+        const uint32_t units_b = nsp_q * 2u; // 2 x 16B per 32-elem FP8 span
+        for (uint32_t u = tid; u < 4u * GS_SPS * rows_blk; u += GS_THREADS) {
+            uint32_t row = u / (4u * GS_SPS), part = u % (4u * GS_SPS);
+            if (part < units_a) {
+                st_cp_async16(
+                    sa + row * RB_A + part * 16u,
+                    xa + row * a_row_bytes + static_cast<size_t>(q) * RB_A + part * 16u
+                );
+            }
+        }
+        for (uint32_t u = tid; u < 2u * GS_SPS * outs_blk; u += GS_THREADS) {
+            uint32_t out = u / (2u * GS_SPS), part = u % (2u * GS_SPS);
+            if (part < units_b) {
+                st_cp_async16(
+                    sb + out * RB_B + part * 16u,
+                    wb + out * b_row_bytes + static_cast<size_t>(q) * RB_B + part * 16u
+                );
+            }
+        }
+        st_cp_async_commit();
+    };
+
+    float c[GS_TR][GS_TN][4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < GS_TR; ++r) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < GS_TN; ++j) {
+            c[r][j][0] = 0.0f; c[r][j][1] = 0.0f; c[r][j][2] = 0.0f; c[r][j][3] = 0.0f;
+        }
+    }
+    stage(0u);
+    for (uint32_t q = 0u; q < stages; ++q) {
+        st_cp_async_wait(0u);
+        __syncthreads();
+        if (q + 1u < stages) stage(q + 1u);
+        if (!active) continue;
+        const uint8_t* sa = gsm + (q & 1u) * STAGE;
+        const uint8_t* sb = sa + tr * RB_A;
+        const uint32_t nsp = min(GS_SPS, spans - q * GS_SPS);
+        #pragma unroll
+        for (uint32_t ss = 0u; ss < GS_SPS; ++ss) {
+            if (ss < nsp) {
+                uint4 bw[GS_TN];
+                #pragma unroll
+                for (uint32_t j = 0u; j < GS_TN; ++j) {
+                    uint2 raw = reinterpret_cast<const uint2*>(sb + (wn * 8u * GS_TN + 8u * j + g) * RB_B + ss * 32u)[t];
+                    bw[j].x = decode_fp8x2_half2_bits(static_cast<uint16_t>(raw.x & 0xFFFFu));
+                    bw[j].y = decode_fp8x2_half2_bits(static_cast<uint16_t>(raw.x >> 16));
+                    bw[j].z = decode_fp8x2_half2_bits(static_cast<uint16_t>(raw.y & 0xFFFFu));
+                    bw[j].w = decode_fp8x2_half2_bits(static_cast<uint16_t>(raw.y >> 16));
+                }
+                #pragma unroll
+                for (uint32_t r = 0u; r < GS_TR; ++r) {
+                    const uint32_t row_lo = wr * 16u * GS_TR + 16u * r + g;
+                    if (row_lo - g < rows_blk) {
+                        uint4 alo = reinterpret_cast<const uint4*>(sa + row_lo * RB_A + ss * 64u)[t];
+                        uint4 ahi = reinterpret_cast<const uint4*>(sa + (row_lo + 8u) * RB_A + ss * 64u)[t];
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < GS_TN; ++j) {
+                            st_mma_m16n8k16_f16(
+                                c[r][j][0], c[r][j][1], c[r][j][2], c[r][j][3],
+                                alo.x, ahi.x, alo.y, ahi.y, bw[j].x, bw[j].y,
+                                c[r][j][0], c[r][j][1], c[r][j][2], c[r][j][3]
+                            );
+                            st_mma_m16n8k16_f16(
+                                c[r][j][0], c[r][j][1], c[r][j][2], c[r][j][3],
+                                alo.z, ahi.z, alo.w, ahi.w, bw[j].z, bw[j].w,
+                                c[r][j][0], c[r][j][1], c[r][j][2], c[r][j][3]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!active) return;
+    #pragma unroll
+    for (uint32_t r = 0u; r < GS_TR; ++r) {
+        const uint32_t row_lo = wr * 16u * GS_TR + 16u * r + g, row_hi = row_lo + 8u;
+        #pragma unroll
+        for (uint32_t j = 0u; j < GS_TN; ++j) {
+            const uint32_t out = wn * 8u * GS_TN + 8u * j + 2u * t;
+            if (out >= outs_blk) continue;
+            const bool two = out + 1u < outs_blk;
+            const float sc0 = row_scales[n0 + out];
+            const float sc1 = two ? row_scales[n0 + out + 1u] : 0.0f;
+            if (row_lo < rows_blk) {
+                float* d = y + static_cast<size_t>(m0 + row_lo) * n_rows + n0 + out;
+                d[0] = c[r][j][0] * sc0;
+                if (two) d[1] = c[r][j][1] * sc1;
+            }
+            if (row_hi < rows_blk) {
+                float* d = y + static_cast<size_t>(m0 + row_hi) * n_rows + n0 + out;
+                d[0] = c[r][j][2] * sc0;
+                if (two) d[1] = c[r][j][3] * sc1;
+            }
+        }
+    }
+}

@@ -1,0 +1,1427 @@
+//! Full forward pass for Qwen4-35B-A3B (`rows = 1` decode, `rows <= 8` DFlash2 verify, and
+//! `rows <= max_rows` chunked prefill), 100% generic over `B: ComputeBackend` (CUDA & ROCm HIP!).
+
+use crate::config::Qwen4Config;
+use crate::kv_pager::Qwen4KvPool;
+use crate::pager::Qwen4TidePager;
+use crate::ple::PleNgramStore;
+use crate::state::{Qwen4Scratch, Qwen4SeqState};
+use crate::vision::{build_mrope_chunk, QWEN4_IMAGE_PAD};
+use crate::weights::{matmul_multi_rows, Qwen4AttnWeights, Qwen4DenseWeights, Qwen4HcWeights};
+use smalltide_core::backend::{GroupedMoeParams, MoeDispatchParams};
+use smalltide_core::{ComputeBackend, DType, Result, Stream};
+
+/// How to extract a `[H=2048]` DFlash2 auxiliary hidden tap from a Qwen4 layer (`[19, 23, 27, 31, 35]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlashTapMode {
+    /// `mixed_input` from `mlp_hyper_connection` of the tapped layer.
+    MlpMix,
+    /// `mixed_input` from `attn_hyper_connection` of layer `L + 1` (post-layer L mixed residual!).
+    NextAttnMix,
+    /// Apply `weights.final_hc_mixer` to the 4 streams after layer `L` completes.
+    FinalMixer,
+    /// Mean across the 4 hyper-connection streams after layer `L` completes.
+    MeanStreams,
+    /// Sum across the 4 hyper-connection streams after layer `L` completes.
+    SumStreams,
+    /// `mixed_input` from `attn_hyper_connection` of layer `L`.
+    AttnMix,
+    /// Post-MoE+shared `block_out` of layer `L`.
+    MlpOut,
+    /// Stream 0 slice `[0..H]` after layer `L` completes.
+    Stream0,
+}
+
+impl DFlashTapMode {
+    pub fn from_env() -> Self {
+        match std::env::var("SMALLTIDE_QWEN4_DFLASH_TAP")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "attn_mix" => Self::AttnMix,
+            "mlp_mix" => Self::MlpMix,
+            "next_attn_mix" => Self::NextAttnMix,
+            "final_mixer" => Self::FinalMixer,
+            "mean" => Self::MeanStreams,
+            "sum" => Self::SumStreams,
+            "mlp_out" => Self::MlpOut,
+            "stream0" => Self::Stream0,
+            _ => Self::NextAttnMix,
+        }
+    }
+}
+
+/// Runs `Qwen4MoeTextGatedResidual` (`hc_norm` -> `down` -> `/4` + `silu` -> `up` -> `mean(sigmoid(up)*h_norm)`),
+/// plus `inj_raw = block_inject_weight(h_norm)` when `hc.inject.is_some()`.
+/// When `h_norm_ready == true`, `sc.h_norm` was already computed by the preceding fused `qwen4_hc_inject`!
+pub(crate) fn run_hc_pre<B: ComputeBackend>(
+    backend: &B,
+    cfg: &Qwen4Config,
+    hc: &Qwen4HcWeights,
+    sc: &Qwen4Scratch<B>,
+    rows: usize,
+    h_norm_ready: bool,
+    stream: Stream,
+) -> Result<()> {
+    let h = cfg.hidden_size;
+    let c = cfg.hc_count;
+    if !h_norm_ready {
+        backend.qwen4_rmsnorm_1plus(
+            sc.h_norm,
+            sc.hyper,
+            hc.hc_norm,
+            rows,
+            c,
+            h,
+            true,
+            cfg.rms_norm_eps,
+            stream,
+        )?;
+    }
+    if let Some(ref inj) = hc.inject {
+        if rows <= 8 {
+            if let (
+                crate::weights::Qwen4LinearWeight::Fp8 { w: wd, scales: sd, n_rows: nd, k_cols: kd },
+                crate::weights::Qwen4LinearWeight::Fp8 { w: wi, scales: si, n_rows: ni, .. },
+            ) = (&hc.down, inj)
+            {
+                // High-occupancy 272-block fused `hc.down + hc.inject` (16x higher SM saturation on 188 SMs!).
+                backend.qwen4_hc_down_inj_fp8(
+                    sc.hc_down, sc.hc_inj, sc.h_norm,
+                    *wd, *sd, *wi, *si,
+                    rows, *nd, *ni, *kd, stream,
+                )?;
+            } else {
+                matmul_multi_rows(
+                    backend,
+                    &[(&hc.down, sc.h_norm, sc.hc_down), (inj, sc.h_norm, sc.hc_inj)],
+                    rows,
+                    stream,
+                )?;
+            }
+        } else {
+            matmul_multi_rows(
+                backend,
+                &[(&hc.down, sc.h_norm, sc.hc_down), (inj, sc.h_norm, sc.hc_inj)],
+                rows,
+                stream,
+            )?;
+        }
+    } else {
+        hc.down.matmul_rows(backend, sc.hc_down, sc.h_norm, rows, stream)?;
+    }
+    if rows <= 8 {
+        if let crate::weights::Qwen4LinearWeight::Fp8 { w, scales, .. } = hc.up {
+            // Fused `scale_silu(hc_down / 4)` + FP8 `hc.up [8192, 256]` + `hc_mix_reduce -> x_mixed`:
+            // kills 162 kernel launches/step + 21 MB `hc_up` DRAM traffic + 50% dead lanes on K=256!
+            return backend.qwen4_hc_up_mix_reduce_fp8(
+                sc.x_mixed,
+                sc.hc_down,
+                w,
+                scales,
+                sc.h_norm,
+                rows,
+                c,
+                h,
+                stream,
+            );
+        }
+    }
+    backend.qwen4_scale_silu(
+        sc.hc_down,
+        1.0 / (c as f32),
+        rows * cfg.hc_lowrank,
+        stream,
+    )?;
+    hc.up.matmul_rows(backend, sc.hc_up, sc.hc_down, rows, stream)?;
+    backend.qwen4_hc_mix_reduce(sc.x_mixed, sc.hc_up, sc.h_norm, rows, c, h, stream)?;
+    Ok(())
+}
+
+/// Executes Qwen4 forward pass over `tokens` (`1 <= tokens.len() <= sc.max_rows`) starting at `state.pos`.
+///
+/// - Writes final mixed hidden states `[rows, H]` into `sc.x_mixed`.
+/// - If `compute_logits_rows > 0`, computes `lm_head` for the last `compute_logits_rows` rows into `sc.logits`.
+/// - If `tap_layers` is `Some(&[19, 23, 27, 31, 35])`, records those 5 layers' `[rows, H]` into `sc.dflash_taps[0..5]`.
+/// - Advances `state.pos += rows`.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_forward_rows<B: ComputeBackend>(
+    backend: &B,
+    cfg: &Qwen4Config,
+    weights: &Qwen4DenseWeights<B>,
+    ple_store: Option<&PleNgramStore>,
+    pager: &mut Qwen4TidePager<B>,
+    kv_pool: &mut Qwen4KvPool<B>,
+    state: &mut Qwen4SeqState<B>,
+    sc: &Qwen4Scratch<B>,
+    tokens: &[u32],
+    compute_logits_rows: usize,
+    tap_layers: Option<&[usize; 5]>,
+    tap_mode: DFlashTapMode,
+    record_conv_hist: bool,
+    stream: Stream,
+) -> Result<()> {
+    let rows = tokens.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    let pos0 = state.pos;
+    let h = cfg.hidden_size;
+    let c = cfg.hc_count;
+    let hc_h = cfg.hc_hidden_size();
+
+    // Ensure KV pages cover [0, pos0 + rows).
+    state.ensure_pages(pos0 + rows, kv_pool, stream)?;
+
+    // 1. CPU embed_tokens + PLE n-gram lookups FIRST, then issue H2D DMAs back-to-back BEFORE
+    //    launching any GPU kernels so all 40 layers capture into ONE uninterrupted CUDA Graph!
+    //    Map any synthetic prefix-cache image IDs (bit 31 set) back to QWEN4_IMAGE_PAD so both
+    //    embed_tokens fallback and PLE n-gram hashes match HuggingFace bit-for-bit.
+    let real_tokens: std::borrow::Cow<'_, [u32]> = if tokens.iter().any(|&t| (t & 0x8000_0000) != 0) {
+        std::borrow::Cow::Owned(
+            tokens
+                .iter()
+                .map(|&t| if (t & 0x8000_0000) != 0 { QWEN4_IMAGE_PAD } else { t })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(tokens)
+    };
+    let emb_bytes = rows * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let f32_sl = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.lookup_embeddings(&real_tokens, f32_sl);
+        if !state.image_rows.is_empty() {
+            for (img_start, img_data) in &state.image_rows {
+                let img_toks = img_data.len() / h;
+                let img_end = img_start + img_toks;
+                let ov_start = pos0.max(*img_start);
+                let ov_end = (pos0 + rows).min(img_end);
+                if ov_start < ov_end {
+                    let dst_r0 = ov_start - pos0;
+                    let src_r0 = ov_start - img_start;
+                    let cnt = ov_end - ov_start;
+                    f32_sl[dst_r0 * h..(dst_r0 + cnt) * h]
+                        .copy_from_slice(&img_data[src_r0 * h..(src_r0 + cnt) * h]);
+                }
+            }
+        }
+    }
+    if record_conv_hist {
+        state.ple.prev_tokens_snap = state.ple.prev_tokens;
+    }
+    let mut ple_ready = false;
+    let mut ple_bytes = 0usize;
+    if let Some(store) = ple_store {
+        if !cfg.ple_layer_indices.is_empty() {
+            let n_ple = rows * cfg.ple_embed_dim;
+            unsafe {
+                let sl = backend.pinned_as_mut_slice(sc.pinned_ple)?;
+                let f32_sl = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, n_ple);
+                store.lookup_tokens(&mut state.ple.prev_tokens, &real_tokens, f32_sl)?;
+            }
+            ple_bytes = n_ple * 4;
+            ple_ready = true;
+        }
+    }
+    // Optional 3D interleaved M-RoPE positions for chunks overlapping any image span.
+    let chunk_has_image = state
+        .image_spans
+        .iter()
+        .any(|sp| sp.start < pos0 + rows && sp.end() > pos0);
+    let (mrope_pos_opt, rope_delta_eff, next_rope_delta) = if chunk_has_image {
+        let (thw, end_delta) = build_mrope_chunk(&state.image_spans, pos0, rows);
+        let mbytes = rows * 3 * 4;
+        unsafe {
+            let sl = backend.pinned_as_mut_slice(sc.pinned_mrope)?;
+            std::ptr::copy_nonoverlapping(thw.as_ptr() as *const u8, sl.as_mut_ptr(), mbytes);
+        }
+        backend.memcpy_h2d_async(sc.mrope_pos, 0, sc.pinned_mrope, 0, mbytes, stream)?;
+        (Some(sc.mrope_pos), 0i32, end_delta)
+    } else {
+        (None, state.rope_delta, state.rope_delta)
+    };
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    if ple_ready {
+        backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
+    }
+    if record_conv_hist {
+        if let Some(ref v) = sc.verify {
+            // Copy QSA ik_tail snapshots AFTER H2D copies so they stay inside the single CUDA Graph!
+            for (q, &snap) in state.qsa.iter().zip(v.qsa_ik_tail_snap.iter()) {
+                backend.vec_copy(snap, q.ik_tail, q.ik_tail.size_bytes / 4, stream)?;
+            }
+        }
+    }
+    backend.qwen4_repeat_hc(sc.hyper, sc.emb_in, rows, c, h, stream)?;
+
+    let mut qsa_idx = 0usize;
+    let mut gdn_idx = 0usize;
+    let mut h_norm_ready = false;
+
+    static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prof = *PROF.get_or_init(|| {
+        std::env::var("SMALLTIDE_QWEN4_PROFILE").map_or(false, |v| v.trim() == "1")
+    }) && rows >= 64;
+    let mut t_hc = 0.0f64;
+    let mut t_gdn_proj = 0.0f64;
+    let mut t_gdn_core = 0.0f64;
+    let mut t_qsa_proj = 0.0f64;
+    let mut t_qsa_idx = 0.0f64;
+    let mut t_qsa_attn = 0.0f64;
+    let mut t_shared_router = 0.0f64;
+    let mut t_moe = 0.0f64;
+    let mut t_inject = 0.0f64;
+    let sync_mark = |enabled: bool| -> std::time::Instant {
+        if enabled {
+            let _ = backend.sync_stream(stream);
+        }
+        std::time::Instant::now()
+    };
+
+    let watch_this = pager.watch_routes && rows <= 8;
+    if watch_this {
+        pager.begin_watched_route();
+    }
+
+    for layer_idx in 0..cfg.num_hidden_layers {
+        let lw = &weights.layers[layer_idx];
+
+        // ---- Optional Layer-1 PLE injection (runs BEFORE attn_hyper_connection!) ----
+        if let Some(ref ple_w) = lw.ple {
+            if ple_ready {
+                matmul_multi_rows(
+                    backend,
+                    &[(&ple_w.key_proj, sc.ple_emb, sc.ple_key), (&ple_w.value_proj, sc.ple_emb, sc.ple_val)],
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_rmsnorm_1plus(sc.ple_key, sc.ple_key, ple_w.norm_key, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                backend.qwen4_rmsnorm_1plus(sc.h_norm, sc.hyper, ple_w.norm_query, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                backend.qwen4_ple_gate(sc.ple_gv, sc.ple_key, sc.h_norm, sc.ple_val, rows, c, h, stream)?;
+                backend.qwen4_rmsnorm_1plus(sc.ple_gv_norm, sc.ple_gv, ple_w.norm_conv, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                let ple_hist = if record_conv_hist {
+                    sc.verify.as_ref().map(|v| v.ple_conv_hist)
+                } else {
+                    None
+                };
+                backend.qwen4_ple_conv_add(
+                    sc.hyper,
+                    state.ple.conv,
+                    sc.ple_gv,
+                    sc.ple_gv_norm,
+                    ple_w.conv1d_w,
+                    ple_hist,
+                    hc_h,
+                    rows,
+                    stream,
+                )?;
+                h_norm_ready = false; // hyper was updated by PLE
+            }
+        }
+
+        // ---- Sub-block 1: Attention Hyper-Connection + GDN / QSA ----
+        let tp0 = sync_mark(prof);
+        run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, stream)?;
+        if prof { let _ = backend.sync_stream(stream); t_hc += tp0.elapsed().as_secs_f64() * 1000.0; }
+
+        if let Some(taps) = tap_layers {
+            if tap_mode == DFlashTapMode::AttnMix {
+                if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            } else if tap_mode == DFlashTapMode::NextAttnMix && layer_idx > 0 {
+                if let Some(slot) = taps.iter().position(|&id| id + 1 == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            }
+        }
+
+        match &lw.attn {
+            Qwen4AttnWeights::Gdn(g) => {
+                let tp_g0 = sync_mark(prof);
+                let gi = gdn_idx;
+                let gs = &state.gdn[gi];
+                gdn_idx += 1;
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&g.in_proj_qkv, sc.x_mixed, sc.gdn_qkv),
+                        (&g.in_proj_z, sc.x_mixed, sc.gdn_z),
+                        (&g.in_proj_a, sc.x_mixed, sc.gdn_a),
+                        (&g.in_proj_b, sc.x_mixed, sc.gdn_b),
+                    ],
+                    rows,
+                    stream,
+                )?;
+                let tp_g1 = sync_mark(prof);
+                if prof { t_gdn_proj += tp_g0.elapsed().as_secs_f64() * 1000.0; }
+
+                let v_ref = if record_conv_hist { sc.verify.as_ref() } else { None };
+                let hist = v_ref.map(|v| v.gdn_conv_hist[gi]);
+                let qkv_out = v_ref.map_or(sc.gdn_qkv, |v| v.gdn_verify_qkv[gi]);
+                let beta_out = v_ref.map_or(sc.gdn_beta, |v| v.gdn_verify_beta[gi]);
+                let g_out = v_ref.map_or(sc.gdn_g, |v| v.gdn_verify_g[gi]);
+                let ssm_out = v_ref.map_or(gs.ssm, |v| v.gdn_ssm_snap[gi]);
+                backend.qwen4_gdn_conv1d_silu(
+                    qkv_out,
+                    gs.conv,
+                    sc.gdn_qkv,
+                    g.conv1d_w,
+                    hist,
+                    cfg.gdn_conv_dim(),
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_gdn_gate(
+                    beta_out,
+                    g_out,
+                    sc.gdn_a,
+                    sc.gdn_b,
+                    g.a_log,
+                    g.dt_bias,
+                    cfg.linear_num_value_heads,
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_gdn_recurrent(
+                    sc.gdn_out,
+                    ssm_out,
+                    gs.ssm,
+                    qkv_out,
+                    beta_out,
+                    g_out,
+                    cfg.linear_num_key_heads,
+                    cfg.linear_num_value_heads,
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_rmsnorm_gated(
+                    sc.gdn_out,
+                    sc.gdn_out,
+                    sc.gdn_z,
+                    g.norm_w,
+                    cfg.linear_num_value_heads,
+                    rows,
+                    cfg.rms_norm_eps,
+                    cfg.gdn_use_silu_gate,
+                    stream,
+                )?;
+                let tp_g2 = sync_mark(prof);
+                if prof { t_gdn_core += tp_g1.elapsed().as_secs_f64() * 1000.0; }
+                g.out_proj.matmul_rows(backend, sc.block_out, sc.gdn_out, rows, stream)?;
+                if prof { let _ = backend.sync_stream(stream); t_gdn_proj += tp_g2.elapsed().as_secs_f64() * 1000.0; }
+            }
+            Qwen4AttnWeights::Qsa(q) => {
+                let tp_q0 = sync_mark(prof);
+                let qi = qsa_idx;
+                let qs = &state.qsa[qi];
+                let kc = kv_pool.k_cache[qi];
+                let ks = kv_pool.k_scales[qi];
+                let vc = kv_pool.v_cache[qi];
+                let vs = kv_pool.v_scales[qi];
+                qsa_idx += 1;
+
+                let idx_qk_buf = if record_conv_hist {
+                    sc.verify.as_ref().map_or(sc.qsa_idx_qk, |v| v.qsa_verify_idx_qk[qi])
+                } else {
+                    sc.qsa_idx_qk
+                };
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&q.q_proj, sc.x_mixed, sc.qsa_qg),
+                        (&q.k_proj, sc.x_mixed, sc.qsa_k),
+                        (&q.v_proj, sc.x_mixed, sc.qsa_v),
+                        (&q.index_qk_proj, sc.x_mixed, idx_qk_buf),
+                    ],
+                    rows,
+                    stream,
+                )?;
+
+                backend.qwen4_qsa_prep(
+                    sc.qsa_q,
+                    sc.qsa_gate,
+                    kc,
+                    ks,
+                    vc,
+                    vs,
+                    sc.qsa_qg,
+                    sc.qsa_k,
+                    sc.qsa_v,
+                    q.q_norm,
+                    q.k_norm,
+                    state.page_table_gpu,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    pos0,
+                    rows,
+                    cfg.rope_theta,
+                    cfg.rms_norm_eps,
+                    mrope_pos_opt,
+                    rope_delta_eff,
+                    stream,
+                )?;
+
+                let tp_q1 = sync_mark(prof);
+                if prof { t_qsa_proj += tp_q0.elapsed().as_secs_f64() * 1000.0; }
+                let budget_groups = cfg.budget_groups();
+                backend.qwen4_qsa_indexer(
+                    sc.qsa_iq,
+                    sc.qsa_scores,
+                    sc.qsa_topk,
+                    qs.ik_comp,
+                    qs.ik_tail,
+                    idx_qk_buf,
+                    q.index_q_ln,
+                    q.index_k_ln,
+                    pos0,
+                    rows,
+                    sc.max_groups,
+                    budget_groups,
+                    cfg.rope_theta,
+                    cfg.rms_norm_eps,
+                    mrope_pos_opt,
+                    rope_delta_eff,
+                    stream,
+                )?;
+                let tp_q2 = sync_mark(prof);
+                if prof { t_qsa_idx += tp_q1.elapsed().as_secs_f64() * 1000.0; }
+
+                let max_complete_groups = (pos0 + rows) / cfg.indexer_compress_ratio;
+                let topk_opt = if max_complete_groups > budget_groups {
+                    Some(sc.qsa_topk)
+                } else {
+                    None
+                };
+                // Choose Split-K splits for low-row decode/verify when KV length is large.
+                let n_eff_keys = if topk_opt.is_some() {
+                    cfg.indexer_budget + 3
+                } else {
+                    pos0 + rows
+                };
+                let num_splits = if rows <= 16 && n_eff_keys >= 64 {
+                    (n_eff_keys / 32).clamp(2, sc.max_splits)
+                } else {
+                    1
+                };
+
+                backend.qwen4_qsa_attn(
+                    sc.qsa_out,
+                    sc.qsa_part_o,
+                    sc.qsa_part_m,
+                    sc.qsa_part_l,
+                    sc.qsa_q,
+                    sc.qsa_gate,
+                    kc,
+                    ks,
+                    vc,
+                    vs,
+                    state.page_table_gpu,
+                    topk_opt,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    pos0,
+                    rows,
+                    budget_groups,
+                    num_splits,
+                    stream,
+                )?;
+                let tp_q3 = sync_mark(prof);
+                if prof { t_qsa_attn += tp_q2.elapsed().as_secs_f64() * 1000.0; }
+                q.o_proj.matmul_rows(backend, sc.block_out, sc.qsa_out, rows, stream)?;
+                if prof { let _ = backend.sync_stream(stream); t_qsa_proj += tp_q3.elapsed().as_secs_f64() * 1000.0; }
+            }
+        }
+
+        // Fused inject attention output into 4 hyper-streams + compute `mlp_hc.hc_norm` in 1 pass!
+        let tp_i0 = sync_mark(prof);
+        backend.qwen4_hc_inject(
+            sc.hyper,
+            sc.block_out,
+            sc.hc_inj,
+            Some((sc.h_norm, lw.mlp_hc.hc_norm, cfg.rms_norm_eps)),
+            None,
+            rows,
+            c,
+            h,
+            stream,
+        )?;
+        let tp_i1 = sync_mark(prof);
+        if prof { t_inject += tp_i0.elapsed().as_secs_f64() * 1000.0; }
+
+        // ---- Sub-block 2: MLP Hyper-Connection + Sparse MoE + Shared Expert ----
+        run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, stream)?;
+        if prof { let _ = backend.sync_stream(stream); t_hc += tp_i1.elapsed().as_secs_f64() * 1000.0; }
+
+        if let Some(taps) = tap_layers {
+            if tap_mode == DFlashTapMode::MlpMix {
+                if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            }
+        }
+
+        // Fuse Shared Expert (gate, up, gate_scalar) + Router logits into 1 multi-GEMV launch!
+        let tp_sr0 = sync_mark(prof);
+        matmul_multi_rows(
+            backend,
+            &[
+                (&lw.shared_gate_proj, sc.x_mixed, sc.shared_g),
+                (&lw.shared_up_proj, sc.x_mixed, sc.shared_u),
+                (&lw.shared_expert_gate, sc.x_mixed, sc.shared_gate),
+                (&lw.router_w, sc.x_mixed, sc.router_logits),
+            ],
+            rows,
+            stream,
+        )?;
+        backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
+        lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+        backend.qwen4_router_softmax_topk8(
+            sc.route,
+            sc.router_logits,
+            cfg.num_experts,
+            rows,
+            16,
+            cfg.norm_topk_prob,
+            stream,
+        )?;
+        if watch_this {
+            let mut r0 = [0u32; 16];
+            backend.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
+                sc.route,
+                0,
+                stream,
+            )?;
+            pager.record_layer_route(layer_idx, &r0);
+        }
+        let tp_m0 = sync_mark(prof);
+        if prof { t_shared_router += tp_sr0.elapsed().as_secs_f64() * 1000.0; }
+
+        let moe_params = MoeDispatchParams {
+            batch_size: rows,
+            hidden_size: h,
+            intermediate_size: cfg.moe_intermediate_size,
+            top_k: cfg.num_experts_per_tok,
+            weight_dtype: DType::NVFP4,
+            expert_stride_bytes: pager.slab_bytes,
+        };
+
+        if rows == 1 {
+            // Single-token decode path: zero-overhead when 100% resident; TideLM rescue ring on 16 GB cards!
+            let temp_mapped = if pager.all_resident {
+                pager.stats.vram_hits += 8;
+                Vec::new()
+            } else {
+                let mut r_host = [0u32; 16];
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, 64) },
+                    sc.route,
+                    0,
+                    stream,
+                )?;
+                pager.ensure_routed_in_vram(layer_idx, &r_host[..8], stream)?
+            };
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            let ids_buf = sc.route.slice(0, 32);
+            let wts_buf = sc.route.slice(32, 32);
+            backend.moe_decode_experts(
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.x_mixed,
+                pager.expert_pool,
+                st_gpu,
+                ids_buf,
+                moe_params,
+                stream,
+            )?;
+            backend.moe_decode_post(
+                sc.block_out,
+                sc.moe_tmp,
+                st_gpu,
+                ids_buf,
+                wts_buf,
+                cfg.num_experts_per_tok,
+                None,
+                h,
+                stream,
+            )?;
+            if !temp_mapped.is_empty() {
+                pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
+            }
+        } else if rows <= 16 && (pager.all_resident || rows <= 4) {
+            // Fast low-row verify path (DFlash2 verify rows=8!) using 256-expert GPU grouper + WMMA2!
+            let temp_mapped = if pager.all_resident {
+                pager.stats.vram_hits += (rows * 8) as u64;
+                Vec::new()
+            } else {
+                let mut r_host = vec![0u32; rows * 16];
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
+                    sc.route,
+                    0,
+                    stream,
+                )?;
+                let mut all_ids = Vec::with_capacity(rows * 8);
+                for r in 0..rows {
+                    all_ids.extend_from_slice(&r_host[r * 16..r * 16 + 8]);
+                }
+                pager.ensure_routed_in_vram(layer_idx, &all_ids, stream)?
+            };
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            static USE_SCALAR_ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_scalar_rows = rows <= 8
+                && *USE_SCALAR_ROWS.get_or_init(|| {
+                    std::env::var("SMALLTIDE_QWEN4_MOE_VERIFY")
+                        .map(|v| v.trim().eq_ignore_ascii_case("rows"))
+                        .unwrap_or(false)
+                });
+            if use_scalar_rows {
+                backend.moe_decode_rows(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.x_mixed,
+                    pager.expert_pool,
+                    st_gpu,
+                    sc.route,
+                    rows,
+                    moe_params,
+                    stream,
+                )?;
+            } else {
+                backend.qwen4_moe_rows_grouped_256(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.x_mixed,
+                    sc.moe_x16,
+                    sc.route,
+                    st_gpu,
+                    pager.expert_pool,
+                    sc.moe_desc,
+                    rows,
+                    moe_params,
+                    stream,
+                )?;
+            }
+            backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+            if !temp_mapped.is_empty() {
+                pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
+            }
+        } else if pager.all_resident {
+            // 100%-resident chunked prefill fast path: GPU-side 256-expert grouper + grouped MoE
+            // with ZERO synchronous D2H route syncs, ZERO host HashMap allocs, ZERO H2D desc copies!
+            pager.stats.vram_hits += (rows * 8) as u64;
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            let item_pairs = backend
+                .moe_grouped_item_pairs(DType::NVFP4)
+                .unwrap_or(64);
+            let pairs_off = 16384usize;
+            let max_work = (cfg.num_experts + (rows * 8) / item_pairs).min(pairs_off / 16);
+            backend.qwen4_moe_group_prefill_256(
+                sc.moe_desc,
+                sc.route,
+                st_gpu,
+                rows,
+                item_pairs,
+                pairs_off,
+                max_work,
+                stream,
+            )?;
+            let gp = GroupedMoeParams {
+                rows,
+                n_work: max_work,
+                hidden_size: h,
+                intermediate_size: cfg.moe_intermediate_size,
+                expert_stride_bytes: pager.slab_bytes,
+                pairs_offset_bytes: pairs_off,
+                weight_dtype: DType::NVFP4,
+            };
+            backend.moe_grouped(
+                sc.block_out,
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.x_mixed,
+                sc.route,
+                pager.expert_pool,
+                sc.moe_desc,
+                gp,
+                true,
+                stream,
+            )?;
+        } else {
+            // 16 GB TideLM chunked prefill (or multi-row rescue overflow): host-grouped TideLM batches!
+            let mut r_host = vec![0u32; rows * 16];
+            backend.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
+                sc.route,
+                0,
+                stream,
+            )?;
+            let do_fused_reduce = pager.all_resident;
+            if !do_fused_reduce {
+                backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
+            }
+            let pool = pager.expert_pool;
+            let stride = pager.slab_bytes;
+            let inter = cfg.moe_intermediate_size;
+            pager.run_prefill_moe_grouped(
+                layer_idx,
+                &r_host,
+                rows,
+                sc.moe_desc,
+                sc.pinned_desc,
+                stream,
+                |n_work, pairs_off| {
+                    let gp = GroupedMoeParams {
+                        rows,
+                        n_work,
+                        hidden_size: h,
+                        intermediate_size: inter,
+                        expert_stride_bytes: stride,
+                        pairs_offset_bytes: pairs_off,
+                        weight_dtype: DType::NVFP4,
+                    };
+                    backend.moe_grouped(
+                        sc.block_out,
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.route,
+                        pool,
+                        sc.moe_desc,
+                        gp,
+                        do_fused_reduce,
+                        stream,
+                    )
+                },
+            )?;
+            if !do_fused_reduce {
+                backend.moe_reduce_rows(sc.block_out, sc.moe_tmp, h, rows, stream)?;
+            }
+        }
+
+        let tp_m1 = sync_mark(prof);
+        if prof { t_moe += tp_m0.elapsed().as_secs_f64() * 1000.0; }
+        // Fuse gated shared expert add directly into `qwen4_hc_inject` (+ precompute NEXT hc_norm)!
+        // (Only materialize standalone `sc.block_out` if diagnostic `MlpOut` tap mode is active.)
+        let need_mlp_out_buf = tap_layers.is_some() && tap_mode == DFlashTapMode::MlpOut;
+        let shared_add = if need_mlp_out_buf {
+            backend.qwen4_shared_gate_add(sc.block_out, sc.block_out, sc.shared_out, sc.shared_gate, rows, h, stream)?;
+            None
+        } else {
+            Some((sc.shared_out, sc.shared_gate))
+        };
+        let next_norm = if layer_idx + 1 < cfg.num_hidden_layers {
+            let next_lw = &weights.layers[layer_idx + 1];
+            if next_lw.ple.is_some() && ple_ready {
+                None
+            } else {
+                Some((sc.h_norm, next_lw.attn_hc.hc_norm, cfg.rms_norm_eps))
+            }
+        } else {
+            Some((sc.h_norm, weights.final_hc_mixer.hc_norm, cfg.rms_norm_eps))
+        };
+        backend.qwen4_hc_inject(sc.hyper, sc.block_out, sc.hc_inj, next_norm, shared_add, rows, c, h, stream)?;
+        if prof { let _ = backend.sync_stream(stream); t_inject += tp_m1.elapsed().as_secs_f64() * 1000.0; }
+        h_norm_ready = next_norm.is_some();
+
+        // Optional post-layer DFlash2 tap capture (`[19, 23, 27, 31, 35]`)
+        if let Some(taps) = tap_layers {
+            if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
+                match tap_mode {
+                    DFlashTapMode::FinalMixer => {
+                        run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, false, stream)?;
+                        backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                        h_norm_ready = false;
+                    }
+                    DFlashTapMode::MlpOut => {
+                        backend.vec_copy(sc.dflash_taps[slot], sc.block_out, rows * h, stream)?;
+                    }
+                    DFlashTapMode::MeanStreams | DFlashTapMode::SumStreams => {
+                        let dst = sc.dflash_taps[slot];
+                        for r in 0..rows {
+                            let base = r * hc_h * 4;
+                            let d_row = dst.slice(r * h * 4, h * 4);
+                            let s0 = sc.hyper.slice(base, h * 4);
+                            let s1 = sc.hyper.slice(base + h * 4, h * 4);
+                            let s2 = sc.hyper.slice(base + 2 * h * 4, h * 4);
+                            let s3 = sc.hyper.slice(base + 3 * h * 4, h * 4);
+                            backend.vec_add(d_row, s0, s1, h, stream)?;
+                            backend.vec_add(d_row, d_row, s2, h, stream)?;
+                            backend.vec_add(d_row, d_row, s3, h, stream)?;
+                        }
+                        if tap_mode == DFlashTapMode::MeanStreams {
+                            backend.vec_scale(dst, 0.25, rows * h, stream)?;
+                        }
+                    }
+                    DFlashTapMode::Stream0 => {
+                        let dst = sc.dflash_taps[slot];
+                        for r in 0..rows {
+                            let s0 = sc.hyper.slice(r * hc_h * 4, h * 4);
+                            let d_row = dst.slice(r * h * 4, h * 4);
+                            backend.vec_copy(d_row, s0, h, stream)?;
+                        }
+                    }
+                    DFlashTapMode::AttnMix | DFlashTapMode::NextAttnMix | DFlashTapMode::MlpMix => {}
+                }
+            }
+        }
+    }
+
+    // ---- Final Hyper-Connection Mixer (`use_combine = false`, `h_norm` already fused!) ----
+    run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, stream)?;
+
+    // ---- Optional LM Head for the last `compute_logits_rows` tokens ----
+    if compute_logits_rows > 0 {
+        let lr = compute_logits_rows.min(rows);
+        let start_row = rows - lr;
+        let x_tail = sc.x_mixed.slice(start_row * h * 4, lr * h * 4);
+        weights.lm_head.matmul_rows(backend, sc.logits, x_tail, lr, stream)?;
+    }
+
+    if prof {
+        let tot = t_hc + t_gdn_proj + t_gdn_core + t_qsa_proj + t_qsa_idx + t_qsa_attn + t_shared_router + t_moe + t_inject;
+        eprintln!(
+            "[qwen4-prof] pos0={pos0} rows={rows} total={tot:.1}ms | hc={t_hc:.1} gdn_proj={t_gdn_proj:.1} gdn_core={t_gdn_core:.1} qsa_proj={t_qsa_proj:.1} qsa_idx={t_qsa_idx:.1} qsa_attn={t_qsa_attn:.1} sh_rtr={t_shared_router:.1} moe={t_moe:.1} inj={t_inject:.1}"
+        );
+    }
+    state.pos = pos0 + rows;
+    state.rope_delta = next_rope_delta;
+    Ok(())
+}
+
+/// True hardware-batched multi-lane decode forward pass across `batch: &[(lane_idx, token_id)]`
+/// (`1 <= batch.len() <= 8`).
+///
+/// Shares 100% of dense GEMM, router, MoE, and `lm_head` weight reads across all `C` active lanes
+/// in a single GPU pass, looping only over per-lane stateful ops (`ple_conv_add`, `gdn_conv1d_silu`,
+/// `gdn_recurrent`, `qsa_prep`, `qsa_indexer`, `qsa_attn`). Writes `[C, vocab_size]` logits into
+/// `sc.logits`, optionally captures `sc.dflash_taps[0..5]` (`[C, H]`) so DFlash2 stays in sync
+/// across concurrency changes, and advances `lanes[lane].pos += 1` for every lane in `batch`.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
+    backend: &B,
+    cfg: &Qwen4Config,
+    weights: &Qwen4DenseWeights<B>,
+    ple_store: Option<&PleNgramStore>,
+    pager: &mut Qwen4TidePager<B>,
+    kv_pool: &mut Qwen4KvPool<B>,
+    lanes: &mut [Qwen4SeqState<B>],
+    sc: &Qwen4Scratch<B>,
+    batch: &[(usize, u32)],
+    tap_layers: Option<&[usize; 5]>,
+    tap_mode: DFlashTapMode,
+    stream: Stream,
+) -> Result<()> {
+    let rows = batch.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    debug_assert!(rows <= 8 && rows <= sc.max_rows);
+    let h = cfg.hidden_size;
+    let c = cfg.hc_count;
+    let hc_h = cfg.hc_hidden_size();
+    let gdn_conv_dim = cfg.gdn_conv_dim();
+    let gdn_val_dim = cfg.gdn_val_dim();
+    let nv = cfg.linear_num_value_heads;
+    let nk = cfg.linear_num_key_heads;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let idx_qk_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+    let iq_dim = cfg.indexer_n_heads * cfg.indexer_head_dim;
+    let budget_groups = cfg.budget_groups();
+
+    // Ensure KV pages cover `pos + 1` for every lane in this batch.
+    let mut pos_list = [0usize; 8];
+    let mut real_tokens = [0u32; 8];
+    for (b, &(lane_idx, tok)) in batch.iter().enumerate() {
+        let pos_b = lanes[lane_idx].pos;
+        pos_list[b] = pos_b;
+        real_tokens[b] = if (tok & 0x8000_0000) != 0 {
+            QWEN4_IMAGE_PAD
+        } else {
+            tok
+        };
+        lanes[lane_idx].ensure_pages(pos_b + 1, kv_pool, stream)?;
+    }
+
+    // 1. CPU embed_tokens + per-lane PLE n-gram lookups -> 1 batched H2D upload.
+    let emb_bytes = rows * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let f32_sl = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.lookup_embeddings(&real_tokens[..rows], f32_sl);
+    }
+    let mut ple_ready = false;
+    let mut ple_bytes = 0usize;
+    if let Some(store) = ple_store {
+        if !cfg.ple_layer_indices.is_empty() {
+            let ple_dim = cfg.ple_embed_dim;
+            let n_ple = rows * ple_dim;
+            unsafe {
+                let sl = backend.pinned_as_mut_slice(sc.pinned_ple)?;
+                let f32_sl = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, n_ple);
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    store.lookup_tokens(
+                        &mut lanes[lane_idx].ple.prev_tokens,
+                        &[real_tokens[b]],
+                        &mut f32_sl[b * ple_dim..(b + 1) * ple_dim],
+                    )?;
+                }
+            }
+            ple_bytes = n_ple * 4;
+            ple_ready = true;
+        }
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    if ple_ready {
+        backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
+    }
+    backend.qwen4_repeat_hc(sc.hyper, sc.emb_in, rows, c, h, stream)?;
+
+    let mut qsa_idx = 0usize;
+    let mut gdn_idx = 0usize;
+    let mut h_norm_ready = false;
+    let watch_this = pager.watch_routes;
+    if watch_this {
+        pager.begin_watched_route();
+    }
+
+    for layer_idx in 0..cfg.num_hidden_layers {
+        let lw = &weights.layers[layer_idx];
+
+        // ---- Optional Layer-1 PLE injection ----
+        if let Some(ref ple_w) = lw.ple {
+            if ple_ready {
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&ple_w.key_proj, sc.ple_emb, sc.ple_key),
+                        (&ple_w.value_proj, sc.ple_emb, sc.ple_val),
+                    ],
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_rmsnorm_1plus(sc.ple_key, sc.ple_key, ple_w.norm_key, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                backend.qwen4_rmsnorm_1plus(sc.h_norm, sc.hyper, ple_w.norm_query, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                backend.qwen4_ple_gate(sc.ple_gv, sc.ple_key, sc.h_norm, sc.ple_val, rows, c, h, stream)?;
+                backend.qwen4_rmsnorm_1plus(sc.ple_gv_norm, sc.ple_gv, ple_w.norm_conv, rows, c, h, true, cfg.rms_norm_eps, stream)?;
+                let row_bytes = hc_h * 4;
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    backend.qwen4_ple_conv_add(
+                        sc.hyper.slice(b * row_bytes, row_bytes),
+                        lanes[lane_idx].ple.conv,
+                        sc.ple_gv.slice(b * row_bytes, row_bytes),
+                        sc.ple_gv_norm.slice(b * row_bytes, row_bytes),
+                        ple_w.conv1d_w,
+                        None,
+                        hc_h,
+                        1,
+                        stream,
+                    )?;
+                }
+                h_norm_ready = false;
+            }
+        }
+
+        // ---- Sub-block 1: Attention HC + Batched GDN / QSA ----
+        run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, stream)?;
+
+        if let Some(taps) = tap_layers {
+            if tap_mode == DFlashTapMode::AttnMix {
+                if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            } else if tap_mode == DFlashTapMode::NextAttnMix && layer_idx > 0 {
+                if let Some(slot) = taps.iter().position(|&id| id + 1 == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            }
+        }
+
+        match &lw.attn {
+            Qwen4AttnWeights::Gdn(g) => {
+                let gi = gdn_idx;
+                gdn_idx += 1;
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&g.in_proj_qkv, sc.x_mixed, sc.gdn_qkv),
+                        (&g.in_proj_z, sc.x_mixed, sc.gdn_z),
+                        (&g.in_proj_a, sc.x_mixed, sc.gdn_a),
+                        (&g.in_proj_b, sc.x_mixed, sc.gdn_b),
+                    ],
+                    rows,
+                    stream,
+                )?;
+                backend.qwen4_gdn_gate(
+                    sc.gdn_beta,
+                    sc.gdn_g,
+                    sc.gdn_a,
+                    sc.gdn_b,
+                    g.a_log,
+                    g.dt_bias,
+                    nv,
+                    rows,
+                    stream,
+                )?;
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    let gs = &lanes[lane_idx].gdn[gi];
+                    let qkv_b = sc.gdn_qkv.slice(b * gdn_conv_dim * 4, gdn_conv_dim * 4);
+                    let beta_b = sc.gdn_beta.slice(b * nv * 4, nv * 4);
+                    let g_b = sc.gdn_g.slice(b * nv * 4, nv * 4);
+                    let out_b = sc.gdn_out.slice(b * gdn_val_dim * 4, gdn_val_dim * 4);
+                    backend.qwen4_gdn_conv1d_silu(
+                        qkv_b,
+                        gs.conv,
+                        qkv_b,
+                        g.conv1d_w,
+                        None,
+                        gdn_conv_dim,
+                        1,
+                        stream,
+                    )?;
+                    backend.qwen4_gdn_recurrent(
+                        out_b,
+                        gs.ssm,
+                        gs.ssm,
+                        qkv_b,
+                        beta_b,
+                        g_b,
+                        nk,
+                        nv,
+                        1,
+                        stream,
+                    )?;
+                }
+                backend.qwen4_rmsnorm_gated(
+                    sc.gdn_out,
+                    sc.gdn_out,
+                    sc.gdn_z,
+                    g.norm_w,
+                    nv,
+                    rows,
+                    cfg.rms_norm_eps,
+                    cfg.gdn_use_silu_gate,
+                    stream,
+                )?;
+                g.out_proj.matmul_rows(backend, sc.block_out, sc.gdn_out, rows, stream)?;
+            }
+            Qwen4AttnWeights::Qsa(q) => {
+                let qi = qsa_idx;
+                let kc = kv_pool.k_cache[qi];
+                let ks = kv_pool.k_scales[qi];
+                let vc = kv_pool.v_cache[qi];
+                let vs = kv_pool.v_scales[qi];
+                qsa_idx += 1;
+
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&q.q_proj, sc.x_mixed, sc.qsa_qg),
+                        (&q.k_proj, sc.x_mixed, sc.qsa_k),
+                        (&q.v_proj, sc.x_mixed, sc.qsa_v),
+                        (&q.index_qk_proj, sc.x_mixed, sc.qsa_idx_qk),
+                    ],
+                    rows,
+                    stream,
+                )?;
+
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    let st = &lanes[lane_idx];
+                    let qs = &st.qsa[qi];
+                    let pos_b = pos_list[b];
+                    let q_b = sc.qsa_q.slice(b * q_dim * 4, q_dim * 4);
+                    let gate_b = sc.qsa_gate.slice(b * q_dim * 4, q_dim * 4);
+                    let qg_b = sc.qsa_qg.slice(b * q_dim * 2 * 4, q_dim * 2 * 4);
+                    let k_b = sc.qsa_k.slice(b * kv_dim * 4, kv_dim * 4);
+                    let v_b = sc.qsa_v.slice(b * kv_dim * 4, kv_dim * 4);
+                    let idx_qk_b = sc.qsa_idx_qk.slice(b * idx_qk_dim * 4, idx_qk_dim * 4);
+                    let iq_b = sc.qsa_iq.slice(b * iq_dim * 4, iq_dim * 4);
+                    let scores_b = sc.qsa_scores.slice(b * sc.max_groups * 4, sc.max_groups * 4);
+                    let topk_b = sc.qsa_topk.slice(b * budget_groups * 4, budget_groups * 4);
+                    let out_b = sc.qsa_out.slice(b * q_dim * 4, q_dim * 4);
+
+                    backend.qwen4_qsa_prep(
+                        q_b,
+                        gate_b,
+                        kc,
+                        ks,
+                        vc,
+                        vs,
+                        qg_b,
+                        k_b,
+                        v_b,
+                        q.q_norm,
+                        q.k_norm,
+                        st.page_table_gpu,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        pos_b,
+                        1,
+                        cfg.rope_theta,
+                        cfg.rms_norm_eps,
+                        None,
+                        st.rope_delta,
+                        stream,
+                    )?;
+                    backend.qwen4_qsa_indexer(
+                        iq_b,
+                        scores_b,
+                        topk_b,
+                        qs.ik_comp,
+                        qs.ik_tail,
+                        idx_qk_b,
+                        q.index_q_ln,
+                        q.index_k_ln,
+                        pos_b,
+                        1,
+                        sc.max_groups,
+                        budget_groups,
+                        cfg.rope_theta,
+                        cfg.rms_norm_eps,
+                        None,
+                        st.rope_delta,
+                        stream,
+                    )?;
+                    let max_complete_groups = (pos_b + 1) / cfg.indexer_compress_ratio;
+                    let topk_opt = if max_complete_groups > budget_groups {
+                        Some(topk_b)
+                    } else {
+                        None
+                    };
+                    let n_eff_keys = if topk_opt.is_some() {
+                        cfg.indexer_budget + 3
+                    } else {
+                        pos_b + 1
+                    };
+                    let num_splits = if n_eff_keys >= 64 {
+                        (n_eff_keys / 32).clamp(2, sc.max_splits)
+                    } else {
+                        1
+                    };
+                    backend.qwen4_qsa_attn(
+                        out_b,
+                        sc.qsa_part_o,
+                        sc.qsa_part_m,
+                        sc.qsa_part_l,
+                        q_b,
+                        gate_b,
+                        kc,
+                        ks,
+                        vc,
+                        vs,
+                        st.page_table_gpu,
+                        topk_opt,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        pos_b,
+                        1,
+                        budget_groups,
+                        num_splits,
+                        stream,
+                    )?;
+                }
+                q.o_proj.matmul_rows(backend, sc.block_out, sc.qsa_out, rows, stream)?;
+            }
+        }
+
+        // Inject attention output + precompute `mlp_hc.hc_norm`.
+        backend.qwen4_hc_inject(
+            sc.hyper,
+            sc.block_out,
+            sc.hc_inj,
+            Some((sc.h_norm, lw.mlp_hc.hc_norm, cfg.rms_norm_eps)),
+            None,
+            rows,
+            c,
+            h,
+            stream,
+        )?;
+
+        // ---- Sub-block 2: Batched MLP HC + Shared Expert + Sparse MoE ----
+        run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, stream)?;
+        if let Some(taps) = tap_layers {
+            if tap_mode == DFlashTapMode::MlpMix {
+                if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
+                    backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
+                }
+            }
+        }
+
+        matmul_multi_rows(
+            backend,
+            &[
+                (&lw.shared_gate_proj, sc.x_mixed, sc.shared_g),
+                (&lw.shared_up_proj, sc.x_mixed, sc.shared_u),
+                (&lw.shared_expert_gate, sc.x_mixed, sc.shared_gate),
+                (&lw.router_w, sc.x_mixed, sc.router_logits),
+            ],
+            rows,
+            stream,
+        )?;
+        backend.silu_mul(
+            sc.shared_g,
+            sc.shared_g,
+            sc.shared_u,
+            rows * cfg.shared_expert_intermediate_size,
+            stream,
+        )?;
+        lw.shared_down_proj
+            .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+        backend.qwen4_router_softmax_topk8(
+            sc.route,
+            sc.router_logits,
+            cfg.num_experts,
+            rows,
+            16,
+            cfg.norm_topk_prob,
+            stream,
+        )?;
+        if watch_this {
+            let mut r0 = [0u32; 16];
+            backend.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(r0.as_mut_ptr() as *mut u8, 64) },
+                sc.route,
+                0,
+                stream,
+            )?;
+            pager.record_layer_route(layer_idx, &r0);
+        }
+
+        let moe_params = MoeDispatchParams {
+            batch_size: rows,
+            hidden_size: h,
+            intermediate_size: cfg.moe_intermediate_size,
+            top_k: cfg.num_experts_per_tok,
+            weight_dtype: DType::NVFP4,
+            expert_stride_bytes: pager.slab_bytes,
+        };
+        if pager.all_resident || rows <= 4 {
+            let temp_mapped = if pager.all_resident {
+                pager.stats.vram_hits += (rows * 8) as u64;
+                Vec::new()
+            } else {
+                let mut r_host = vec![0u32; rows * 16];
+                backend.memcpy_d2h_sync(
+                    unsafe {
+                        std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
+                    },
+                    sc.route,
+                    0,
+                    stream,
+                )?;
+                let mut all_ids = Vec::with_capacity(rows * 8);
+                for r in 0..rows {
+                    all_ids.extend_from_slice(&r_host[r * 16..r * 16 + 8]);
+                }
+                pager.ensure_routed_in_vram(layer_idx, &all_ids, stream)?
+            };
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            backend.qwen4_moe_rows_grouped_256(
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.x_mixed,
+                sc.moe_x16,
+                sc.route,
+                st_gpu,
+                pager.expert_pool,
+                sc.moe_desc,
+                rows,
+                moe_params,
+                stream,
+            )?;
+            backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+            if !temp_mapped.is_empty() {
+                pager.clear_rescues(layer_idx, &temp_mapped, stream)?;
+            }
+        } else {
+            let mut r_host = vec![0u32; rows * 16];
+            backend.memcpy_d2h_sync(
+                unsafe {
+                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
+                },
+                sc.route,
+                0,
+                stream,
+            )?;
+            backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
+            let pool = pager.expert_pool;
+            let stride = pager.slab_bytes;
+            let inter = cfg.moe_intermediate_size;
+            pager.run_prefill_moe_grouped(
+                layer_idx,
+                &r_host,
+                rows,
+                sc.moe_desc,
+                sc.pinned_desc,
+                stream,
+                |n_work, pairs_off| {
+                    let gp = GroupedMoeParams {
+                        rows,
+                        n_work,
+                        hidden_size: h,
+                        intermediate_size: inter,
+                        expert_stride_bytes: stride,
+                        pairs_offset_bytes: pairs_off,
+                        weight_dtype: DType::NVFP4,
+                    };
+                    backend.moe_grouped(
+                        sc.block_out,
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.route,
+                        pool,
+                        sc.moe_desc,
+                        gp,
+                        false,
+                        stream,
+                    )
+                },
+            )?;
+            backend.moe_reduce_rows(sc.block_out, sc.moe_tmp, h, rows, stream)?;
+        }
+
+        let next_norm = if layer_idx + 1 < cfg.num_hidden_layers {
+            let next_lw = &weights.layers[layer_idx + 1];
+            if next_lw.ple.is_some() && ple_ready {
+                None
+            } else {
+                Some((sc.h_norm, next_lw.attn_hc.hc_norm, cfg.rms_norm_eps))
+            }
+        } else {
+            Some((sc.h_norm, weights.final_hc_mixer.hc_norm, cfg.rms_norm_eps))
+        };
+        backend.qwen4_hc_inject(
+            sc.hyper,
+            sc.block_out,
+            sc.hc_inj,
+            next_norm,
+            Some((sc.shared_out, sc.shared_gate)),
+            rows,
+            c,
+            h,
+            stream,
+        )?;
+        h_norm_ready = next_norm.is_some();
+    }
+
+    // ---- Final HC Mixer + Batched LM Head (`[rows, vocab_size]`) ----
+    run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, stream)?;
+    weights
+        .lm_head
+        .matmul_rows(backend, sc.logits, sc.x_mixed, rows, stream)?;
+
+    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+        lanes[lane_idx].pos = pos_list[b] + 1;
+    }
+    if watch_this {
+        pager.commit_watched_route(batch[0].0, pos_list[0], batch[0].1);
+    }
+    Ok(())
+}

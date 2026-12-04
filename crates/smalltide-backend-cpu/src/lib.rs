@@ -1,6 +1,7 @@
 //! Pure-Rust CPU reference backend for kernel numerical verification (Phase 1)
 //! and Inkling-2-Mini logit parity tests (Phase 2).
 
+pub mod exl3;
 pub use smalltide_core::{DType, Result};
 
 /// Exact FP4 E2M1 decode (1 sign, 2 exp bias=1, 1 mantissa).

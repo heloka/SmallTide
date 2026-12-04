@@ -283,6 +283,106 @@ pub fn prepare(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
     }
 }
 
+/// Qwen4-35B-A3B (`Qwen2VLImageProcessorFast`) image preprocessor:
+/// - `patch_size = 16`, `temporal_patch_size = 2`, `merge_size = 2` (`factor = 32`).
+/// - Aspect-preserving `smart_resize` to exact multiples of 32 within `[65536, max_tokens * 1024]` px.
+/// - Cuts into `[rows * cols * 4][1536]` BF16 patches, token-major `(tok_r, tok_c, in_r, in_c)`,
+///   each patch `[C=3, T=2, py=16, px=16]` (frame duplicated across `T=2`), normalized `(x - 127.5) / 127.5`.
+pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
+    const Q4_PATCH: usize = 16;
+    const Q4_MERGE: usize = 2;
+    const Q4_FACTOR: usize = Q4_PATCH * Q4_MERGE; // 32
+    const Q4_PATCH_K: usize = 3 * 2 * Q4_PATCH * Q4_PATCH; // 1536
+    const MIN_PIXELS: usize = 65_536; // 256x256 (preprocessor_config.json shortest_edge)
+
+    let p = decode(bytes)?;
+    if p.w == 0 || p.h == 0 {
+        return Err("an empty image".into());
+    }
+    if p.w.saturating_mul(p.h) > 64_000_000 {
+        return Err(format!("an image of {} x {} pixels is too large", p.w, p.h));
+    }
+    let rgb = if p.channels == 4 {
+        // Composite RGBA onto white background (standard PIL/HF RGB conversion for diagrams & PNGs).
+        let mut out = Vec::with_capacity(p.w * p.h * 3);
+        for px in p.px.chunks_exact(4) {
+            let a = px[3] as u32;
+            for &v in &px[..3] {
+                out.push(((v as u32 * a + 255 * (255 - a) + 127) / 255) as u8);
+            }
+        }
+        out
+    } else {
+        p.px
+    };
+
+    let max_pixels = if max_tokens > 0 {
+        max_tokens.saturating_mul(Q4_FACTOR * Q4_FACTOR).max(Q4_FACTOR * Q4_FACTOR)
+    } else {
+        16_777_216
+    };
+    let min_pixels = MIN_PIXELS.min(max_pixels);
+    let mut nh = ((p.h as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
+    let mut nw = ((p.w as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
+    if nh.saturating_mul(nw) > max_pixels {
+        let beta = ((p.h * p.w) as f64 / max_pixels as f64).sqrt();
+        nh = ((p.h as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
+        nw = ((p.w as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
+    } else if nh.saturating_mul(nw) < min_pixels {
+        let beta = (min_pixels as f64 / (p.h * p.w) as f64).sqrt();
+        nh = ((p.h as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
+        nw = ((p.w as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
+    }
+
+    let resized = if (nw, nh) == (p.w, p.h) {
+        rgb
+    } else {
+        resize(p.w, p.h, &rgb, nw, nh)
+    };
+
+    let rows = nh / Q4_FACTOR;
+    let cols = nw / Q4_FACTOR;
+    let mut lut = [0u16; 256];
+    for (v, o) in lut.iter_mut().enumerate() {
+        *o = norm(v as f32);
+    }
+
+    let n_patches = rows * cols * Q4_MERGE * Q4_MERGE;
+    let mut patches = vec![0u16; n_patches * Q4_PATCH_K];
+    let plane_stride = Q4_PATCH * Q4_PATCH; // 256
+    for tr in 0..rows {
+        for tc in 0..cols {
+            for ir in 0..Q4_MERGE {
+                for ic in 0..Q4_MERGE {
+                    let p_idx = (((tr * cols + tc) * Q4_MERGE + ir) * Q4_MERGE + ic) * Q4_PATCH_K;
+                    let y0 = tr * Q4_FACTOR + ir * Q4_PATCH;
+                    let x0 = tc * Q4_FACTOR + ic * Q4_PATCH;
+                    for py in 0..Q4_PATCH {
+                        let row_off = (y0 + py) * nw + x0;
+                        for px_i in 0..Q4_PATCH {
+                            let base = (row_off + px_i) * 3;
+                            let cell = py * Q4_PATCH + px_i;
+                            for c in 0..3 {
+                                let v = lut[resized[base + c] as usize];
+                                // Layout: [C=3, T=2, py=16, px=16] — duplicate single frame across T=0 and T=1.
+                                patches[p_idx + (c * 2) * plane_stride + cell] = v;
+                                patches[p_idx + (c * 2 + 1) * plane_stride + cell] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dig = digest(rows, cols, &patches);
+    Ok(Prepared {
+        rows,
+        cols,
+        patches,
+        digest: dig,
+    })
+}
+
 /// base64 as Python's b64decode reads it: characters outside the alphabet are skipped, missing
 /// padding is tolerated.
 pub fn b64(s: &str) -> Result<Vec<u8>, String> {

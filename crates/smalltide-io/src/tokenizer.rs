@@ -40,7 +40,16 @@ enum MergeEntry {
 struct HfTokenizerJson {
     #[serde(default)]
     added_tokens: Vec<AddedToken>,
+    #[serde(default)]
+    pre_tokenizer: Option<serde_json::Value>,
     model: BpeModel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PretokenizerStyle {
+    O200k,
+    Cl100k,
+    Qwen,
 }
 
 pub struct BpeTokenizer {
@@ -49,10 +58,13 @@ pub struct BpeTokenizer {
     /// `(left_id, right_id) -> (rank, merged_id)`.
     merges: HashMap<(u32, u32), (u32, u32)>,
     special_tokens: HashMap<String, u32>,
+    /// All added tokens (both `special: true` and `special: false`, e.g. `<think>`, `<tool_call>`).
+    added_tokens: HashMap<String, u32>,
+    pretok_style: PretokenizerStyle,
     byte_to_char: [char; 256],
     /// Token id of each single byte (byte-level alphabet).
     byte_ids: [u32; 256],
-    /// Raw byte sequence of every token (special tokens: their literal text).
+    /// Raw byte sequence of every token (added/special tokens: their literal text).
     id_bytes: Vec<Vec<u8>>,
 }
 
@@ -62,10 +74,14 @@ impl BpeTokenizer {
         let parsed: HfTokenizerJson = serde_json::from_slice(&raw)
             .map_err(|e| SmallTideError::InvalidModel(format!("parse tokenizer.json: {e}")))?;
 
+        let pretok_style = detect_pretokenizer_style(parsed.pre_tokenizer.as_ref());
+
         let mut vocab = parsed.model.vocab;
         let mut special_tokens = HashMap::new();
+        let mut added_tokens = HashMap::new();
         for at in &parsed.added_tokens {
             vocab.insert(at.content.clone(), at.id);
+            added_tokens.insert(at.content.clone(), at.id);
             if at.special {
                 special_tokens.insert(at.content.clone(), at.id);
             }
@@ -104,7 +120,7 @@ impl BpeTokenizer {
         }
         let mut id_bytes = vec![Vec::new(); id_to_token.len()];
         for (id, tok) in id_to_token.iter().enumerate() {
-            if special_tokens.contains_key(tok) {
+            if added_tokens.contains_key(tok) {
                 id_bytes[id] = tok.as_bytes().to_vec();
             } else {
                 let mut v = Vec::with_capacity(tok.len());
@@ -125,6 +141,8 @@ impl BpeTokenizer {
             id_to_token,
             merges,
             special_tokens,
+            added_tokens,
+            pretok_style,
             byte_to_char,
             byte_ids,
             id_bytes,
@@ -158,6 +176,13 @@ impl BpeTokenizer {
         self.encode_with(text, None)
     }
 
+    /// Encodes `text` as pure ordinary BPE text (NEVER matching added/special tokens like `<think>`).
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.encode_plain(text, &mut out);
+        out
+    }
+
     /// `encode` for a prompt whose caller-supplied text carries `guard` characters: a special
     /// token's text with a guard inside it is plain text, and the guards themselves are dropped
     /// before the plain text is tokenized. A web page that quotes `<|end_message|>` then reaches
@@ -177,9 +202,9 @@ impl BpeTokenizer {
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
-            // Check if a special token occurs at the start or ahead
+            // Check if any added/special token occurs at the start or ahead
             let mut next_special: Option<(usize, &str, u32)> = None;
-            for (sp, &id) in &self.special_tokens {
+            for (sp, &id) in &self.added_tokens {
                 if let Some(pos) = rest.find(sp.as_str()) {
                     let better = match next_special {
                         None => true,
@@ -210,7 +235,12 @@ impl BpeTokenizer {
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
         let mut mapped = String::new();
-        for piece in pretokenize(text) {
+        let pieces = match self.pretok_style {
+            PretokenizerStyle::O200k => pretokenize(text),
+            PretokenizerStyle::Cl100k => pretokenize_cl100k(text, false),
+            PretokenizerStyle::Qwen => pretokenize_cl100k(text, true),
+        };
+        for piece in pieces {
             // ignore_merges: a pre-token that is itself a vocabulary entry is one token.
             mapped.clear();
             for &b in piece.as_bytes() {
@@ -448,6 +478,87 @@ impl Chars {
         }
         i + 1
     }
+    fn match_at_cl100k(&self, i: usize, single_digit: bool) -> usize {
+        let n = self.ch.len();
+        // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        let c_end = self.contraction(i);
+        if c_end > i {
+            return c_end;
+        }
+        // Alt 2: [^\r\n\p{L}\p{N}]?\p{L}+
+        if self.prefix_ok(i) && i + 1 < n && is_letter(self.cat[i + 1]) {
+            return self.scan(i + 1, |s, k| is_letter(s.cat[k]));
+        }
+        if is_letter(self.cat[i]) {
+            return self.scan(i, |s, k| is_letter(s.cat[k]));
+        }
+        // Alt 3: \p{N} (Qwen) or \p{N}{1,3} (cl100k)
+        if self.cat[i] == Cat::N {
+            if single_digit {
+                return i + 1;
+            }
+            let j = self.scan(i, |s, k| s.cat[k] == Cat::N);
+            return (i + 3).min(j);
+        }
+        // Alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n]*
+        let start = if self.ch[i] == ' ' && i + 1 < n && self.punct(i + 1) { i + 1 } else { i };
+        if self.punct(start) {
+            let j = self.scan(start, |s, k| s.punct(k));
+            return self.scan(j, |s, k| s.crlf(k));
+        }
+        // Whitespace alternatives
+        if self.ws(i) {
+            let j = self.scan(i, |s, k| s.ws(k));
+            // Alt 5: \s*[\r\n]+
+            if let Some(m) = (i..j).rev().find(|&k| self.crlf(k)) {
+                return m + 1;
+            }
+            // Alt 6: \s+(?!\S)
+            if j == n {
+                return j;
+            }
+            if j - i >= 2 {
+                return j - 1;
+            }
+            // Alt 7: \s+
+            return j;
+        }
+        i + 1
+    }
+}
+
+fn detect_pretokenizer_style(val: Option<&serde_json::Value>) -> PretokenizerStyle {
+    let Some(v) = val else {
+        return PretokenizerStyle::O200k;
+    };
+    let s = v.to_string();
+    if s.contains("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^") {
+        if s.contains("|\\\\p{N}|") || s.contains("|\\p{N}|") {
+            PretokenizerStyle::Qwen
+        } else {
+            PretokenizerStyle::Cl100k
+        }
+    } else {
+        PretokenizerStyle::O200k
+    }
+}
+
+/// Splits plain text (no special tokens) into pre-tokens like cl100k_base (GLM-5) or Qwen (single-digit).
+pub fn pretokenize_cl100k(text: &str, single_digit: bool) -> Vec<&str> {
+    let idx: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let ch: Vec<char> = text.chars().collect();
+    let cat: Vec<Cat> = ch.iter().map(|&c| cat(c)).collect();
+    let cs = Chars { ch, cat };
+    let n = cs.ch.len();
+    let byte_at = |k: usize| if k < n { idx[k] } else { text.len() };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let e = cs.match_at_cl100k(i, single_digit).max(i + 1);
+        out.push(&text[byte_at(i)..byte_at(e)]);
+        i = e;
+    }
+    out
 }
 
 /// Splits plain text (no special tokens) into pre-tokens exactly like the tokenizer.json regex.
@@ -496,4 +607,49 @@ fn build_gpt2_byte_unicode() -> ([char; 256], HashMap<char, u8>) {
         c2b.insert(ch, b as u8);
     }
     (b2c, c2b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glm5_tokenizer_matches_hf_tokenizers_exactly() {
+        let p = Path::new(r"D:\models\GLM-5.3-Flash-EXL3-4bpw\tokenizer.json");
+        if !p.exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_file(p).unwrap();
+        assert_eq!(tok.pretok_style, PretokenizerStyle::Cl100k);
+        let s = "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hello! Don't 123456 こんにちは 你好 fn foo(x: i32) -> i32 { x + 1 }<|assistant|><think>step 1</think><tool_call>bash<arg_key>cmd</arg_key><arg_value>ls -la</arg_value></tool_call><|endoftext|>";
+        let expected: Vec<u32> = vec![
+            154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827, 9703, 0, 4320, 944,
+            220, 108714, 100461, 21, 220, 88277, 101726, 98384, 5168, 15217, 2075, 25, 600, 101175,
+            8, 1464, 600, 101175, 314, 856, 488, 220, 16, 335, 154828, 154841, 9516, 220, 16,
+            154842, 154843, 45937, 154847, 8709, 154848, 154849, 4730, 481, 4260, 154850, 154844,
+            154820,
+        ];
+        let got = tok.encode(s);
+        assert_eq!(got, expected, "GLM-5.3-Flash BPE encode mismatch vs HF tokenizers!");
+        assert_eq!(tok.decode(&got), s, "GLM-5.3-Flash BPE decode roundtrip mismatch!");
+    }
+
+    #[test]
+    fn qwen4_tokenizer_matches_readme_example_exactly() {
+        let p = Path::new(r"D:\models\Qwen4-35B-A3B-NVFP4\tokenizer-compat\tokenizer.json");
+        if !p.exists() {
+            return;
+        }
+        let tok = BpeTokenizer::from_file(p).unwrap();
+        assert_eq!(tok.pretok_style, PretokenizerStyle::Qwen);
+        // Exact example from README-tokenizer.md:
+        let got = tok.encode_ordinary("Write a Python function to merge two sorted linked lists. <think>");
+        let expected: Vec<u32> = vec![
+            7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29,
+        ];
+        assert_eq!(got, expected, "Qwen4 BPE encode mismatch vs README-tokenizer.md!");
+        // Single-digit splitting check: "2026" -> 4 separate digit tokens!
+        let digits = tok.encode_ordinary("2026");
+        assert_eq!(digits.len(), 4, "Qwen4 digits must split individually: got {digits:?}");
+    }
 }

@@ -803,11 +803,16 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vision".into()))
     }
-    /// A Linear's epilogue over `[m][n]`: `+ bias`, GELU when `gelu`, `* gamma`, `+ residual`
-    /// (each optional; bias / gamma bf16 `[n]`). `out` may be `y` or `residual`.
+    /// A Linear's epilogue over `[m][n]`: `+ bias`, GELU when `gelu` (erf), `* gamma`, `+ residual`.
     #[allow(clippy::too_many_arguments)]
-    fn vit_epilogue(&self, _out: DeviceBuf, _y: DeviceBuf, _bias: Option<DeviceBuf>, _gamma: Option<DeviceBuf>,
-        _residual: Option<DeviceBuf>, _m: usize, _n: usize, _gelu: bool, _stream: Stream) -> Result<()> {
+    fn vit_epilogue(&self, out: DeviceBuf, y: DeviceBuf, bias: Option<DeviceBuf>, gamma: Option<DeviceBuf>,
+        residual: Option<DeviceBuf>, m: usize, n: usize, gelu: bool, stream: Stream) -> Result<()> {
+        self.vit_epilogue_mode(out, y, bias, gamma, residual, m, n, if gelu { 1 } else { 0 }, stream)
+    }
+    /// Generalized ViT epilogue (`gelu_mode`: `0 = none`, `1 = gelu_erf`, `2 = gelu_pytorch_tanh`).
+    #[allow(clippy::too_many_arguments)]
+    fn vit_epilogue_mode(&self, _out: DeviceBuf, _y: DeviceBuf, _bias: Option<DeviceBuf>, _gamma: Option<DeviceBuf>,
+        _residual: Option<DeviceBuf>, _m: usize, _n: usize, _gelu_mode: u32, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vision".into()))
     }
     /// LayerNorm over `rows` rows of `n` (weight / bias bf16 `[n]`). `out` may be `x`.
@@ -821,8 +826,18 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vision".into()))
     }
+    /// NeoX half-split 2D RoPE on q and k of `qkv [rows][3][heads][head_dim]`; `cs` / `sn` f32 `[rows][head_dim/2]`.
+    #[allow(clippy::too_many_arguments)]
+    fn vit_rope_neox(&self, _qkv: DeviceBuf, _rows: usize, _heads: usize, _head_dim: usize,
+        _cs: DeviceBuf, _sn: DeviceBuf, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vision".into()))
+    }
     /// Full attention over `rows`: `qkv [rows][3][heads][64]` -> `out [rows][heads][64]`.
     fn vit_attn(&self, _out: DeviceBuf, _qkv: DeviceBuf, _rows: usize, _heads: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vision".into()))
+    }
+    /// Full attention over `rows` for `head_dim = 72`: `qkv [rows][3][heads][72]` -> `out [rows][heads][72]`.
+    fn vit_attn_hd72(&self, _out: DeviceBuf, _qkv: DeviceBuf, _rows: usize, _heads: usize, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vision".into()))
     }
 
@@ -1158,4 +1173,388 @@ pub trait ComputeBackend: Send + Sync {
         cap: usize,
         stream: Stream,
     ) -> Result<()>;
+
+    // ---- Qwen4-35B-A3B (`qwen4_moe`) ops ----
+
+    /// Grouped zero-centered RMSNorm: `out = norm(x) * (1.0 + weight)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_rmsnorm_1plus(
+        &self,
+        _out: DeviceBuf,
+        _x: DeviceBuf,
+        _weight: DeviceBuf,
+        _rows: usize,
+        _groups: usize,
+        _group_size: usize,
+        _weight_per_group: bool,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_rmsnorm_1plus".into()))
+    }
+
+    /// Expands `[rows, H]` -> `[rows, hc_count, H]` by repeating each token embedding.
+    fn qwen4_repeat_hc(
+        &self,
+        _out: DeviceBuf,
+        _emb: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_repeat_hc".into()))
+    }
+
+    /// In-place `x[i] = silu(x[i] * scale)` over `n` floats.
+    fn qwen4_scale_silu(
+        &self,
+        _x: DeviceBuf,
+        _scale: f32,
+        _n: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_scale_silu".into()))
+    }
+
+    /// `out[r, d] = mean_s(sigmoid(w_up[r, s, d]) * h_norm[r, s, d])`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_mix_reduce(
+        &self,
+        _out: DeviceBuf,
+        _w_up: DeviceBuf,
+        _h_norm: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_mix_reduce".into()))
+    }
+
+    /// In-place `hyper[r, s, d] += y_eff[r, d] * (2.0 * sigmoid(inj_raw[r, s] / hc_count))`
+    /// where `y_eff = y + sigmoid(shared_gate) * shared_out` when `shared_add` is `Some`,
+    /// with optional fused next-subblock `rms_norm(1+w)` into `h_norm_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject(
+        &self,
+        _hyper: DeviceBuf,
+        _y: DeviceBuf,
+        _inj_raw: DeviceBuf,
+        _next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_inject".into()))
+    }
+
+    /// Layer-1 PLE gate: `gv[r, s, d] = sigmoid(sqrt(max(|dot(k,q)/sqrt(H)|, 1e-6))*sign) * value[r, d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_ple_gate(
+        &self,
+        _gv_out: DeviceBuf,
+        _key_normed: DeviceBuf,
+        _query_normed: DeviceBuf,
+        _value: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_ple_gate".into()))
+    }
+
+    /// Dilated causal depthwise conv1d (`k=4, d=3`, state `[9, dim]`) + SiLU + `hyper += gv + conv_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_ple_conv_add(
+        &self,
+        _hyper: DeviceBuf,
+        _state: DeviceBuf,
+        _gv: DeviceBuf,
+        _gv_norm: DeviceBuf,
+        _weight: DeviceBuf,
+        _hist: Option<DeviceBuf>,
+        _dim: usize,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_ple_conv_add".into()))
+    }
+
+    /// GDN causal depthwise conv1d (`k=4, d=1`, state `[3, dim]`) + SiLU.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu(
+        &self,
+        _out: DeviceBuf,
+        _state: DeviceBuf,
+        _x: DeviceBuf,
+        _weight: DeviceBuf,
+        _hist: Option<DeviceBuf>,
+        _dim: usize,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_gdn_conv1d_silu".into()))
+    }
+
+    /// GDN scalar-per-head `beta = sigmoid(b)` and `g = -exp(A_log) * softplus(a + dt_bias)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_gate(
+        &self,
+        _beta_out: DeviceBuf,
+        _g_out: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _num_v_heads: usize,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_gdn_gate".into()))
+    }
+
+    /// GDN exact FP32 warp-only delta recurrence (`state [32, 128_v, 128_k]`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_recurrent(
+        &self,
+        _out: DeviceBuf,
+        _state_out: DeviceBuf,
+        _state_in: DeviceBuf,
+        _qkv_conv: DeviceBuf,
+        _beta: DeviceBuf,
+        _g: DeviceBuf,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_gdn_recurrent".into()))
+    }
+
+    /// Per-head standard RMSNorm (1-centered `weight [128]`) * `sigmoid(z)` (or `silu(z)`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_rmsnorm_gated(
+        &self,
+        _out: DeviceBuf,
+        _x: DeviceBuf,
+        _z: DeviceBuf,
+        _weight: DeviceBuf,
+        _num_v_heads: usize,
+        _rows: usize,
+        _eps: f32,
+        _use_silu: bool,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_rmsnorm_gated".into()))
+    }
+
+    /// QSA prep: split Q/gate, q_norm/k_norm (1+w), 64-dim partial NeoX RoPE, paged FP8 KV store.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_table: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _pos_thw: Option<DeviceBuf>,
+        _rope_delta: i32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_prep".into()))
+    }
+
+    /// QSA indexer prep + score + top-512 group select (when `complete_groups > budget_groups`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_indexer(
+        &self,
+        _iq_scratch: DeviceBuf,
+        _scores_scratch: DeviceBuf,
+        _topk_groups_out: DeviceBuf,
+        _ik_comp: DeviceBuf,
+        _ik_tail: DeviceBuf,
+        _index_qk: DeviceBuf,
+        _q_ln_w: DeviceBuf,
+        _k_ln_w: DeviceBuf,
+        _pos0: usize,
+        _rows: usize,
+        _score_stride: usize,
+        _budget_groups: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _pos_thw: Option<DeviceBuf>,
+        _rope_delta: i32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_indexer".into()))
+    }
+
+    /// QSA Split-K / causal sparse GQA (`16Q / 2KV, D=256`) over paged FP8 KV + fused `* sigmoid(gate)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn".into()))
+    }
+
+    /// 256-expert Softmax Top-8 router writing `[rows, row_stride_words]` (`8 ids + 8 weights`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_softmax_topk8(
+        &self,
+        _route: DeviceBuf,
+        _logits: DeviceBuf,
+        _num_experts: usize,
+        _rows: usize,
+        _row_stride_words: usize,
+        _norm_topk_prob: bool,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_router_softmax_topk8".into()))
+    }
+
+    /// 256-expert grouped NVFP4 MoE for `rows <= 64` (decode / verify), reusing WMMA2 / Blackwell native FP4!
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_rows_grouped_256(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _route: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _rows: usize,
+        _params: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_moe_rows_grouped_256".into()))
+    }
+
+    /// `out[r, d] = routed[r, d] + sigmoid(gate_scalar[r]) * shared[r, d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_shared_gate_add(
+        &self,
+        _out: DeviceBuf,
+        _routed: DeviceBuf,
+        _shared: DeviceBuf,
+        _gate_scalar: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_shared_gate_add".into()))
+    }
+
+    /// Optional backend hint: number of warps per split-K tile for small-row (`rows <= 8`) WMMA GEMMs.
+    fn set_small_rows_split_warps(&self, _warps: u32) {}
+
+    /// Optional backend hint: tags subsequent auto-captured CUDA/HIP graph launches by lane/key.
+    fn tag_auto_graph(&self, _stream: Stream, _tag: u64) {}
+
+    /// GPU-side 256-expert prefill MoE grouper (`all_resident == true`, zero D2H route sync!).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_group_prefill_256(
+        &self,
+        _desc: DeviceBuf,
+        _route: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _rows: usize,
+        _item_pairs: usize,
+        _pairs_off_bytes: usize,
+        _max_work: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_moe_group_prefill_256".into()))
+    }
+
+    /// Fused `scale_silu(hc_down / hc_count)` + FP8 `hc.up [hc_count*H, 256]` + `hc_mix_reduce -> x_mixed`
+    /// for `rows <= 16` (eliminates 162 launches/step & 21 MB `hc_up` DRAM traffic!).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_mix_reduce_fp8(
+        &self,
+        _x_mixed: DeviceBuf,
+        _hc_down: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _h_norm: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_up_mix_reduce_fp8".into()))
+    }
+
+    /// High-occupancy 272-block fused `hc.down [n_down, k_cols]` + `hc.inject [n_inj, k_cols]` FP8 (`rows <= 8`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_down_inj_fp8(
+        &self,
+        _y_down: DeviceBuf,
+        _y_inj: DeviceBuf,
+        _x: DeviceBuf,
+        _w_down: DeviceBuf,
+        _sc_down: DeviceBuf,
+        _w_inj: DeviceBuf,
+        _sc_inj: DeviceBuf,
+        _rows: usize,
+        _n_down: usize,
+        _n_inj: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_down_inj_fp8".into()))
+    }
+
+    /// Shared-input multi-projection FP8 GEMM for `rows > 64`: converts `x` -> FP16 ONCE and runs
+    /// staged Tensor Core GEMM for every `(y, w_fp8, row_scales, n_rows)` sharing `x`!
+    fn gemm_fp8_multi_rows(
+        &self,
+        x: DeviceBuf,
+        outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize)], // (y, w_fp8, row_scales, n_rows)
+        rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        for &(y, w, sc, n) in outs {
+            self.gemm_fp8_rows(y, x, w, sc, rows, n, k_cols, stream)?;
+        }
+        Ok(())
+    }
 }

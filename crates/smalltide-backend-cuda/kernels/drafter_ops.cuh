@@ -720,10 +720,11 @@ extern "C" __global__ void smalltide_dflash2_attn_fp8_split(
     uint32_t P, uint32_t lo, uint32_t window, uint32_t ring, uint32_t nh, uint32_t nkv, uint32_t nblk,
     uint32_t num_splits, float scale, uint32_t v_q4, const uint32_t* __restrict__ page_table
 ) {
-    uint32_t kvh = blockIdx.x, sp = blockIdx.y;
+    uint32_t qg = blockIdx.x, sp = blockIdx.y;
     uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     uint32_t r = warp;
-    uint32_t qh0 = kvh * 4u;
+    uint32_t qh0 = qg * 4u;
+    uint32_t kvh = qh0 / (nh / nkv);
     uint32_t kvd = nkv * 128u;
     uint32_t q_pos = P + r;
 
@@ -839,16 +840,17 @@ extern "C" __global__ void smalltide_dflash2_conv_prepare(
     const float* __restrict__ base, uint32_t D, uint32_t group_size
 ) {
     uint32_t r = blockIdx.x;
+    uint32_t r_in_blk = r & 7u;
     uint32_t G = D / group_size;
     const float* c_row = coeff + static_cast<size_t>(r) * 4u * G;
     const float* x_cur = x + static_cast<size_t>(r) * D;
-    const float* x_prev = (r > 0u) ? (x + static_cast<size_t>(r - 1u) * D) : nullptr;
+    const float* x_prev = (r_in_blk > 0u) ? (x + static_cast<size_t>(r - 1u) * D) : nullptr;
     float* o_row = out + static_cast<size_t>(r) * D;
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
         uint32_t g = d / group_size;
         float k0 = base[d] + c_row[g];
         float v = k0 * x_cur[d];
-        if (r > 0u) {
+        if (r_in_blk > 0u) {
             float k1 = base[D + d] + c_row[G + g];
             v = fmaf(k1, x_prev[d], v);
         }
@@ -856,6 +858,7 @@ extern "C" __global__ void smalltide_dflash2_conv_prepare(
     }
 }
 
+// Covers D <= 4 * blockDim.x (D = 4096 at 1024 threads); elements past D are skipped.
 extern "C" __global__ void smalltide_dflash2_conv_finish_add_rmsnorm(
     float* __restrict__ res, float* __restrict__ xn, const float* __restrict__ tmp,
     const float* __restrict__ coeff, const float* __restrict__ base, const float* __restrict__ w,
@@ -863,20 +866,21 @@ extern "C" __global__ void smalltide_dflash2_conv_finish_add_rmsnorm(
 ) {
     __shared__ float red[32];
     uint32_t r = blockIdx.x, t = threadIdx.x;
+    uint32_t r_in_blk = r & 7u;
     uint32_t G = D / group_size;
     const float* c_row = coeff + static_cast<size_t>(r) * 4u * G;
     const float* t_cur = tmp + static_cast<size_t>(r) * D;
-    const float* t_prev = (r > 0u) ? (tmp + static_cast<size_t>(r - 1u) * D) : nullptr;
-    float v[3];
+    const float* t_prev = (r_in_blk > 0u) ? (tmp + static_cast<size_t>(r - 1u) * D) : nullptr;
+    float v[4];
     float sq = 0.0f;
     #pragma unroll
-    for (uint32_t e = 0u; e < 3u; ++e) {
+    for (uint32_t e = 0u; e < 4u; ++e) {
         uint32_t d = t + e * blockDim.x;
         if (d < D) {
             uint32_t g = d / group_size;
             float k0 = base[2u * D + d] + c_row[2u * G + g];
             float cv = k0 * t_cur[d];
-            if (r > 0u) {
+            if (r_in_blk > 0u) {
                 float k1 = base[3u * D + d] + c_row[3u * G + g];
                 cv = fmaf(k1, t_prev[d], cv);
             }
@@ -895,7 +899,7 @@ extern "C" __global__ void smalltide_dflash2_conv_finish_add_rmsnorm(
     __syncthreads();
     float inv = rsqrtf(red[0] / static_cast<float>(D) + eps);
     #pragma unroll
-    for (uint32_t e = 0u; e < 3u; ++e) {
+    for (uint32_t e = 0u; e < 4u; ++e) {
         uint32_t d = t + e * blockDim.x;
         if (d < D) xn[static_cast<size_t>(r) * D + d] = v[e] * inv * w[d];
     }

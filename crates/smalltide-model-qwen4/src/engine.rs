@@ -1,0 +1,1703 @@
+//! High-level Qwen4-35B-A3B Inference Engine (CUDA & ROCm HIP!) with:
+//! - Chunked prefill + TideLM 3-tier Adaptive NVFP4 Expert Loading
+//! - NVMe PLE N-gram store (0 GiB VRAM, tiny hot-row RAM LRU)
+//! - Single-token decode & DFlash2 block-diffusion speculative decoding (exact rollback!)
+//! - Prefix checkpointing for fast multi-turn TTFT
+
+use crate::config::Qwen4Config;
+use crate::dflash2::{Qwen4DFlash2Drafter, QWEN4_DFLASH_BLOCK, QWEN4_DFLASH_TAP_LAYERS};
+use crate::forward::{qwen4_forward_decode_batch, qwen4_forward_rows, DFlashTapMode};
+use crate::kv_pager::Qwen4KvPool;
+use crate::mtp::Qwen4MtpDrafter;
+use crate::packer::pack_qwen4_model;
+use crate::pager::{Qwen4BulkRebalanceReport, Qwen4TidePager, Qwen4TidePagerConfig};
+use crate::ple::PleNgramStore;
+use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
+use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
+use crate::weights::{DensePrecision, Qwen4DenseWeights};
+use smalltide_core::{ComputeBackend, QueueKind, Result, Stream};
+use smalltide_tide::expert_map::ExpertMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct Qwen4EngineConfig {
+    pub model_dir: PathBuf,
+    pub dflash2_dir: Option<PathBuf>,
+    /// Enable Qwen4's built-in 1-layer QSA+MoE MTP drafter (uses `mtp.*` inside `model_dir`).
+    pub enable_mtp: bool,
+    /// Number of speculative tokens drafted per step by MTP (`1..=7`, default `3`).
+    pub mtp_k: usize,
+    pub max_seq: usize,
+    pub lanes: usize,
+    pub prefill_chunk: usize,
+    pub dense_precision: DensePrecision,
+    pub lm_head_precision: DensePrecision,
+    pub ple_ram_cache_mb: usize,
+    pub pager: Qwen4TidePagerConfig,
+}
+
+impl Qwen4EngineConfig {
+    pub fn new(model_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+            dflash2_dir: None,
+            enable_mtp: false,
+            mtp_k: 3,
+            max_seq: 32_768,
+            lanes: 1,
+            prefill_chunk: 256,
+            dense_precision: DensePrecision::Fp8,
+            lm_head_precision: DensePrecision::Fp8,
+            ple_ram_cache_mb: 64,
+            pager: Qwen4TidePagerConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Qwen4SpecStats {
+    pub steps: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub rollback_ms: f64,
+}
+
+impl Qwen4SpecStats {
+    pub fn avg_accept_len(&self) -> f64 {
+        if self.steps == 0 {
+            1.0
+        } else {
+            (self.accepted + self.steps) as f64 / self.steps as f64
+        }
+    }
+}
+
+pub struct Qwen4Engine<B: ComputeBackend> {
+    pub backend: Arc<B>,
+    pub cfg: Qwen4Config,
+    pub weights: Qwen4DenseWeights<B>,
+    pub ple: Option<PleNgramStore>,
+    pub pager: Qwen4TidePager<B>,
+    pub kv_pool: Qwen4KvPool<B>,
+    pub lanes: Vec<Qwen4SeqState<B>>,
+    pub sc: Qwen4Scratch<B>,
+    pub dflash2: Option<Qwen4DFlash2Drafter<B>>,
+    pub mtp: Option<Qwen4MtpDrafter<B>>,
+    pub tap_mode: DFlashTapMode,
+    pub compute_stream: Stream,
+    pub copy_stream: Stream,
+    pub prefill_chunk: usize,
+    pub spec_stats: Qwen4SpecStats,
+    /// Host logits buffer reused across decode/sample calls.
+    logits_host: Vec<f32>,
+    /// Tracks whether `dflash2` context KV is synced up to `lanes[lane].pos`.
+    dflash_ctx_pos: Vec<usize>,
+}
+
+impl<B: ComputeBackend> Qwen4Engine<B> {
+    pub fn load(backend: Arc<B>, ecfg: Qwen4EngineConfig) -> Result<Self> {
+        let cfg = Qwen4Config::from_model_dir(&ecfg.model_dir)?;
+        let compute_stream = backend.create_stream(QueueKind::Compute)?;
+        let copy_stream = backend.create_stream(QueueKind::AsyncCopyH2D)?;
+        let num_lanes = ecfg.lanes.max(1);
+
+        // Auto-pack `experts_nvfp4.stide` if missing (PLE reads safetensors shards zero-copy!).
+        let stide_path = ecfg.model_dir.join("experts_nvfp4.stide");
+        if !stide_path.exists() {
+            let stats = pack_qwen4_model(&ecfg.model_dir, false)?;
+            eprintln!(
+                "[qwen4] Packed {} experts ({:.2} GiB) in {:.1}s",
+                stats.experts_packed,
+                stats.stide_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                stats.elapsed_secs,
+            );
+        }
+
+        // 1. Load dense weights first (so auto-sizing the TideLM expert pool sees exact remaining VRAM!).
+        let weights = Qwen4DenseWeights::load(
+            Arc::clone(&backend),
+            &cfg,
+            &ecfg.model_dir,
+            ecfg.dense_precision,
+            ecfg.lm_head_precision,
+            compute_stream,
+        )?;
+
+        // 2. Open NVMe PLE store (0 GiB VRAM, small RAM cache; zero-copy direct safetensors or ple_ngram.bin).
+        let ple = if !cfg.ple_layer_indices.is_empty() {
+            Some(PleNgramStore::open_auto(&ecfg.model_dir, &cfg, ecfg.ple_ram_cache_mb)?)
+        } else {
+            None
+        };
+
+        // 3. Allocate shared KV pool, multi-lane states, shared scratch (incl. verify buffers), and DFlash2
+        //    BEFORE TideLM expert pool so TideLM's auto-budget fills 100% of remaining VRAM cleanly!
+        let kv_pool = Qwen4KvPool::allocate(
+            Arc::clone(&backend),
+            cfg.num_full_layers(),
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            ecfg.max_seq,
+        )?;
+        let has_dflash = ecfg.dflash2_dir.as_ref().is_some_and(|d| d.exists());
+        let has_mtp = ecfg.enable_mtp && Qwen4MtpDrafter::<B>::has_mtp_weights(&ecfg.model_dir);
+        let mut lanes = Vec::with_capacity(num_lanes);
+        let mut lanes_vram = 0usize;
+        for _ in 0..num_lanes {
+            let st = Qwen4SeqState::allocate(Arc::clone(&backend), &cfg, ecfg.max_seq)?;
+            lanes_vram += st.vram_bytes;
+            lanes.push(st);
+        }
+        let sc = Qwen4Scratch::allocate(
+            Arc::clone(&backend),
+            &cfg,
+            ecfg.prefill_chunk.max(16),
+            ecfg.max_seq,
+            has_dflash || has_mtp,
+        )?;
+
+        let dflash2 = match &ecfg.dflash2_dir {
+            Some(dir) if dir.exists() => Some(Qwen4DFlash2Drafter::load(
+                Arc::clone(&backend),
+                dir,
+                &weights,
+                cfg.vocab_size,
+                ecfg.prefill_chunk.max(16),
+                num_lanes,
+                compute_stream,
+            )?),
+            _ => None,
+        };
+        let mtp = if has_mtp {
+            Some(Qwen4MtpDrafter::load(
+                Arc::clone(&backend),
+                &cfg,
+                &ecfg.model_dir,
+                num_lanes,
+                ecfg.max_seq,
+                ecfg.prefill_chunk.max(16),
+                ecfg.dense_precision,
+                ecfg.mtp_k,
+                compute_stream,
+            )?)
+        } else {
+            None
+        };
+
+        eprintln!(
+            "[qwen4] Runtime VRAM: kv_pool={:.2} GiB ({} tok shared), {} lane(s)={:.2} GiB, scratch={:.2} GiB",
+            kv_pool.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            kv_pool.total_pages * crate::kv_pager::QWEN4_KV_PAGE_POS,
+            num_lanes,
+            lanes_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            sc.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+
+        // 4. Initialize 3-Tier TideLM NVFP4 Expert Pager!
+        let pager = Qwen4TidePager::initialize(
+            Arc::clone(&backend),
+            &cfg,
+            &stide_path,
+            &ecfg.pager,
+            copy_stream,
+        )?;
+
+        let mut engine = Self {
+            backend,
+            cfg,
+            weights,
+            ple,
+            pager,
+            kv_pool,
+            lanes,
+            sc,
+            dflash2,
+            mtp,
+            tap_mode: DFlashTapMode::from_env(),
+            compute_stream,
+            copy_stream,
+            prefill_chunk: ecfg.prefill_chunk.max(16),
+            spec_stats: Qwen4SpecStats::default(),
+            logits_host: vec![0.0f32; 0],
+            dflash_ctx_pos: vec![0usize; num_lanes],
+        };
+        engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
+        for l in 0..num_lanes {
+            engine.reset_lane(l)?;
+        }
+        Ok(engine)
+    }
+
+    pub fn num_lanes(&self) -> usize {
+        self.lanes.len()
+    }
+
+    pub fn max_seq(&self) -> usize {
+        self.lanes.first().map_or(0, |l| l.max_seq)
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.reset_lane(0)
+    }
+
+    pub fn reset_lane(&mut self, lane: usize) -> Result<()> {
+        self.lanes[lane].reset(&self.cfg, &mut self.kv_pool, self.compute_stream)?;
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.reset_lane(&self.cfg, lane, self.compute_stream)?;
+        }
+        self.backend.sync_stream(self.compute_stream)?;
+        self.dflash_ctx_pos[lane] = 0;
+        Ok(())
+    }
+
+    pub fn pos(&self) -> usize {
+        self.lanes[0].pos
+    }
+
+    pub fn lane_pos(&self, lane: usize) -> usize {
+        self.lanes[lane].pos
+    }
+
+    /// Runs the RAM/file-offloaded vision tower on the engine's compute stream (0 VRAM at rest;
+    /// frees all transient device/pinned buffers before returning).
+    pub fn vision_encode(
+        &self,
+        tower: &Qwen4VisionTower,
+        patches: &[u16],
+        rows: usize,
+        cols: usize,
+    ) -> Result<(Vec<f32>, Qwen4VisionEncodeStats)> {
+        self.backend.sync_stream(self.compute_stream)?;
+        tower.encode(&*self.backend, self.compute_stream, patches, rows, cols)
+    }
+
+    /// Installs temporary prefill image embeddings and sorted M-RoPE image spans for `lane`.
+    pub fn set_lane_images(
+        &mut self,
+        lane: usize,
+        image_rows: Vec<(usize, Vec<f32>)>,
+        image_spans: Vec<Qwen4ImageSpan>,
+    ) {
+        self.lanes[lane].image_rows = image_rows;
+        self.lanes[lane].image_spans = image_spans;
+    }
+
+    /// Clears temporary prefill image embedding buffers on `lane` once prefill finishes
+    /// (retains `rope_delta` for subsequent decode steps!).
+    pub fn clear_lane_image_rows(&mut self, lane: usize) {
+        self.lanes[lane].image_rows.clear();
+        self.lanes[lane].image_spans.clear();
+    }
+
+    /// Captures a recurrent+PLE+QSA-tail+DFlash2 prefix checkpoint for `lane` into Host RAM (`~69 MiB`).
+    pub fn capture_checkpoint_lane(
+        &self,
+        lane: usize,
+        tokens: Vec<u32>,
+        logits: Option<Vec<f32>>,
+    ) -> Result<Qwen4PrefixCheckpoint> {
+        let df_snap = match &self.dflash2 {
+            Some(df) => Some(df.capture_kv_lane(lane, self.sc.pinned_in, self.compute_stream)?),
+            None => None,
+        };
+        self.lanes[lane].capture_checkpoint(
+            tokens,
+            df_snap,
+            logits,
+            self.sc.pinned_in,
+            self.compute_stream,
+        )
+    }
+
+    /// Restores a prefix checkpoint onto `lane` (rewinds `pos` & frees excess KV pages).
+    pub fn restore_checkpoint_lane(
+        &mut self,
+        lane: usize,
+        cp: &Qwen4PrefixCheckpoint,
+    ) -> Result<()> {
+        self.lanes[lane].restore_checkpoint(
+            cp,
+            &mut self.kv_pool,
+            self.sc.pinned_in,
+            self.compute_stream,
+        )?;
+        if let (Some(ref df), Some(ref df_snap)) = (&self.dflash2, &cp.dflash_kv) {
+            df.restore_kv_lane(lane, df_snap, self.sc.pinned_in, self.compute_stream)?;
+        }
+        self.dflash_ctx_pos[lane] = cp.pos;
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.invalidate_lane(lane);
+        }
+        Ok(())
+    }
+
+    /// Captures `lane`'s active paged FP8 KV cache + QSA compressed indexer keys to Host RAM (`~11 KiB/tok`).
+    pub fn capture_kv_snapshot_lane(&self, lane: usize) -> Result<Qwen4KvSnapshot> {
+        self.lanes[lane].capture_kv_snapshot(
+            &self.cfg,
+            &self.kv_pool,
+            self.sc.pinned_in,
+            self.compute_stream,
+        )
+    }
+
+    /// Restores a host-RAM KV snapshot onto `lane` (allocates fresh pages in the shared KV pool).
+    pub fn restore_kv_snapshot_lane(
+        &mut self,
+        lane: usize,
+        snap: &Qwen4KvSnapshot,
+    ) -> Result<()> {
+        self.lanes[lane].restore_kv_snapshot(
+            snap,
+            &mut self.kv_pool,
+            self.sc.pinned_in,
+            self.compute_stream,
+        )
+    }
+
+    /// Runs a single prefill chunk (`<= self.prefill_chunk` tokens) on `lane`.
+    /// When `need_logits == true`, reads back the final token's `[vocab_size]` logits into `logits_host`.
+    pub fn prefill_chunk_lane(
+        &mut self,
+        lane: usize,
+        chunk_tokens: &[u32],
+        need_logits: bool,
+    ) -> Result<Option<&[f32]>> {
+        if chunk_tokens.is_empty() {
+            return Ok(if need_logits { Some(&self.logits_host) } else { None });
+        }
+        let pos0 = self.lanes[lane].pos;
+        let tap_layers = if self.dflash2.is_some() {
+            Some(&QWEN4_DFLASH_TAP_LAYERS)
+        } else {
+            None
+        };
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            chunk_tokens,
+            if need_logits { 1 } else { 0 },
+            tap_layers,
+            self.tap_mode,
+            false,
+            self.compute_stream,
+        )?;
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit_context_lane(
+                lane,
+                &self.sc.dflash_taps,
+                pos0,
+                chunk_tokens.len(),
+                self.compute_stream,
+            )?;
+            self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.on_target_chunk(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                chunk_tokens,
+                self.lanes[lane].pos,
+                self.compute_stream,
+            )?;
+        }
+        if need_logits {
+            let nbytes = self.cfg.vocab_size * 4;
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(self.logits_host.as_mut_ptr() as *mut u8, nbytes)
+            };
+            self.backend
+                .memcpy_d2h_sync(dst, self.sc.logits, 0, self.compute_stream)?;
+            Ok(Some(&self.logits_host))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Prefills `tokens` in chunks on lane `0` and returns a slice of the final token's `[vocab_size]` logits.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.prefill_lane(0, tokens)
+    }
+
+    /// Prefills `tokens` in chunks on `lane` and returns a slice of the final token's `[vocab_size]` logits.
+    pub fn prefill_lane(&mut self, lane: usize, tokens: &[u32]) -> Result<&[f32]> {
+        if tokens.is_empty() {
+            return Ok(&self.logits_host);
+        }
+        let n = tokens.len();
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(self.prefill_chunk);
+            let is_last = off + take == n;
+            let _ = self.prefill_chunk_lane(lane, &tokens[off..off + take], is_last)?;
+            off += take;
+        }
+        Ok(&self.logits_host)
+    }
+
+    /// Single-token autoregressive decode step on lane `0`.
+    pub fn decode_step(&mut self, token: u32) -> Result<&[f32]> {
+        self.decode_step_lane(0, token)
+    }
+
+    /// Single-token autoregressive decode step on `lane`. Returns `[vocab_size]` logits for `token`.
+    pub fn decode_step_lane(&mut self, lane: usize, token: u32) -> Result<&[f32]> {
+        let pos0 = self.lanes[lane].pos;
+        let tap_layers = if self.dflash2.is_some() {
+            Some(&QWEN4_DFLASH_TAP_LAYERS)
+        } else {
+            None
+        };
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &[token],
+            1,
+            tap_layers,
+            self.tap_mode,
+            false,
+            self.compute_stream,
+        )?;
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, 1, self.compute_stream)?;
+            self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.on_target_chunk(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                &[token],
+                self.lanes[lane].pos,
+                self.compute_stream,
+            )?;
+        }
+        let nbytes = self.cfg.vocab_size * 4;
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.logits_host.as_mut_ptr() as *mut u8, nbytes)
+        };
+        self.backend
+            .memcpy_d2h_sync(dst, self.sc.logits, 0, self.compute_stream)?;
+        Ok(&self.logits_host)
+    }
+
+    /// Fast GPU-side greedy argmax decode step on lane `0`.
+    pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32> {
+        self.decode_step_greedy_lane(0, token)
+    }
+
+    /// Fast GPU-side greedy argmax decode step on `lane` (reads back ONLY 4 bytes!).
+    pub fn decode_step_greedy_lane(&mut self, lane: usize, token: u32) -> Result<u32> {
+        let pos0 = self.lanes[lane].pos;
+        let tap_layers = if self.dflash2.is_some() {
+            Some(&QWEN4_DFLASH_TAP_LAYERS)
+        } else {
+            None
+        };
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &[token],
+            1,
+            tap_layers,
+            self.tap_mode,
+            false,
+            self.compute_stream,
+        )?;
+        self.pager.commit_watched_route(lane, pos0, token);
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, 1, self.compute_stream)?;
+            self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.on_target_chunk(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                &[token],
+                self.lanes[lane].pos,
+                self.compute_stream,
+            )?;
+        }
+        self.backend.argmax_rows_fast(
+            self.sc.argmax_ids,
+            self.sc.argmax_scratch,
+            self.sc.logits,
+            1,
+            self.cfg.vocab_size,
+            self.compute_stream,
+        )?;
+        let mut out_id = [0u8; 4];
+        self.backend
+            .memcpy_d2h_sync(&mut out_id, self.sc.argmax_ids, 0, self.compute_stream)?;
+        Ok(u32::from_le_bytes(out_id))
+    }
+
+    /// DFlash2 block-diffusion speculative step (greedy lossless verification) on lane `0`.
+    pub fn speculative_step_greedy(&mut self, anchor: u32) -> Result<Vec<u32>> {
+        self.speculative_step_greedy_lane(0, anchor)
+    }
+
+    /// Speculative greedy step on `lane` (uses native MTP if active & synced, else DFlash2).
+    pub fn speculative_step_greedy_lane(&mut self, lane: usize, anchor: u32) -> Result<Vec<u32>> {
+        let pos0 = self.lanes[lane].pos;
+        if let Some(n_draft) = self
+            .mtp
+            .as_ref()
+            .filter(|m| m.is_lane_synced(lane, pos0) && pos0 + m.draft_k + 1 < self.lanes[lane].max_seq)
+            .map(|m| m.draft_k)
+        {
+            if self.sc.verify.is_some() {
+                return self.speculative_step_mtp_greedy_lane(lane, anchor, n_draft);
+            }
+        }
+        if self.dflash2.is_none()
+            || self.sc.verify.is_none()
+            || self.lanes[lane].pos + QWEN4_DFLASH_BLOCK >= self.lanes[lane].max_seq
+        {
+            let next = self.decode_step_greedy_lane(lane, anchor)?;
+            return Ok(vec![next]);
+        }
+
+        let pos0 = self.lanes[lane].pos;
+        let n_draft = QWEN4_DFLASH_BLOCK - 1;
+        let t_draft = std::time::Instant::now();
+        let drafts = self.dflash2.as_mut().unwrap().draft_tokens_lane(
+            lane,
+            &self.weights,
+            anchor,
+            pos0,
+            n_draft,
+            self.compute_stream,
+        )?;
+        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ver = std::time::Instant::now();
+        let mut block = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        block.push(anchor);
+        block.extend_from_slice(&drafts);
+
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &block,
+            QWEN4_DFLASH_BLOCK,
+            Some(&QWEN4_DFLASH_TAP_LAYERS),
+            self.tap_mode,
+            true,
+            self.compute_stream,
+        )?;
+        self.pager.commit_watched_route(lane, pos0, anchor);
+
+        self.backend.argmax_rows_fast(
+            self.sc.argmax_ids,
+            self.sc.argmax_scratch,
+            self.sc.logits,
+            QWEN4_DFLASH_BLOCK,
+            self.cfg.vocab_size,
+            self.compute_stream,
+        )?;
+        let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
+        self.backend
+            .memcpy_d2h_sync(&mut raw_ids, self.sc.argmax_ids, 0, self.compute_stream)?;
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+        let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
+        for i in 0..QWEN4_DFLASH_BLOCK {
+            target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        for i in 0..n_draft {
+            let pred = target_preds[i];
+            emitted.push(pred);
+            if pred == drafts[i] {
+                accepted_drafts += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted_drafts == n_draft {
+            emitted.push(target_preds[n_draft]);
+        }
+
+        let keep = 1 + accepted_drafts;
+        self.spec_stats.steps += 1;
+        self.spec_stats.drafted += n_draft as u64;
+        self.spec_stats.accepted += accepted_drafts as u64;
+
+        let t_rb = std::time::Instant::now();
+        self.finalize_speculative_rollback_lane(lane, pos0, &block, keep)?;
+        self.spec_stats.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        Ok(emitted)
+    }
+
+    /// Lossless DFlash2 speculative step on lane `0` supporting any `(temperature, top_p, top_k)`.
+    pub fn speculative_step_sampled(
+        &mut self,
+        anchor: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+    ) -> Result<Vec<u32>> {
+        self.speculative_step_sampled_lane(0, anchor, temperature, top_p, top_k, rng_state)
+    }
+
+    /// Lossless speculative step on `lane` supporting any `(temperature, top_p, top_k)` (native MTP or DFlash2).
+    pub fn speculative_step_sampled_lane(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+    ) -> Result<Vec<u32>> {
+        if temperature <= 1e-4 {
+            return self.speculative_step_greedy_lane(lane, anchor);
+        }
+        let pos0 = self.lanes[lane].pos;
+        if let Some(n_draft) = self
+            .mtp
+            .as_ref()
+            .filter(|m| m.is_lane_synced(lane, pos0) && pos0 + m.draft_k + 1 < self.lanes[lane].max_seq)
+            .map(|m| m.draft_k)
+        {
+            if self.sc.verify.is_some() {
+                return self.speculative_step_mtp_sampled_lane(
+                    lane,
+                    anchor,
+                    n_draft,
+                    temperature,
+                    top_p,
+                    top_k,
+                    rng_state,
+                );
+            }
+        }
+        if self.dflash2.is_none()
+            || self.sc.verify.is_none()
+            || self.lanes[lane].pos + QWEN4_DFLASH_BLOCK >= self.lanes[lane].max_seq
+        {
+            let lg = self.decode_step_lane(lane, anchor)?;
+            let next = sample_from_logits(lg, temperature, top_p, top_k, rng_state);
+            return Ok(vec![next]);
+        }
+
+        let pos0 = self.lanes[lane].pos;
+        let n_draft = QWEN4_DFLASH_BLOCK - 1;
+        let t_draft = std::time::Instant::now();
+        let (drafts, q_dists) = self.dflash2.as_mut().unwrap().draft_tokens_sampled_lane(
+            lane,
+            &self.weights,
+            anchor,
+            pos0,
+            n_draft,
+            temperature,
+            top_p,
+            top_k,
+            rng_state,
+            self.compute_stream,
+        )?;
+        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ver = std::time::Instant::now();
+        let mut block = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        block.push(anchor);
+        block.extend_from_slice(&drafts);
+
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &block,
+            QWEN4_DFLASH_BLOCK,
+            Some(&QWEN4_DFLASH_TAP_LAYERS),
+            self.tap_mode,
+            true,
+            self.compute_stream,
+        )?;
+        self.pager.commit_watched_route(lane, pos0, anchor);
+
+        // GPU `logits_filter_rows`: extracts only logits within `20 * T` of row_max (~16.5 KiB D2H
+        // instead of 8 MiB D2H + 2M-float CPU softmax scan -> cuts verify_ms by ~3.5 ms/step!).
+        const FILTER_CAP: usize = 256;
+        const M: usize = QWEN4_DFLASH_BLOCK;
+        let vocab = self.cfg.vocab_size;
+        let fbuf = self.sc.logits_filter_buf;
+        let row_max = fbuf.slice(0, M * 4);
+        let scratch = fbuf.slice(M * 4, M * 32 * 4);
+        let d2h_base = (M + M * 32) * 4;
+        let counts = fbuf.slice(d2h_base, M * 4);
+        let out_idx = fbuf.slice(d2h_base + M * 4, M * FILTER_CAP * 4);
+        let out_val = fbuf.slice(d2h_base + M * 4 + M * FILTER_CAP * 4, M * FILTER_CAP * 4);
+        let margin = 20.0 * temperature;
+        self.backend.logits_filter_rows(
+            out_idx,
+            out_val,
+            counts,
+            row_max,
+            scratch,
+            self.sc.logits,
+            M,
+            vocab,
+            margin,
+            FILTER_CAP,
+            self.compute_stream,
+        )?;
+        let d2h_bytes = (M + 2 * M * FILTER_CAP) * 4;
+        let mut raw_filter = [0u8; (M + 2 * M * FILTER_CAP) * 4];
+        self.backend.memcpy_d2h_sync(
+            &mut raw_filter,
+            fbuf.slice(d2h_base, d2h_bytes),
+            0,
+            self.compute_stream,
+        )?;
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+        let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
+        let idx_base = M;
+        let val_base = M + M * FILTER_CAP;
+        let inv_t = 1.0 / temperature;
+
+        let row_probs = |r: usize| -> Result<Vec<(u32, f32)>> {
+            let cnt = word(r) as usize;
+            if cnt > 0 && cnt <= FILTER_CAP {
+                let mut cands = Vec::with_capacity(cnt);
+                for j in 0..cnt {
+                    let id = word(idx_base + r * FILTER_CAP + j);
+                    let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
+                    cands.push((id, v * inv_t));
+                }
+                Ok(finalize_scaled_probs(cands, top_p, top_k))
+            } else {
+                // Rare overflow (>256 tokens within 20*T): read just this single row.
+                let mut row = vec![0.0f32; vocab];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(row.as_mut_ptr() as *mut u8, vocab * 4)
+                };
+                self.backend.memcpy_d2h_sync(
+                    bytes,
+                    self.sc.logits.slice(r * vocab * 4, vocab * 4),
+                    0,
+                    self.compute_stream,
+                )?;
+                Ok(truncated_target_probs(&row, temperature, top_p, top_k))
+            }
+        };
+
+        // Exact lossless Leviathan speculative rejection sampling: accept `d` with prob `min(1, p(d)/q(d))`,
+        // otherwise sample from normalized residual `(p(x) - q(x))_+`.
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
+        for i in 0..n_draft {
+            let mut probs = row_probs(i)?;
+            let d_tok = drafts[i];
+            let p_d = probs
+                .iter()
+                .find(|&&(id, _)| id == d_tok)
+                .map(|&(_, p)| p)
+                .unwrap_or(0.0);
+            let q_vec = &q_dists[i];
+            let q_d = q_vec
+                .iter()
+                .find(|&&(id, _)| id == d_tok)
+                .map(|&(_, q)| q)
+                .unwrap_or(1.0);
+            if next_uniform_f32(rng_state) * q_d < p_d {
+                emitted.push(d_tok);
+                accepted_drafts += 1;
+            } else {
+                let mut res_sum = 0.0f32;
+                for (id, p) in &mut probs {
+                    let q_i = q_vec
+                        .iter()
+                        .find(|&&(qid, _)| qid == *id)
+                        .map(|&(_, q)| q)
+                        .unwrap_or(0.0);
+                    *p = (*p - q_i).max(0.0);
+                    res_sum += *p;
+                }
+                let picked = if res_sum > 1e-12 {
+                    let target = next_uniform_f32(rng_state) * res_sum;
+                    let mut acc = 0.0f32;
+                    let mut out_id = probs[0].0;
+                    for &(id, p) in &probs {
+                        if p <= 0.0 {
+                            continue;
+                        }
+                        acc += p;
+                        out_id = id;
+                        if acc >= target {
+                            break;
+                        }
+                    }
+                    out_id
+                } else {
+                    let fb = row_probs(i)?;
+                    sample_from_probs(&fb, rng_state)
+                };
+                emitted.push(picked);
+                break;
+            }
+        }
+        if accepted_drafts == n_draft {
+            let bonus_probs = row_probs(n_draft)?;
+            emitted.push(sample_from_probs(&bonus_probs, rng_state));
+        }
+
+        let keep = 1 + accepted_drafts;
+        self.spec_stats.steps += 1;
+        self.spec_stats.drafted += n_draft as u64;
+        self.spec_stats.accepted += accepted_drafts as u64;
+
+        let t_rb = std::time::Instant::now();
+        self.finalize_speculative_rollback_lane(lane, pos0, &block, keep)?;
+        self.spec_stats.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        Ok(emitted)
+    }
+
+    /// Enables or disables live route capture for `GET /v1/expert-map` (0 overhead when `false`).
+    pub fn set_watch_routes(&mut self, watch: bool) {
+        self.pager.watch_routes = watch;
+    }
+
+    /// Returns a host-only `ExpertMap` snapshot for `GET /v1/expert-map`.
+    pub fn expert_map(&self, busy: bool, since: u64, events_since: u64) -> ExpertMap {
+        let mut extra = Vec::new();
+        if self.spec_stats.steps > 0 {
+            extra.push(("spec_tok_per_step", (self.spec_stats.avg_accept_len() * 100.0).round() / 100.0));
+        }
+        self.pager.snapshot_expert_map(busy, since, events_since, extra)
+    }
+
+    /// True hardware-batched multi-lane decode step (`1 <= reqs.len() <= 8`).
+    ///
+    /// Runs ONE shared GPU forward pass for all active lanes (reading dense + MoE + `lm_head`
+    /// weights ONCE across all lanes!), commits each lane's DFlash2 tap slice so DFlash2 stays
+    /// synced if concurrency drops back to 1, and samples each lane's next token using GPU
+    /// `argmax_rows_fast` / `logits_filter_rows` (`~16 KiB` D2H) or penalized host sampling when
+    /// `repetition_penalty != 1.0`.
+    pub fn decode_step_batch(&mut self, reqs: &mut [BatchDecodeReq<'_>]) -> Result<Vec<u32>> {
+        let n = reqs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        assert!(n <= 8, "decode_step_batch supports up to 8 lanes per batch");
+
+        let mut batch = [(0usize, 0u32); 8];
+        let mut pos0 = [0usize; 8];
+        for (i, r) in reqs.iter().enumerate() {
+            batch[i] = (r.lane, r.token);
+            pos0[i] = self.lanes[r.lane].pos;
+        }
+        let tap_layers = if self.dflash2.is_some() {
+            Some(&QWEN4_DFLASH_TAP_LAYERS)
+        } else {
+            None
+        };
+
+        qwen4_forward_decode_batch(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes,
+            &self.sc,
+            &batch[..n],
+            tap_layers,
+            self.tap_mode,
+            self.compute_stream,
+        )?;
+
+        // Keep DFlash2 context KV 100% in sync for every lane so dropping back to c=1 resumes
+        // speculative decoding immediately with zero stall!
+        if let Some(ref mut df) = self.dflash2 {
+            let row_bytes = self.cfg.hidden_size * 4;
+            for (i, r) in reqs.iter().enumerate() {
+                let lane_taps = [
+                    self.sc.dflash_taps[0].slice(i * row_bytes, row_bytes),
+                    self.sc.dflash_taps[1].slice(i * row_bytes, row_bytes),
+                    self.sc.dflash_taps[2].slice(i * row_bytes, row_bytes),
+                    self.sc.dflash_taps[3].slice(i * row_bytes, row_bytes),
+                    self.sc.dflash_taps[4].slice(i * row_bytes, row_bytes),
+                ];
+                df.commit_context_lane(r.lane, &lane_taps, pos0[i], 1, self.compute_stream)?;
+                self.dflash_ctx_pos[r.lane] = self.lanes[r.lane].pos;
+            }
+        }
+
+        if let Some(ref mut mtp) = self.mtp {
+            for r in reqs.iter() {
+                mtp.invalidate_lane(r.lane);
+            }
+        }
+        let vocab = self.cfg.vocab_size;
+        let all_greedy_unpen = reqs
+            .iter()
+            .all(|r| r.temperature <= 1e-4 && (r.repetition_penalty - 1.0).abs() <= 1e-4);
+        if all_greedy_unpen {
+            self.backend.argmax_rows_fast(
+                self.sc.argmax_ids,
+                self.sc.argmax_scratch,
+                self.sc.logits,
+                n,
+                vocab,
+                self.compute_stream,
+            )?;
+            let mut raw = [0u8; 8 * 4];
+            self.backend.memcpy_d2h_sync(
+                &mut raw[..n * 4],
+                self.sc.argmax_ids.slice(0, n * 4),
+                0,
+                self.compute_stream,
+            )?;
+            return Ok((0..n)
+                .map(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()))
+                .collect());
+        }
+
+        // Fast GPU `logits_filter_rows` for all unpenalized rows (single ~16 KiB D2H!).
+        const FILTER_CAP: usize = 256;
+        let mut max_temp = 0.0f32;
+        let mut any_fast_sampled = false;
+        for r in reqs.iter() {
+            if (r.repetition_penalty - 1.0).abs() <= 1e-4 {
+                any_fast_sampled = true;
+                if r.temperature > max_temp {
+                    max_temp = r.temperature;
+                }
+            }
+        }
+        let mut raw_filter = vec![0u8; (n + 2 * n * FILTER_CAP) * 4];
+        if any_fast_sampled {
+            let fbuf = self.sc.logits_filter_buf;
+            let row_max = fbuf.slice(0, n * 4);
+            let scratch = fbuf.slice(n * 4, n * 32 * 4);
+            let d2h_base = (n + n * 32) * 4;
+            let counts = fbuf.slice(d2h_base, n * 4);
+            let out_idx = fbuf.slice(d2h_base + n * 4, n * FILTER_CAP * 4);
+            let out_val = fbuf.slice(d2h_base + n * 4 + n * FILTER_CAP * 4, n * FILTER_CAP * 4);
+            let margin = (20.0 * max_temp.max(0.05)).max(1.0);
+            self.backend.logits_filter_rows(
+                out_idx,
+                out_val,
+                counts,
+                row_max,
+                scratch,
+                self.sc.logits,
+                n,
+                vocab,
+                margin,
+                FILTER_CAP,
+                self.compute_stream,
+            )?;
+            let d2h_bytes = raw_filter.len();
+            self.backend.memcpy_d2h_sync(
+                &mut raw_filter,
+                fbuf.slice(d2h_base, d2h_bytes),
+                0,
+                self.compute_stream,
+            )?;
+        }
+
+        let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
+        let idx_base = n;
+        let val_base = n + n * FILTER_CAP;
+        let mut out = Vec::with_capacity(n);
+
+        for (i, r) in reqs.iter_mut().enumerate() {
+            let has_rep = (r.repetition_penalty - 1.0).abs() > 1e-4 && !r.recent_tokens.is_empty();
+            if !has_rep {
+                let cnt = word(i) as usize;
+                if cnt > 0 && cnt <= FILTER_CAP {
+                    if r.temperature <= 1e-4 {
+                        // Max entry from filtered candidates (all within margin of max).
+                        let mut best_id = word(idx_base + i * FILTER_CAP);
+                        let mut best_v = f32::from_bits(word(val_base + i * FILTER_CAP));
+                        for j in 1..cnt {
+                            let v = f32::from_bits(word(val_base + i * FILTER_CAP + j));
+                            if v > best_v {
+                                best_v = v;
+                                best_id = word(idx_base + i * FILTER_CAP + j);
+                            }
+                        }
+                        out.push(best_id);
+                        continue;
+                    }
+                    let inv_t = 1.0 / r.temperature;
+                    let mut cands = Vec::with_capacity(cnt);
+                    for j in 0..cnt {
+                        let id = word(idx_base + i * FILTER_CAP + j);
+                        let v = f32::from_bits(word(val_base + i * FILTER_CAP + j));
+                        cands.push((id, v * inv_t));
+                    }
+                    let probs = finalize_scaled_probs(cands, r.top_p, r.top_k);
+                    out.push(sample_from_probs(&probs, &mut r.rng_state));
+                    continue;
+                }
+            }
+            // Fallback for repetition_penalty != 1.0 or rare >256 filter overflow: copy just this row.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(self.logits_host.as_mut_ptr() as *mut u8, vocab * 4)
+            };
+            self.backend.memcpy_d2h_sync(
+                bytes,
+                self.sc.logits.slice(i * vocab * 4, vocab * 4),
+                0,
+                self.compute_stream,
+            )?;
+            let tok = sample_from_logits_penalized(
+                &self.logits_host,
+                r.temperature,
+                r.top_p,
+                r.top_k,
+                r.repetition_penalty,
+                r.recent_tokens,
+                &mut r.rng_state,
+            );
+            out.push(tok);
+        }
+        Ok(out)
+    }
+
+    fn speculative_step_mtp_greedy_lane(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        n_draft: usize,
+    ) -> Result<Vec<u32>> {
+        let pos0 = self.lanes[lane].pos;
+        let m = n_draft + 1;
+        let hc_h = self.cfg.hc_hidden_size();
+
+        let t_draft = std::time::Instant::now();
+        let drafts = self.mtp.as_mut().unwrap().draft_greedy_lane(
+            &self.cfg,
+            &self.weights,
+            &self.sc,
+            lane,
+            anchor,
+            n_draft,
+            self.compute_stream,
+        )?;
+        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ver = std::time::Instant::now();
+        let mut block = Vec::with_capacity(m);
+        block.push(anchor);
+        block.extend_from_slice(&drafts);
+
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &block,
+            m,
+            None,
+            self.tap_mode,
+            true,
+            self.compute_stream,
+        )?;
+        self.pager.commit_watched_route(lane, pos0, anchor);
+        // Save post-layer-39 widened hidden states `sc.hyper[0..m]` -> `mtp.verify_widened`
+        let vw = self.mtp.as_ref().unwrap().verify_widened;
+        self.backend
+            .vec_copy(vw, self.sc.hyper, m * hc_h, self.compute_stream)?;
+
+        self.backend.argmax_rows_fast(
+            self.sc.argmax_ids,
+            self.sc.argmax_scratch,
+            self.sc.logits,
+            m,
+            self.cfg.vocab_size,
+            self.compute_stream,
+        )?;
+        let mut raw_ids = [0u8; 8 * 4];
+        self.backend.memcpy_d2h_sync(
+            &mut raw_ids[..m * 4],
+            self.sc.argmax_ids.slice(0, m * 4),
+            0,
+            self.compute_stream,
+        )?;
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+        let mut target_preds = [0u32; 8];
+        for i in 0..m {
+            target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(m);
+        for i in 0..n_draft {
+            let pred = target_preds[i];
+            emitted.push(pred);
+            if pred == drafts[i] {
+                accepted_drafts += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted_drafts == n_draft {
+            emitted.push(target_preds[n_draft]);
+        }
+        let keep = 1 + accepted_drafts;
+        self.spec_stats.steps += 1;
+        self.spec_stats.drafted += n_draft as u64;
+        self.spec_stats.accepted += accepted_drafts as u64;
+
+        let t_rb = std::time::Instant::now();
+        self.finalize_speculative_rollback_lane(lane, pos0, &block, keep)?;
+        self.mtp.as_mut().unwrap().finalize_after_verify(
+            &self.cfg,
+            &self.weights,
+            &self.sc,
+            lane,
+            pos0,
+            &block,
+            accepted_drafts,
+            self.compute_stream,
+        )?;
+        self.spec_stats.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        Ok(emitted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn speculative_step_mtp_sampled_lane(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        n_draft: usize,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+    ) -> Result<Vec<u32>> {
+        let pos0 = self.lanes[lane].pos;
+        let m = n_draft + 1;
+        let hc_h = self.cfg.hc_hidden_size();
+        let vocab = self.cfg.vocab_size;
+
+        let t_draft = std::time::Instant::now();
+        let (drafts, q_dists) = self.mtp.as_mut().unwrap().draft_sampled_lane(
+            &self.cfg,
+            &self.weights,
+            &self.sc,
+            lane,
+            anchor,
+            n_draft,
+            temperature,
+            top_p,
+            top_k,
+            rng_state,
+            self.compute_stream,
+        )?;
+        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ver = std::time::Instant::now();
+        let mut block = Vec::with_capacity(m);
+        block.push(anchor);
+        block.extend_from_slice(&drafts);
+
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &block,
+            m,
+            None,
+            self.tap_mode,
+            true,
+            self.compute_stream,
+        )?;
+        self.pager.commit_watched_route(lane, pos0, anchor);
+        let vw = self.mtp.as_ref().unwrap().verify_widened;
+        self.backend
+            .vec_copy(vw, self.sc.hyper, m * hc_h, self.compute_stream)?;
+
+        const FILTER_CAP: usize = 256;
+        let fbuf = self.sc.logits_filter_buf;
+        let row_max = fbuf.slice(0, m * 4);
+        let scratch = fbuf.slice(m * 4, m * 32 * 4);
+        let d2h_base = (m + m * 32) * 4;
+        let counts = fbuf.slice(d2h_base, m * 4);
+        let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
+        let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
+        let margin = 20.0 * temperature;
+        self.backend.logits_filter_rows(
+            out_idx,
+            out_val,
+            counts,
+            row_max,
+            scratch,
+            self.sc.logits,
+            m,
+            vocab,
+            margin,
+            FILTER_CAP,
+            self.compute_stream,
+        )?;
+        let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
+        let mut raw_filter = vec![0u8; d2h_bytes];
+        self.backend.memcpy_d2h_sync(
+            &mut raw_filter,
+            fbuf.slice(d2h_base, d2h_bytes),
+            0,
+            self.compute_stream,
+        )?;
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+        let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
+        let idx_base = m;
+        let val_base = m + m * FILTER_CAP;
+        let inv_t = 1.0 / temperature;
+
+        let row_probs = |r: usize| -> Result<Vec<(u32, f32)>> {
+            let cnt = word(r) as usize;
+            if cnt > 0 && cnt <= FILTER_CAP {
+                let mut cands = Vec::with_capacity(cnt);
+                for j in 0..cnt {
+                    let id = word(idx_base + r * FILTER_CAP + j);
+                    let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
+                    cands.push((id, v * inv_t));
+                }
+                Ok(finalize_scaled_probs(cands, top_p, top_k))
+            } else {
+                let mut row = vec![0.0f32; vocab];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(row.as_mut_ptr() as *mut u8, vocab * 4)
+                };
+                self.backend.memcpy_d2h_sync(
+                    bytes,
+                    self.sc.logits.slice(r * vocab * 4, vocab * 4),
+                    0,
+                    self.compute_stream,
+                )?;
+                Ok(truncated_target_probs(&row, temperature, top_p, top_k))
+            }
+        };
+
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(m);
+        for i in 0..n_draft {
+            let mut probs = row_probs(i)?;
+            let d_tok = drafts[i];
+            let p_d = probs
+                .iter()
+                .find(|&&(id, _)| id == d_tok)
+                .map(|&(_, p)| p)
+                .unwrap_or(0.0);
+            let q_vec = &q_dists[i];
+            let q_d = q_vec
+                .iter()
+                .find(|&&(id, _)| id == d_tok)
+                .map(|&(_, q)| q)
+                .unwrap_or(1.0);
+            if next_uniform_f32(rng_state) * q_d < p_d {
+                emitted.push(d_tok);
+                accepted_drafts += 1;
+            } else {
+                let mut res_sum = 0.0f32;
+                for (id, p) in &mut probs {
+                    let q_i = q_vec
+                        .iter()
+                        .find(|&&(qid, _)| qid == *id)
+                        .map(|&(_, q)| q)
+                        .unwrap_or(0.0);
+                    *p = (*p - q_i).max(0.0);
+                    res_sum += *p;
+                }
+                let picked = if res_sum > 1e-12 {
+                    let target = next_uniform_f32(rng_state) * res_sum;
+                    let mut acc = 0.0f32;
+                    let mut out_id = probs[0].0;
+                    for &(id, p) in &probs {
+                        if p <= 0.0 {
+                            continue;
+                        }
+                        acc += p;
+                        out_id = id;
+                        if acc >= target {
+                            break;
+                        }
+                    }
+                    out_id
+                } else {
+                    let fb = row_probs(i)?;
+                    sample_from_probs(&fb, rng_state)
+                };
+                emitted.push(picked);
+                break;
+            }
+        }
+        if accepted_drafts == n_draft {
+            let bonus_probs = row_probs(n_draft)?;
+            emitted.push(sample_from_probs(&bonus_probs, rng_state));
+        }
+
+        let keep = 1 + accepted_drafts;
+        self.spec_stats.steps += 1;
+        self.spec_stats.drafted += n_draft as u64;
+        self.spec_stats.accepted += accepted_drafts as u64;
+
+        let t_rb = std::time::Instant::now();
+        self.finalize_speculative_rollback_lane(lane, pos0, &block, keep)?;
+        self.mtp.as_mut().unwrap().finalize_after_verify(
+            &self.cfg,
+            &self.weights,
+            &self.sc,
+            lane,
+            pos0,
+            &block,
+            accepted_drafts,
+            self.compute_stream,
+        )?;
+        self.spec_stats.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        Ok(emitted)
+    }
+
+    fn finalize_speculative_rollback_lane(
+        &mut self,
+        lane: usize,
+        pos0: usize,
+        block: &[u32],
+        keep: usize,
+    ) -> Result<()> {
+        let st = &mut self.lanes[lane];
+        if keep < block.len() {
+            let mut prev = st.ple.prev_tokens_snap;
+            for &tok in &block[..keep] {
+                prev[0] = prev[1];
+                prev[1] = tok;
+            }
+            st.ple.prev_tokens = prev;
+            if let Some(ref v) = self.sc.verify {
+                let row_bytes = self.cfg.hc_hidden_size() * 4;
+                let n_bytes = st.ple.conv.size_bytes;
+                self.backend.vec_copy(
+                    st.ple.conv,
+                    v.ple_conv_hist.slice(keep * row_bytes, n_bytes),
+                    n_bytes / 4,
+                    self.compute_stream,
+                )?;
+
+                let gdn_conv_row_bytes = self.cfg.gdn_conv_dim() * 4;
+                let gdn_conv_bytes = (self.cfg.linear_conv_kernel_dim - 1) * gdn_conv_row_bytes;
+                for (gi, g) in st.gdn.iter().enumerate() {
+                    self.backend.vec_copy(
+                        g.conv,
+                        v.gdn_conv_hist[gi].slice(keep * gdn_conv_row_bytes, gdn_conv_bytes),
+                        gdn_conv_bytes / 4,
+                        self.compute_stream,
+                    )?;
+                    self.backend.qwen4_gdn_recurrent(
+                        self.sc.gdn_out,
+                        g.ssm,
+                        g.ssm,
+                        v.gdn_verify_qkv[gi],
+                        v.gdn_verify_beta[gi],
+                        v.gdn_verify_g[gi],
+                        self.cfg.linear_num_key_heads,
+                        self.cfg.linear_num_value_heads,
+                        keep,
+                        self.compute_stream,
+                    )?;
+                }
+
+                let mut qi = 0usize;
+                for lw in &self.weights.layers {
+                    if let crate::weights::Qwen4AttnWeights::Qsa(ref qw) = lw.attn {
+                        let qs = &st.qsa[qi];
+                        self.backend.vec_copy(
+                            qs.ik_tail,
+                            v.qsa_ik_tail_snap[qi],
+                            qs.ik_tail.size_bytes / 4,
+                            self.compute_stream,
+                        )?;
+                        self.backend.qwen4_qsa_indexer(
+                            self.sc.qsa_iq,
+                            self.sc.qsa_scores,
+                            self.sc.qsa_topk,
+                            qs.ik_comp,
+                            qs.ik_tail,
+                            v.qsa_verify_idx_qk[qi],
+                            qw.index_q_ln,
+                            qw.index_k_ln,
+                            pos0,
+                            keep,
+                            self.sc.max_groups,
+                            usize::MAX / 2,
+                            self.cfg.rope_theta,
+                            self.cfg.rms_norm_eps,
+                            None,
+                            st.rope_delta,
+                            self.compute_stream,
+                        )?;
+                        qi += 1;
+                    }
+                }
+            }
+            st.pos = pos0 + keep;
+        } else if let Some(ref mut v) = self.sc.verify {
+            // All 7 drafts accepted (`keep == 8`): commit ping-pong GDN SSM states via O(1) handle swap!
+            for (gi, g) in st.gdn.iter_mut().enumerate() {
+                std::mem::swap(&mut g.ssm, &mut v.gdn_ssm_snap[gi]);
+            }
+        }
+
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, keep, self.compute_stream)?;
+            self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
+        }
+        Ok(())
+    }
+
+    pub fn adaptive_rebalance(&mut self, max_swaps: usize) -> Result<Qwen4BulkRebalanceReport> {
+        self.pager
+            .adaptive_bulk_rebalance(max_swaps, 1.25, 0.85, self.copy_stream)
+    }
+
+    pub fn is_stop_token(&self, id: u32) -> bool {
+        self.cfg.stop_token_ids.contains(&id)
+    }
+
+    pub fn model_dir_exists(dir: &Path) -> bool {
+        dir.join("config.json").exists()
+    }
+}
+
+pub fn argmax_logits(logits: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
+
+#[inline]
+fn next_uniform_f32(rng_state: &mut u64) -> f32 {
+    let mut x = *rng_state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng_state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+/// Finalizes `(id, (logit - max) / T)` candidates into normalized `(id, prob)` with `top_k` & `top_p`.
+fn finalize_scaled_probs(mut pairs: Vec<(u32, f32)>, top_p: f32, top_k: usize) -> Vec<(u32, f32)> {
+    if pairs.is_empty() {
+        return vec![(0, 1.0)];
+    }
+    let mut max_s = f32::NEG_INFINITY;
+    for &(_, v) in &pairs {
+        if v > max_s {
+            max_s = v;
+        }
+    }
+    let k = if top_k > 0 && top_k < pairs.len() {
+        top_k
+    } else {
+        pairs.len().min(256)
+    };
+    if pairs.len() > k {
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k);
+    }
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut sum = 0.0f32;
+    for (_, v) in &mut pairs {
+        *v = (*v - max_s).exp();
+        sum += *v;
+    }
+    let inv_sum = 1.0 / sum.max(1e-12);
+    let mut cdf = 0.0f32;
+    let mut cut = pairs.len();
+    for (i, (_, p)) in pairs.iter_mut().enumerate() {
+        *p *= inv_sum;
+        cdf += *p;
+        if top_p < 1.0 && cdf >= top_p {
+            cut = i + 1;
+            break;
+        }
+    }
+    pairs.truncate(cut.max(1));
+    let renorm: f32 = pairs.iter().map(|(_, p)| *p).sum();
+    let inv_r = 1.0 / renorm.max(1e-12);
+    for (_, p) in &mut pairs {
+        *p *= inv_r;
+    }
+    pairs
+}
+
+fn sample_from_probs(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
+    let target = next_uniform_f32(rng_state);
+    let mut acc = 0.0f32;
+    for &(id, p) in probs {
+        acc += p;
+        if acc >= target {
+            return id;
+        }
+    }
+    probs.last().map(|&(id, _)| id).unwrap_or(0)
+}
+
+/// Fast O(V) max-filtered truncated `(temperature, top_k, top_p)` probability table (returns normalized `(token_id, prob)`).
+fn truncated_target_probs(logits: &[f32], temperature: f32, top_p: f32, top_k: usize) -> Vec<(u32, f32)> {
+    let mut max_raw = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > max_raw {
+            max_raw = v;
+        }
+    }
+    let inv_t = 1.0 / temperature;
+    let cutoff = max_raw - 18.0 * temperature;
+    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(128);
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= cutoff {
+            pairs.push((i as u32, (v - max_raw) * inv_t));
+        }
+    }
+    if pairs.is_empty() {
+        return vec![(argmax_logits(logits), 1.0)];
+    }
+    finalize_scaled_probs(pairs, top_p, top_k)
+}
+
+/// One lane's request inside `Qwen4Engine::decode_step_batch`.
+pub struct BatchDecodeReq<'a> {
+    pub lane: usize,
+    pub token: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub recent_tokens: &'a [u32],
+    pub rng_state: u64,
+}
+
+pub(crate) fn finalize_scaled_probs_pub(
+    pairs: Vec<(u32, f32)>,
+    top_p: f32,
+    top_k: usize,
+) -> Vec<(u32, f32)> {
+    finalize_scaled_probs(pairs, top_p, top_k)
+}
+
+pub(crate) fn sample_from_probs_pub(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
+    sample_from_probs(probs, rng_state)
+}
+
+pub(crate) fn truncated_target_probs_pub(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+) -> Vec<(u32, f32)> {
+    truncated_target_probs(logits, temperature, top_p, top_k)
+}
+
+pub fn sample_from_logits(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    rng_state: &mut u64,
+) -> u32 {
+    if temperature <= 1e-4 {
+        return argmax_logits(logits);
+    }
+    let probs = truncated_target_probs(logits, temperature, top_p, top_k);
+    sample_from_probs(&probs, rng_state)
+}
+
+/// Samples from `logits` applying standard HuggingFace/llama.cpp `repetition_penalty` over
+/// `recent_tokens` (0 overhead when `repetition_penalty == 1.0`).
+pub fn sample_from_logits_penalized(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    repetition_penalty: f32,
+    recent_tokens: &[u32],
+    rng_state: &mut u64,
+) -> u32 {
+    if (repetition_penalty - 1.0).abs() <= 1e-4 || recent_tokens.is_empty() {
+        return sample_from_logits(logits, temperature, top_p, top_k, rng_state);
+    }
+    let mut adj = logits.to_vec();
+    let p = repetition_penalty.max(1e-3);
+    // Deduplicate recent window (up to last 256 tokens) so repeated tokens aren't double-penalized.
+    let win = if recent_tokens.len() > 256 {
+        &recent_tokens[recent_tokens.len() - 256..]
+    } else {
+        recent_tokens
+    };
+    let mut seen: Vec<u32> = win.to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    for id in seen {
+        let idx = id as usize;
+        if idx < adj.len() {
+            let v = adj[idx];
+            adj[idx] = if v > 0.0 { v / p } else { v * p };
+        }
+    }
+    sample_from_logits(&adj, temperature, top_p, top_k, rng_state)
+}

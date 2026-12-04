@@ -525,10 +525,13 @@ extern "C" __global__ void smalltide_moe_w13_grouped(
             moe_dot_mxfp8_multi(ua, x, s_rows, np, w13 + (2u * r + 1u) * ws, s13 + (2u * r + 1u) * ss, hidden, hidden, lane);
         }
         float osc = (hdr->dtype_tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+        float osc_u = (hdr->dtype_tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
         for (uint32_t pi = 0u; pi < np; ++pi) {
             float g = wave32_sum(ga[pi]) * osc;
-            float u = wave32_sum(ua[pi]) * osc;
-            if (lane == 0u) mid[static_cast<size_t>(s_pairs[pi]) * inter + r] = situ_f32(g, u, gate_cap, up_cap);
+            float u = wave32_sum(ua[pi]) * osc_u;
+            if (lane == 0u) mid[static_cast<size_t>(s_pairs[pi]) * inter + r] = situ_f32(g, u, gc, uc);
         }
     }
 }
@@ -670,14 +673,17 @@ extern "C" __global__ void smalltide_moe_w13_grouped_wmma(
         c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
     }
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     uint32_t r = (n0 + (l & 15u)) >> 1;
     #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
         float g = c[i] * osc;
-        float u = __shfl_xor(c[i], 1, 32) * osc; // odd column = up of the same r
+        float u = __shfl_xor(c[i], 1, 32) * osc_u; // odd column = up of the same r
         uint32_t mm = (l >> 4) * 8u + i;
         if ((l & 1u) == 0u && mm < np) {
-            mid[static_cast<size_t>(s_pairs[mm]) * inter + r] = situ_f32(g, u, gate_cap, up_cap);
+            mid[static_cast<size_t>(s_pairs[mm]) * inter + r] = situ_f32(g, u, gc, uc);
         }
     }
 }
@@ -873,14 +879,17 @@ extern "C" __global__ void smalltide_moe_w13_grouped_wmma2(
     st_float8 c = {};
     c = wmma_dot_k(tag, xr, valid, w, sc, hidden, l >> 4, c);
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     uint32_t r = (n0 + (l & 15u)) >> 1;
     #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
         float g = c[i] * osc;
-        float u = __shfl_xor(c[i], 1, 32) * osc;
+        float u = __shfl_xor(c[i], 1, 32) * osc_u;
         uint32_t mm = (l >> 4) * 8u + i;
         if ((l & 1u) == 0u && mm < np) {
-            mid16[static_cast<size_t>(s_pairs[mm]) * inter + r] = (_Float16)situ_f32(g, u, gate_cap, up_cap);
+            mid16[static_cast<size_t>(s_pairs[mm]) * inter + r] = (_Float16)situ_f32(g, u, gc, uc);
         }
     }
 }
@@ -1028,7 +1037,7 @@ __device__ __forceinline__ void moe_w13_m64_body(
     _Float16* __restrict__ mid16, const _Float16* __restrict__ x16,
     const uint32_t* s_pairs, uint32_t np, uint32_t tag,
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc,
-    float osc, uint32_t n0, uint32_t l, uint32_t hidden, uint32_t inter,
+    float osc, float osc_u, uint32_t n0, uint32_t l, uint32_t hidden, uint32_t inter,
     float gate_cap, float up_cap
 ) {
     const _Float16* xr[MG];
@@ -1048,7 +1057,7 @@ __device__ __forceinline__ void moe_w13_m64_body(
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             float gval = c[g][i] * osc;
-            float uval = __shfl_xor(c[g][i], 1, 32) * osc;
+            float uval = __shfl_xor(c[g][i], 1, 32) * osc_u;
             uint32_t mm = 16u * g + (l >> 4) * 8u + i;
             if ((l & 1u) == 0u && mm < np) {
                 mid16[static_cast<size_t>(s_pairs[mm]) * inter + r] = (_Float16)situ_f32(gval, uval, gate_cap, up_cap);
@@ -1081,14 +1090,17 @@ extern "C" __global__ void smalltide_moe_w13_grouped_wmma_m64(
     const uint8_t* w = slab + hdr->w13_weight_offset + (n0 + (l & 15u)) * wrow;
     const uint8_t* sc = slab + hdr->w13_scale_offset + (n0 + (l & 15u)) * srow;
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     if (np <= 16u) {
-        moe_w13_m64_body<1u>(mid16, x16, s_pairs, np, tag, w, sc, osc, n0, l, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<1u>(mid16, x16, s_pairs, np, tag, w, sc, osc, osc_u, n0, l, hidden, inter, gc, uc);
     } else if (np <= 32u) {
-        moe_w13_m64_body<2u>(mid16, x16, s_pairs, np, tag, w, sc, osc, n0, l, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<2u>(mid16, x16, s_pairs, np, tag, w, sc, osc, osc_u, n0, l, hidden, inter, gc, uc);
     } else if (np <= 48u) {
-        moe_w13_m64_body<3u>(mid16, x16, s_pairs, np, tag, w, sc, osc, n0, l, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<3u>(mid16, x16, s_pairs, np, tag, w, sc, osc, osc_u, n0, l, hidden, inter, gc, uc);
     } else {
-        moe_w13_m64_body<4u>(mid16, x16, s_pairs, np, tag, w, sc, osc, n0, l, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<4u>(mid16, x16, s_pairs, np, tag, w, sc, osc, osc_u, n0, l, hidden, inter, gc, uc);
     }
 }
 
@@ -2428,7 +2440,7 @@ extern "C" __global__ void smalltide_logits_filter_rows(
 // Greedy argmax of `rows` rows of `n` f32 each: out[r] = index (lowest on ties).  Grid: (rows), Block: 1024
 extern "C" __global__ void smalltide_argmax_rows(uint32_t* __restrict__ out, const float* __restrict__ x, uint32_t n) {
     const float* row = x + static_cast<size_t>(blockIdx.x) * n;
-    float bv = -INFINITY;
+    float bv = -3.402823466e+38f;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
         float v = row[i];
@@ -2445,7 +2457,7 @@ extern "C" __global__ void smalltide_argmax_rows(uint32_t* __restrict__ out, con
     if (l == 0u) { sv[w] = bv; si[w] = bi; }
     __syncthreads();
     if (w == 0u) {
-        bv = (l < (blockDim.x >> 5)) ? sv[l] : -INFINITY;
+        bv = (l < (blockDim.x >> 5)) ? sv[l] : -3.402823466e+38f;
         bi = (l < (blockDim.x >> 5)) ? si[l] : 0xFFFFFFFFu;
         for (int o = 16; o > 0; o >>= 1) {
             float ov = __shfl_xor(bv, o, 32);
@@ -2800,7 +2812,7 @@ extern "C" __global__ void smalltide_dspark_logits_argmax(
     for (uint32_t i = threadIdx.x; i < R; i += blockDim.x) s_lat[i] = latent[i];
     __syncthreads();
     uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
-    float y = -INFINITY;
+    float y = -3.402823466e+38f;
     if (v < V) {
         float acc = base[v] + fold_b[v];
         for (uint32_t r = 0u; r < R; ++r) acc = fmaf(s_lat[r], (float)fold[static_cast<size_t>(r) * V + v], acc);
@@ -2828,7 +2840,7 @@ extern "C" __global__ void smalltide_dspark_logits_argmax(
 extern "C" __global__ void smalltide_dspark_argmax_final(
     uint32_t* __restrict__ drafts, uint32_t step, const float* __restrict__ pmax, const uint32_t* __restrict__ pidx, uint32_t n
 ) {
-    float bv = -INFINITY;
+    float bv = -3.402823466e+38f;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
         float v = pmax[i];
@@ -2846,7 +2858,7 @@ extern "C" __global__ void smalltide_dspark_argmax_final(
     if (l == 0u) { sv[w] = bv; si[w] = bi; }
     __syncthreads();
     if (w == 0u) {
-        bv = (l < (blockDim.x >> 5)) ? sv[l] : -INFINITY;
+        bv = (l < (blockDim.x >> 5)) ? sv[l] : -3.402823466e+38f;
         bi = (l < (blockDim.x >> 5)) ? si[l] : 0xFFFFFFFFu;
         for (int o = 16; o > 0; o >>= 1) {
             float ov = __shfl_xor(bv, o, 32);
@@ -3446,10 +3458,11 @@ extern "C" __global__ void smalltide_dflash2_attn_fp8_split(
     uint32_t P, uint32_t lo, uint32_t window, uint32_t ring, uint32_t nh, uint32_t nkv, uint32_t nblk,
     uint32_t num_splits, float scale, uint32_t v_q4, const uint32_t* __restrict__ page_table
 ) {
-    uint32_t kvh = blockIdx.x, sp = blockIdx.y;
+    uint32_t qg = blockIdx.x, sp = blockIdx.y;
     uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     uint32_t r = warp; // 8 warps = 8 block rows
-    uint32_t qh0 = kvh * 4u;
+    uint32_t qh0 = qg * 4u;
+    uint32_t kvh = qh0 / (nh / nkv);
     uint32_t kvd = nkv * 128u;
     uint32_t q_pos = P + r;
 

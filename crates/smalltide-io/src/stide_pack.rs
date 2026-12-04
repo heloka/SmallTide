@@ -9,9 +9,10 @@
 //! - Stage 1 (RAM -> VRAM): ONE single `hipMemcpyAsync` DMA transfer per expert (~0.158 ms)
 //! - GPU Kernel: Fixed compile-time byte offsets from `expert_pool_base + slot * expert_stride`!
 
-use crate::safetensors::SafetensorsHeader;
+use crate::safetensors::{inspect_safetensors_header, SafetensorsHeader};
 use crate::win_direct_io::{align_up, DirectFile, AlignedBuffer, SECTOR_ALIGN};
 use smalltide_core::{DType, ExpertId, Inkling2Config, PhysicalLayerId, Result, SmallTideError};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -50,6 +51,40 @@ pub struct ExpertSlabLayout {
 }
 
 impl ExpertSlabLayout {
+    /// Generic NVFP4 (`group_size=16`, FP8 E4M3FN block scales) contiguous expert slab layout
+    /// for any `(hidden_size, intermediate_size)` (e.g., Qwen4-35B-A3B: `2048, 512` -> `1,773,568 B`).
+    pub fn for_nvfp4(hidden_size: usize, intermediate_size: usize) -> Self {
+        assert_eq!(hidden_size % 16, 0, "NVFP4 hidden_size must be multiple of 16");
+        assert_eq!(intermediate_size % 16, 0, "NVFP4 intermediate_size must be multiple of 16");
+        let w13_params = (2 * intermediate_size) * hidden_size;
+        let w2_params = hidden_size * intermediate_size;
+        let w13_w = w13_params / 2;
+        let w13_s = w13_params / 16;
+        let w2_w = w2_params / 2;
+        let w2_s = w2_params / 16;
+
+        let header_bytes = 64;
+        let w13_weight_offset = align_up(header_bytes, 64);
+        let w13_scale_offset = align_up(w13_weight_offset + w13_w, 64);
+        let w2_weight_offset = align_up(w13_scale_offset + w13_s, 64);
+        let w2_scale_offset = align_up(w2_weight_offset + w2_w, 64);
+        let aligned_slab_bytes = align_up(w2_scale_offset + w2_s, SECTOR_ALIGN);
+
+        Self {
+            dtype: DType::NVFP4,
+            header_bytes,
+            w13_weight_offset,
+            w13_weight_bytes: w13_w,
+            w13_scale_offset,
+            w13_scale_bytes: w13_s,
+            w2_weight_offset,
+            w2_weight_bytes: w2_w,
+            w2_scale_offset,
+            w2_scale_bytes: w2_s,
+            aligned_slab_bytes,
+        }
+    }
+
     pub fn for_inkling2(cfg: &Inkling2Config, dtype: DType) -> Self {
         let d = cfg.hidden_size; // 2304
         let ff = cfg.intermediate_size; // 1152
@@ -86,6 +121,69 @@ impl ExpertSlabLayout {
             w2_scale_bytes: w2_s,
             aligned_slab_bytes,
         }
+    }
+
+    /// Packed EXL3 `bpw`-bit (`bpw in 1..=8`) routed expert slab layout for MoE models with
+    /// separate `gate`, `up`, `down` trellis matrices (e.g. GLM-5.3-Flash: `hidden_size=4096`,
+    /// `intermediate_size=2048` -> `6.04 / 9.04 / 12.04 / 15.04 / 18.04 MiB` for `2/3/4/5/6` bpw).
+    ///
+    /// Slab field mapping in `ExpertSlabHeader` (`dtype_tag = 2`):
+    ///   - `w13_weight_offset`: `gate.trellis` (`H * I * bpw / 8` bytes)
+    ///   - `w13_scale_offset`:  `up.trellis`   (`H * I * bpw / 8` bytes)
+    ///   - `w2_weight_offset`:  `down.trellis` (`I * H * bpw / 8` bytes)
+    ///   - `w2_scale_offset`:   packed FP16 Hadamard scales table:
+    ///       `[gate.suh (2*H), gate.svh (2*I), up.suh (2*H), up.svh (2*I), down.suh (2*I), down.svh (2*H)]`
+    ///       (each 64-byte aligned; exact offsets stored in `_reserved[1..7]`, codebook ID in `_reserved[0]`,
+    ///       bitwidth `bpw` in `_reserved[7]` where `0` means `4` for backward compatibility).
+    pub fn for_exl3_bpw(hidden_size: usize, intermediate_size: usize, bpw: u32) -> Self {
+        assert!((1..=8).contains(&bpw), "unsupported EXL3 bpw={bpw}");
+        assert_eq!(hidden_size % 128, 0, "EXL3 hidden_size must be multiple of 128");
+        assert_eq!(intermediate_size % 128, 0, "EXL3 intermediate_size must be multiple of 128");
+        let proj_bytes = (hidden_size * intermediate_size * bpw as usize) / 8;
+        let suh_h = align_up(hidden_size * 2, 64);
+        let svh_i = align_up(intermediate_size * 2, 64);
+        let scales_bytes = 3 * (suh_h + svh_i);
+
+        let header_bytes = 64;
+        let w13_weight_offset = align_up(header_bytes, 64); // gate.trellis
+        let w13_scale_offset = align_up(w13_weight_offset + proj_bytes, 64); // up.trellis
+        let w2_weight_offset = align_up(w13_scale_offset + proj_bytes, 64); // down.trellis
+        let w2_scale_offset = align_up(w2_weight_offset + proj_bytes, 64); // fp16 suh/svh table
+        let aligned_slab_bytes = align_up(w2_scale_offset + scales_bytes, SECTOR_ALIGN);
+
+        Self {
+            dtype: DType::EXL3_4BPW,
+            header_bytes,
+            w13_weight_offset,
+            w13_weight_bytes: proj_bytes,
+            w13_scale_offset,
+            w13_scale_bytes: proj_bytes,
+            w2_weight_offset,
+            w2_weight_bytes: proj_bytes,
+            w2_scale_offset,
+            w2_scale_bytes: scales_bytes,
+            aligned_slab_bytes,
+        }
+    }
+
+    /// Packed EXL3 4bpw routed expert slab layout (convenience wrapper over `for_exl3_bpw(..., 4)`).
+    pub fn for_exl3_4bpw(hidden_size: usize, intermediate_size: usize) -> Self {
+        Self::for_exl3_bpw(hidden_size, intermediate_size, 4)
+    }
+
+    /// Exact 64-byte-aligned byte offsets (relative to slab base) for the 6 FP16 Hadamard scale
+    /// vectors inside an EXL3 4bpw slab (`[gate.suh, gate.svh, up.suh, up.svh, down.suh, down.svh]`).
+    pub fn exl3_scale_offsets(&self, hidden_size: usize, intermediate_size: usize) -> [usize; 6] {
+        let suh_h = align_up(hidden_size * 2, 64);
+        let svh_i = align_up(intermediate_size * 2, 64);
+        let base = self.w2_scale_offset;
+        let gate_suh = base;
+        let gate_svh = gate_suh + suh_h;
+        let up_suh = gate_svh + svh_i;
+        let up_svh = up_suh + suh_h;
+        let down_suh = up_svh + svh_i;
+        let down_svh = down_suh + svh_i;
+        [gate_suh, gate_svh, up_suh, up_svh, down_suh, down_svh]
     }
 }
 
@@ -380,6 +478,389 @@ impl StidePackReader {
         let len = self.lengths[idx];
         self.direct.read_aligned_at(off, dst, len)
     }
+
+    /// Number of packed expert slabs in this `.stide` file.
+    pub fn num_experts(&self) -> usize {
+        self.offsets.len()
+    }
+
+    /// Exact 4 KB-aligned byte length of expert `id` in this `.stide` file.
+    #[inline]
+    pub fn expert_len(&self, id: ExpertId) -> usize {
+        let idx = (id.layer.0 as usize) * self.n_routed_experts + (id.expert as usize);
+        self.lengths[idx]
+    }
+
+    /// Exact 4 KB-aligned byte length by flat index `gidx = moe_layer * n_routed_experts + exp`.
+    #[inline]
+    pub fn expert_len_by_idx(&self, gidx: usize) -> usize {
+        self.lengths[gidx]
+    }
+
+    /// Maximum aligned slab length across all experts in this `.stide` file.
+    pub fn max_expert_len(&self) -> usize {
+        self.lengths.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Returns true if all experts share the same slab length (uniform quantization).
+    pub fn is_uniform_slab_len(&self) -> bool {
+        match self.lengths.first() {
+            Some(&first) => self.lengths.iter().all(|&l| l == first),
+            None => true,
+        }
+    }
+
+    /// Infers per-expert EXL3 bitwidth (`1..=8`) from slab lengths for a `(hidden_size, intermediate_size)` model.
+    pub fn infer_exl3_bpw_map(&self, hidden_size: usize, intermediate_size: usize) -> Vec<u8> {
+        let mut size_to_bpw = [0usize; 9];
+        for bpw in 1u32..=8 {
+            size_to_bpw[bpw as usize] =
+                ExpertSlabLayout::for_exl3_bpw(hidden_size, intermediate_size, bpw).aligned_slab_bytes;
+        }
+        self.lengths
+            .iter()
+            .map(|&len| {
+                (1usize..=8)
+                    .find(|&b| size_to_bpw[b] == len)
+                    .unwrap_or(4) as u8
+            })
+            .collect()
+    }
+
+    /// One-time repacker for multi-shard EXL3 4bpw MoE models (e.g. `Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold`).
+    ///
+    /// Reads `model.safetensors.index.json` in `model_dir` and packs layers
+    /// `first_moe_layer .. first_moe_layer + num_moe_layers` (each with `n_routed_experts` experts)
+    /// into a single 4 KB-aligned `.stide` file ordered by `(moe_layer_idx * n_routed_experts + expert_id)`.
+    /// Also supports an optional `mtp_layer` (e.g. `Some(45)` appended as the final layer index).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_glm5_exl3_from_dir(
+        model_dir: &Path,
+        out_path: &Path,
+        tensor_prefix: &str, // e.g. "model.language_model.layers"
+        layer_ids: &[usize],
+        n_routed_experts: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+    ) -> Result<()> {
+        let index_path = model_dir.join("model.safetensors.index.json");
+        let index_bytes = std::fs::read(&index_path)?;
+        let index_val: serde_json::Value = serde_json::from_slice(&index_bytes)
+            .map_err(|e| SmallTideError::InvalidModel(format!("invalid index.json: {e}")))?;
+        let weight_map = index_val
+            .get("weight_map")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| SmallTideError::InvalidModel("missing weight_map in index.json".into()))?;
+
+        let count = layer_ids.len() * n_routed_experts;
+        let max_layout = ExpertSlabLayout::for_exl3_bpw(hidden_size, intermediate_size, 8);
+
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(out_path)?;
+
+        let toc_bytes = align_up(16 + count * 16, SECTOR_ALIGN);
+        let mut toc = vec![0u8; toc_bytes];
+        toc[0..8].copy_from_slice(STIDE_MAGIC);
+        toc[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+        toc[12..16].copy_from_slice(&(n_routed_experts as u32).to_le_bytes());
+        // Write placeholder TOC; filled with exact variable-bpw (offset, len) once all slabs are written!
+        dst.write_all(&toc)?;
+
+        // Small LRU-like cache of open shard files + parsed headers (cap 8 open files on Windows).
+        struct OpenShard {
+            file: File,
+            hdr: SafetensorsHeader,
+        }
+        fn get_shard<'a>(
+            shards: &'a mut HashMap<String, OpenShard>,
+            model_dir: &Path,
+            name: &str,
+        ) -> Result<&'a mut OpenShard> {
+            if !shards.contains_key(name) {
+                if shards.len() >= 8 {
+                    shards.clear();
+                }
+                let p = model_dir.join(name);
+                let hdr = inspect_safetensors_header(&p)?;
+                let file = File::open(&p)?;
+                shards.insert(name.to_string(), OpenShard { file, hdr });
+            }
+            Ok(shards.get_mut(name).unwrap())
+        }
+        let mut shards: HashMap<String, OpenShard> = HashMap::new();
+
+        let mut scratch = vec![0u8; max_layout.aligned_slab_bytes];
+        let t_pack = std::time::Instant::now();
+        let mut packed_slabs = 0usize;
+        let mut cursor = toc_bytes as u64;
+        let mut total_written_bytes = 0u64;
+        let mut bpw_hist = [0usize; 9];
+
+        for (li, &layer) in layer_ids.iter().enumerate() {
+            for exp in 0..n_routed_experts {
+                let eprefix = format!("{tensor_prefix}.{layer}.mlp.experts.{exp}");
+
+                // Auto-detect expert bitwidth from gate_proj.trellis byte length!
+                let gate_key = format!("{eprefix}.gate_proj.trellis");
+                let gate_shard_name = weight_map
+                    .get(&gate_key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        SmallTideError::InvalidModel(format!("missing key '{gate_key}' in index.json"))
+                    })?;
+                let gate_len = {
+                    let shard = get_shard(&mut shards, model_dir, gate_shard_name)?;
+                    let entry = shard.hdr.tensors.get(&gate_key).ok_or_else(|| {
+                        SmallTideError::InvalidModel(format!(
+                            "missing tensor '{gate_key}' in shard '{gate_shard_name}'"
+                        ))
+                    })?;
+                    entry.data_offsets[1] - entry.data_offsets[0]
+                };
+                let bpw_usize = (gate_len * 8) / (hidden_size * intermediate_size);
+                if !(1..=8).contains(&bpw_usize)
+                    || (hidden_size * intermediate_size * bpw_usize) / 8 != gate_len
+                {
+                    return Err(SmallTideError::InvalidModel(format!(
+                        "unsupported EXL3 trellis size {gate_len} bytes for '{gate_key}' (H={hidden_size}, I={intermediate_size})"
+                    )));
+                }
+                let bpw = bpw_usize as u32;
+                bpw_hist[bpw_usize] += 1;
+                let layout = ExpertSlabLayout::for_exl3_bpw(hidden_size, intermediate_size, bpw);
+
+                let read_tensor = |suffix: &str, out: &mut [u8]| -> Result<()> {
+                    let key = format!("{eprefix}.{suffix}");
+                    let shard_name = weight_map
+                        .get(&key)
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            SmallTideError::InvalidModel(format!("missing key '{key}' in index.json"))
+                        })?;
+                    let shard = get_shard(&mut shards, model_dir, shard_name)?;
+                    let entry = shard.hdr.tensors.get(&key).ok_or_else(|| {
+                        SmallTideError::InvalidModel(format!(
+                            "missing tensor '{key}' in shard '{shard_name}'"
+                        ))
+                    })?;
+                    let len = entry.data_offsets[1] - entry.data_offsets[0];
+                    if len != out.len() {
+                        return Err(SmallTideError::InvalidModel(format!(
+                            "tensor '{key}' byte length mismatch: file={len} expected={}",
+                            out.len()
+                        )));
+                    }
+                    let off = 8u64 + shard.hdr.header_len + entry.data_offsets[0] as u64;
+                    shard.file.seek(SeekFrom::Start(off))?;
+                    shard.file.read_exact(out)?;
+                    Ok(())
+                };
+
+                // Detect codebook from optional marker key (.mcg -> 1, .mul1 -> 2, else 0)
+                let cb: u32 = if weight_map.contains_key(&format!("{eprefix}.gate_proj.mcg")) {
+                    1
+                } else if weight_map.contains_key(&format!("{eprefix}.gate_proj.mul1")) {
+                    2
+                } else {
+                    0
+                };
+
+                pack_exl3_expert_slab_with_reader_bpw(
+                    &layout,
+                    hidden_size,
+                    intermediate_size,
+                    cb,
+                    bpw,
+                    read_tensor,
+                    &mut scratch[..layout.aligned_slab_bytes],
+                )?;
+
+                let entry_off = 16 + packed_slabs * 16;
+                toc[entry_off..entry_off + 8].copy_from_slice(&cursor.to_le_bytes());
+                toc[entry_off + 8..entry_off + 16]
+                    .copy_from_slice(&(layout.aligned_slab_bytes as u64).to_le_bytes());
+                cursor += layout.aligned_slab_bytes as u64;
+                total_written_bytes += layout.aligned_slab_bytes as u64;
+
+                dst.write_all(&scratch[..layout.aligned_slab_bytes])?;
+                packed_slabs += 1;
+            }
+            let elapsed = t_pack.elapsed().as_secs_f64().max(1e-6);
+            let done_gib = total_written_bytes as f64 / (1u64 << 30) as f64;
+            let mbps = total_written_bytes as f64 / elapsed / 1e6;
+            eprintln!(
+                "[pack-glm5] layer {}/{} (L{}) | {:.1} GiB written ({:.0} MB/s)",
+                li + 1,
+                layer_ids.len(),
+                layer,
+                done_gib,
+                mbps
+            );
+        }
+        // Rewrite finalized TOC at offset 0
+        dst.seek(SeekFrom::Start(0))?;
+        dst.write_all(&toc)?;
+        dst.sync_all()?;
+        let hist_str: Vec<String> = (1..=8)
+            .filter(|&b| bpw_hist[b] > 0)
+            .map(|b| format!("{b}bpw={}", bpw_hist[b]))
+            .collect();
+        eprintln!(
+            "[pack-glm5] DONE: {} slabs, {:.2} GiB total | bitwidths: {}",
+            packed_slabs,
+            total_written_bytes as f64 / (1u64 << 30) as f64,
+            hist_str.join(", ")
+        );
+        Ok(())
+    }
+}
+
+/// Helper that packs one EXL3 `bpw`-bit (`bpw in 1..=8`) expert slab (`dtype_tag = 2`)
+/// using any tensor reader callback. Stores `bpw` in `ExpertSlabHeader._reserved[7]`.
+pub fn pack_exl3_expert_slab_with_reader_bpw<F>(
+    layout: &ExpertSlabLayout,
+    hidden_size: usize,
+    intermediate_size: usize,
+    codebook_id: u32,
+    bpw: u32,
+    mut read_tensor: F,
+    dst: &mut [u8],
+) -> Result<()>
+where
+    F: FnMut(&str, &mut [u8]) -> Result<()>,
+{
+    if dst.len() < layout.aligned_slab_bytes {
+        return Err(SmallTideError::InvalidModel(format!(
+            "destination EXL3 slab too small: {} < {}",
+            dst.len(),
+            layout.aligned_slab_bytes
+        )));
+    }
+    dst[..layout.aligned_slab_bytes].fill(0);
+
+    let scale_offs = layout.exl3_scale_offsets(hidden_size, intermediate_size);
+    let mut reserved = [0u32; 9];
+    reserved[0] = codebook_id;
+    for i in 0..6 {
+        reserved[1 + i] = scale_offs[i] as u32;
+    }
+    reserved[7] = bpw;
+
+    let hdr = ExpertSlabHeader {
+        w13_outer_scale: 1.0,
+        w2_outer_scale: 1.0,
+        w13_weight_offset: layout.w13_weight_offset as u32,
+        w13_scale_offset: layout.w13_scale_offset as u32,
+        w2_weight_offset: layout.w2_weight_offset as u32,
+        w2_scale_offset: layout.w2_scale_offset as u32,
+        dtype_tag: 2, // EXL3
+        _reserved: reserved,
+    };
+    let hdr_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const ExpertSlabHeader) as *const u8,
+            std::mem::size_of::<ExpertSlabHeader>(),
+        )
+    };
+    dst[..64].copy_from_slice(hdr_bytes);
+
+    let proj_bytes = layout.w13_weight_bytes;
+    read_tensor(
+        "gate_proj.trellis",
+        &mut dst[layout.w13_weight_offset..layout.w13_weight_offset + proj_bytes],
+    )?;
+    read_tensor(
+        "up_proj.trellis",
+        &mut dst[layout.w13_scale_offset..layout.w13_scale_offset + proj_bytes],
+    )?;
+    read_tensor(
+        "down_proj.trellis",
+        &mut dst[layout.w2_weight_offset..layout.w2_weight_offset + proj_bytes],
+    )?;
+
+    let h_bytes = hidden_size * 2;
+    let i_bytes = intermediate_size * 2;
+    read_tensor("gate_proj.suh", &mut dst[scale_offs[0]..scale_offs[0] + h_bytes])?;
+    read_tensor("gate_proj.svh", &mut dst[scale_offs[1]..scale_offs[1] + i_bytes])?;
+    read_tensor("up_proj.suh", &mut dst[scale_offs[2]..scale_offs[2] + h_bytes])?;
+    read_tensor("up_proj.svh", &mut dst[scale_offs[3]..scale_offs[3] + i_bytes])?;
+    read_tensor("down_proj.suh", &mut dst[scale_offs[4]..scale_offs[4] + i_bytes])?;
+    read_tensor("down_proj.svh", &mut dst[scale_offs[5]..scale_offs[5] + h_bytes])?;
+
+    Ok(())
+}
+
+/// Helper that packs one EXL3 4bpw expert slab (`dtype_tag = 2`) using any tensor reader callback.
+pub fn pack_exl3_expert_slab_with_reader<F>(
+    layout: &ExpertSlabLayout,
+    hidden_size: usize,
+    intermediate_size: usize,
+    codebook_id: u32,
+    read_tensor: F,
+    dst: &mut [u8],
+) -> Result<()>
+where
+    F: FnMut(&str, &mut [u8]) -> Result<()>,
+{
+    let bpw = ((layout.w13_weight_bytes * 8) / (hidden_size * intermediate_size).max(1)) as u32;
+    pack_exl3_expert_slab_with_reader_bpw(
+        layout,
+        hidden_size,
+        intermediate_size,
+        codebook_id,
+        if (1..=8).contains(&bpw) { bpw } else { 4 },
+        read_tensor,
+        dst,
+    )
+}
+
+/// Packs a single EXL3 4bpw routed expert whose tensors all reside in `shard_path`
+/// (e.g. `layers.3.mlp.experts.0` in `model-00003-of-00083.safetensors`).
+pub fn pack_single_exl3_expert_from_shard(
+    shard_path: &Path,
+    expert_prefix: &str, // e.g. "model.language_model.layers.3.mlp.experts.0"
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Result<(ExpertSlabLayout, Vec<u8>)> {
+    let hdr = inspect_safetensors_header(shard_path)?;
+    let mut file = File::open(shard_path)?;
+    let layout = ExpertSlabLayout::for_exl3_4bpw(hidden_size, intermediate_size);
+    let cb: u32 = if hdr.tensors.contains_key(&format!("{expert_prefix}.gate_proj.mcg")) {
+        1
+    } else if hdr.tensors.contains_key(&format!("{expert_prefix}.gate_proj.mul1")) {
+        2
+    } else {
+        0
+    };
+    let mut slab = vec![0u8; layout.aligned_slab_bytes];
+    pack_exl3_expert_slab_with_reader(
+        &layout,
+        hidden_size,
+        intermediate_size,
+        cb,
+        |suffix, out| {
+            let key = format!("{expert_prefix}.{suffix}");
+            let entry = hdr.tensors.get(&key).ok_or_else(|| {
+                SmallTideError::InvalidModel(format!("missing tensor '{key}' in shard"))
+            })?;
+            let len = entry.data_offsets[1] - entry.data_offsets[0];
+            if len != out.len() {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "tensor '{key}' byte length mismatch: file={len} expected={}",
+                    out.len()
+                )));
+            }
+            let off = 8u64 + hdr.header_len + entry.data_offsets[0] as u64;
+            file.seek(SeekFrom::Start(off))?;
+            file.read_exact(out)?;
+            Ok(())
+        },
+        &mut slab,
+    )?;
+    Ok((layout, slab))
 }
 
 #[cfg(test)]

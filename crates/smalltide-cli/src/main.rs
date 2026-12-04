@@ -1,10 +1,15 @@
 mod auto_profile;
 mod chat_format;
 mod expert_map;
+mod glm5_chat;
+mod glm5_server;
 mod gpu;
 mod image;
+mod lane_prefix_cache;
 mod prefix_cache;
 mod prefix_disk;
+mod qwen4_chat;
+mod qwen4_server;
 mod server;
 mod settings;
 mod spec_cost;
@@ -81,10 +86,61 @@ fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Vec<String
     (env_path, out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedEngine {
+    Inkling2,
+    Qwen4,
+    Glm5,
+}
+
+/// Resolves which model engine to run from `SMALLTIDE_ENGINE` (`inkling2` | `qwen4` | `glm5` | `auto`),
+/// defaulting to `inkling2` (with model-dir auto-detection when `SMALLTIDE_ENGINE` is unset or `auto`).
+fn resolve_engine(args: &[String]) -> (SelectedEngine, Option<std::path::PathBuf>) {
+    let mut model_dir_opt: Option<std::path::PathBuf> = std::env::var("SMALLTIDE_MODEL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| std::path::PathBuf::from(s.trim()));
+    for w in args.windows(2) {
+        if w[0] == "--model" || w[0] == "-m" {
+            model_dir_opt = Some(std::path::PathBuf::from(&w[1]));
+        }
+    }
+    let raw = std::env::var("SMALLTIDE_ENGINE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let engine = match raw.as_str() {
+        "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" => SelectedEngine::Qwen4,
+        "glm5" | "glm-5" | "glm5.3" => SelectedEngine::Glm5,
+        "inkling2" | "inkling" | "inkling-2" | "inkling-2-mini" => SelectedEngine::Inkling2,
+        "" | "auto" => {
+            if let Some(ref dir) = model_dir_opt {
+                if qwen4_server::is_qwen4_model_dir(dir) {
+                    SelectedEngine::Qwen4
+                } else if glm5_server::is_glm5_model_dir(dir) {
+                    SelectedEngine::Glm5
+                } else {
+                    SelectedEngine::Inkling2
+                }
+            } else {
+                SelectedEngine::Inkling2
+            }
+        }
+        other => {
+            eprintln!("error: unknown SMALLTIDE_ENGINE='{other}' (expected inkling2, qwen4, or auto)");
+            std::process::exit(2);
+        }
+    };
+    (engine, model_dir_opt)
+}
+
 fn main() {
     let (env_override, args) = extract_env_flag(env::args().collect());
     let env_file = settings::load_dotenv(env_override.as_deref());
-    if matches!(args.get(1).map(String::as_str), Some("run") | Some("serve")) {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("run") | Some("serve") | Some("calibrate-glm5")
+    ) {
         settings::describe_source(&env_file);
     }
     match args.get(1).map(String::as_str) {
@@ -111,10 +167,62 @@ fn main() {
             run_load_test(Path::new(dir));
         }
         Some("run") => {
-            run_generate(&args[2..]);
+            let (eng, model_dir_opt) = resolve_engine(&args[2..]);
+            match eng {
+                SelectedEngine::Qwen4 => qwen4_server::run_qwen4_generate(&args[2..]),
+                SelectedEngine::Glm5 => {
+                    let dir = model_dir_opt.unwrap_or_else(|| std::path::PathBuf::from("models"));
+                    glm5_server::run_glm5_generate(&dir, &args[2..]);
+                }
+                SelectedEngine::Inkling2 => run_generate(&args[2..]),
+            }
         }
         Some("serve") => {
-            server::run_serve(&args[2..]);
+            let (eng, model_dir_opt) = resolve_engine(&args[2..]);
+            match eng {
+                SelectedEngine::Qwen4 => qwen4_server::run_qwen4_serve(&args[2..]),
+                SelectedEngine::Glm5 => {
+                    let dir = model_dir_opt.unwrap_or_else(|| std::path::PathBuf::from("models"));
+                    glm5_server::run_glm5_serve(&dir);
+                }
+                SelectedEngine::Inkling2 => server::run_serve(&args[2..]),
+            }
+        }
+        Some("pack-glm5") => {
+            let Some(src) = args.get(2) else {
+                eprintln!("Usage: smalltide-cli pack-glm5 <model_dir> [out.stide]");
+                std::process::exit(1);
+            };
+            glm5_server::run_glm5_pack(Path::new(src), args.get(3).map(|s| Path::new(s.as_str())));
+        }
+        Some("pack-glm5-mtp") => {
+            let Some(src) = args.get(2) else {
+                eprintln!("Usage: smalltide-cli pack-glm5-mtp <model_dir> [out_mtp.stide]");
+                std::process::exit(1);
+            };
+            glm5_server::run_glm5_pack_mtp(Path::new(src), args.get(3).map(|s| Path::new(s.as_str())));
+        }
+        Some("pack-qwen4") => {
+            let Some(src) = args.get(2) else {
+                eprintln!("Usage: smalltide-cli pack-qwen4 <model_dir> [--force]");
+                std::process::exit(1);
+            };
+            let force = args.iter().any(|a| a == "--force");
+            qwen4_server::run_qwen4_pack(Path::new(src), force);
+        }
+        Some("run-qwen4") => {
+            qwen4_server::run_qwen4_generate(&args[2..]);
+        }
+        Some("serve-qwen4") => {
+            qwen4_server::run_qwen4_serve(&args[2..]);
+        }
+        Some("calibrate-glm5") => {
+            let (model_override, rest) = if args.get(2).is_some_and(|a| !a.starts_with('-')) {
+                (Some(Path::new(args[2].as_str())), &args[3..])
+            } else {
+                (None, &args[2..])
+            };
+            glm5_server::run_glm5_calibrate(model_override, rest);
         }
         Some("pack") => {
             let (Some(src), Some(dst)) = (args.get(2), args.get(3)) else {
@@ -185,12 +293,12 @@ fn main() {
             println!("  pack <in.safetensors> <out.stide>  Pack 3,072 experts into 4KB-aligned .stide store");
             println!("  load-test [model-dir]         Verify real tokenizer + FP8 dense load + Mode 1 Tide pre-prefill on GPU");
             println!("  run -p <prompt> [-n N] [--temp T] [--effort E] [--raw]   Generate once (config: .env)");
-            println!("  serve [env-file]              Serve OpenAI API as inkling-2-mini (default: .env)");
+            println!("  serve [env-file]              Serve OpenAI API (engine via SMALLTIDE_ENGINE, default: inkling2)");
             println!("  vram-probe                    Measure resident vs system-memory-backed VRAM");
             println!("  inspect <file.safetensors>    Inspect tensor names, dtypes, and shapes");
             println!("Options:");
             println!("  --env <path>, -e <path>       Load configuration from <path> (overrides .env and SMALLTIDE_ENV)");
-            println!("Configuration: .env in the working directory (or `serve <path>` / `--env <path>` / SMALLTIDE_ENV=path); see .env.headless.example & .env.monitor.example.");
+            println!("Configuration: .env in the working directory (or `serve <path>` / `--env <path>` / SMALLTIDE_ENV=path); see .env.<engine>.<profile>.example.");
         }
     }
 }
@@ -853,6 +961,26 @@ pub fn reject_config_flag(flag: &str) -> ! {
 }
 
 fn run_generate(args: &[String]) {
+    // Auto-dispatch to native GLM-5.3-Flash engine when SMALLTIDE_MODEL_DIR (or --model) is GLM-5-Next!
+    let mut model_dir_opt: Option<std::path::PathBuf> = std::env::var("SMALLTIDE_MODEL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    for w in args.windows(2) {
+        if w[0] == "--model" || w[0] == "-m" {
+            model_dir_opt = Some(std::path::PathBuf::from(&w[1]));
+        }
+    }
+    if let Some(ref dir) = model_dir_opt {
+        if glm5_server::is_glm5_model_dir(dir) {
+            glm5_server::run_glm5_generate(dir, args);
+            return;
+        }
+        if qwen4_server::is_qwen4_model_dir(dir) {
+            qwen4_server::run_qwen4_generate(args);
+            return;
+        }
+    }
     let mut prompt = "Explain in two concise sentences what makes Mixture-of-Experts language models fast.".to_string();
     let mut raw_prompt = false;
     let mut effort = "0".to_string();

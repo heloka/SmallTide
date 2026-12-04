@@ -45,19 +45,21 @@ extern "C" __global__ void smalltide_vit_gemm_bf16(
     uint32_t hoff = (l >> 4) * 16u;
     for (uint32_t k = 0u; k < k_cols; k += 32u) {
         uint32_t base = k + hoff;
+        bool k_ok0 = base < k_cols;
+        bool k_ok1 = (base + 8u) < k_cols;
         st_short8 a0, a1;
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
-            a0[i] = a_ok ? vit_to_bf16(xr[base + i]) : (short)0;
-            a1[i] = a_ok ? vit_to_bf16(xr[base + 8u + i]) : (short)0;
+            a0[i] = (a_ok && k_ok0) ? vit_to_bf16(xr[base + i]) : (short)0;
+            a1[i] = (a_ok && k_ok1) ? vit_to_bf16(xr[base + 8u + i]) : (short)0;
         }
         #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             st_short8 b0, b1;
             #pragma unroll
             for (uint32_t i = 0u; i < 8u; ++i) {
-                b0[i] = b_ok[j] ? static_cast<short>(wr[j][base + i]) : (short)0;
-                b1[i] = b_ok[j] ? static_cast<short>(wr[j][base + 8u + i]) : (short)0;
+                b0[i] = (b_ok[j] && k_ok0) ? static_cast<short>(wr[j][base + i]) : (short)0;
+                b1[i] = (b_ok[j] && k_ok1) ? static_cast<short>(wr[j][base + 8u + i]) : (short)0;
             }
             c[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b0, c[j]);
             c[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b1, c[j]);
@@ -90,7 +92,11 @@ extern "C" __global__ void smalltide_vit_epilogue(
     size_t i = static_cast<size_t>(r) * n_cols + n;
     float t = y[i];
     if (bias != nullptr) t += vit_bf16(bias[n]);
-    if (gelu != 0u) t = 0.5f * t * (1.0f + erff(t * 0.70710678118654752f));
+    if (gelu == 1u) {
+        t = 0.5f * t * (1.0f + erff(t * 0.70710678118654752f));
+    } else if (gelu == 2u) {
+        t = 0.5f * t * (1.0f + tanhf(0.7978845608028654f * (t + 0.044715f * t * t * t)));
+    }
     if (gamma != nullptr) t *= vit_bf16(gamma[n]);
     if (residual != nullptr) t += residual[i];
     out[i] = t;
@@ -228,5 +234,89 @@ extern "C" __global__ void __launch_bounds__(64) smalltide_vit_attn(
         float* o = out + static_cast<size_t>(qi) * heads * 64u + hd * 64u;
         #pragma unroll
         for (uint32_t d = 0u; d < 64u; ++d) o[d] = acc[d] * inv;
+    }
+}
+
+extern "C" __global__ void smalltide_vit_rope_neox(
+    float* qkv, uint32_t n_rows, uint32_t heads, uint32_t head_dim,
+    const float* __restrict__ cs, const float* __restrict__ sn
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    uint32_t half = head_dim >> 1;
+    uint32_t width = heads * head_dim;
+    float* row = qkv + static_cast<size_t>(r) * 3u * width;
+    uint32_t pairs = heads * half * 2u;
+    for (uint32_t pi = threadIdx.x; pi < pairs; pi += 256u) {
+        uint32_t which = pi / (heads * half);
+        uint32_t in = pi % (heads * half);
+        uint32_t hd = in / half;
+        uint32_t j = in % half;
+        float* p = row + which * width + hd * head_dim;
+        float c = cs[static_cast<size_t>(r) * half + j];
+        float s = sn[static_cast<size_t>(r) * half + j];
+        float x1 = p[j], x2 = p[j + half];
+        p[j]        = x1 * c - x2 * s;
+        p[j + half] = x2 * c + x1 * s;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64) smalltide_vit_attn_hd72(
+    float* __restrict__ out, const float* __restrict__ qkv, uint32_t n_rows, uint32_t heads
+) {
+    __shared__ float s_k[16 * 72];
+    __shared__ float s_v[16 * 72];
+    uint32_t t = threadIdx.x, hd = blockIdx.y;
+    uint32_t qi = blockIdx.x * 64u + t;
+    bool ok = qi < n_rows;
+    size_t stride = static_cast<size_t>(heads) * 72u * 3u;
+    size_t k_off = static_cast<size_t>(heads) * 72u + hd * 72u;
+    size_t v_off = static_cast<size_t>(heads) * 144u + hd * 72u;
+    float q[72], acc[72];
+    const float* qr = qkv + static_cast<size_t>(ok ? qi : 0u) * stride + hd * 72u;
+    const float scale = 0.11785113019775793f;
+    #pragma unroll
+    for (uint32_t d = 0u; d < 72u; ++d) {
+        q[d] = qr[d] * scale;
+        acc[d] = 0.0f;
+    }
+    float m = -1.0e30f, l = 0.0f;
+    for (uint32_t k0 = 0u; k0 < n_rows; k0 += 16u) {
+        uint32_t tn = min(16u, n_rows - k0);
+        for (uint32_t r = 0u; r < tn; ++r) {
+            const float* kr = qkv + static_cast<size_t>(k0 + r) * stride;
+            s_k[r * 72u + t] = kr[k_off + t];
+            s_v[r * 72u + t] = kr[v_off + t];
+            if (t < 8u) {
+                s_k[r * 72u + 64u + t] = kr[k_off + 64u + t];
+                s_v[r * 72u + 64u + t] = kr[v_off + 64u + t];
+            }
+        }
+        __syncthreads();
+        for (uint32_t r = 0u; r < tn; ++r) {
+            const float* kk = s_k + r * 72u;
+            const float* vv = s_v + r * 72u;
+            float s = 0.0f;
+            #pragma unroll
+            for (uint32_t d = 0u; d < 72u; ++d) s = fmaf(q[d], kk[d], s);
+            if (s > m) {
+                float sc = __expf(m - s);
+                l *= sc;
+                #pragma unroll
+                for (uint32_t d = 0u; d < 72u; ++d) acc[d] *= sc;
+                m = s;
+            }
+            float p = __expf(s - m);
+            l += p;
+            #pragma unroll
+            for (uint32_t d = 0u; d < 72u; ++d) acc[d] = fmaf(p, vv[d], acc[d]);
+        }
+        __syncthreads();
+    }
+    if (ok) {
+        float inv = 1.0f / l;
+        float* o = out + static_cast<size_t>(qi) * heads * 72u + hd * 72u;
+        #pragma unroll
+        for (uint32_t d = 0u; d < 72u; ++d) o[d] = acc[d] * inv;
     }
 }

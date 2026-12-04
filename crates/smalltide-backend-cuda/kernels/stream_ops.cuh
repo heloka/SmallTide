@@ -517,33 +517,139 @@ __device__ __forceinline__ void st_gemm_f32_few_body(
     }
 }
 
+// Tiled `K_TILE = 1024` (= GF_PIPE * 32 float4s) F32 GEMM for `m_rows <= 8`:
+// caps dynamic shared memory at `<= 32 KB` (`bm * min(k_cols, 1024) * 4`), eliminating both
+// Blackwell's >48 KB SMEM carveout flush AND the slow `rows = 7, 8` LDG fallback!
+// Grid (ceil(n_rows / (blockDim / 32))), block a multiple of 32, shared `bm * min(k_cols, 1024) * 4`.
 extern "C" __global__ void smalltide_gemm_f32_rows_few(
     float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ w,
     uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
 ) {
     extern __shared__ __align__(16) float xs_f[];
     const uint32_t bm = min(8u, m_rows);
-    const uint32_t units = (bm * k_cols) >> 2;
-    {
-        const uint8_t* xsrc = reinterpret_cast<const uint8_t*>(x);
-        uint8_t* xdst = reinterpret_cast<uint8_t*>(xs_f);
-        for (uint32_t u = threadIdx.x; u < units; u += blockDim.x) st_cp_async16(xdst + u * 16u, xsrc + u * 16u);
-        st_cp_async_commit();
-    }
     const uint32_t n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
     const bool active = n < n_rows;
     const float4* wv = reinterpret_cast<const float4*>(w + static_cast<size_t>(active ? n : 0u) * k_cols);
+    const uint32_t k_tile = min(1024u, k_cols);
+    const float4 zf = make_float4(0, 0, 0, 0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (uint32_t k0 = 0u; k0 < k_cols; k0 += 1024u) {
+        const uint32_t tk = min(1024u, k_cols - k0);
+        const uint32_t tq = tk >> 2;
+        const uint32_t units = bm * tq;
+        {
+            uint8_t* xdst = reinterpret_cast<uint8_t*>(xs_f);
+            for (uint32_t u = threadIdx.x; u < units; u += blockDim.x) {
+                uint32_t r = u / tq;
+                uint32_t q = u - r * tq;
+                const uint8_t* xsrc = reinterpret_cast<const uint8_t*>(x + static_cast<size_t>(r) * k_cols + k0 + (q << 2));
+                st_cp_async16(xdst + u * 16u, xsrc);
+            }
+            st_cp_async_commit();
+        }
+        const uint32_t q0 = k0 >> 2;
+        float4 a0[GF_PIPE];
+        #pragma unroll
+        for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+            a0[j] = (active && lane + 32u * j < tq) ? __ldg(wv + q0 + lane + 32u * j) : zf;
+        }
+        st_cp_async_wait(0u);
+        __syncthreads();
+        if (active) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+                uint32_t qi = lane + 32u * j;
+                if (qi < tq) {
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        if (r < bm) {
+                            float4 b = reinterpret_cast<const float4*>(xs_f + static_cast<size_t>(r) * tk)[qi];
+                            acc[r] = fmaf(a0[j].x, b.x, fmaf(a0[j].y, b.y, fmaf(a0[j].z, b.z, fmaf(a0[j].w, b.w, acc[r]))));
+                        }
+                    }
+                }
+            }
+        }
+        if (k0 + 1024u < k_cols) __syncthreads();
+    }
+    if (!active) return;
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        if (r < bm) {
+            float s = wave32_sum(acc[r]);
+            if (lane == 0u) y[static_cast<size_t>(r) * n_rows + n] = s;
+        }
+    }
+}
+
+// Zero-shared-memory L2-cached variant of `smalltide_gemm_f32_rows_few` for `m_rows <= 8`:
+// removes the 96 KB shared-memory cap (fixing `rows = 7, 8` fallback to slow `gemm_f32_rows` on
+// K=4096 routers!) and allows 1 warp/block (288 blocks -> full 188-SM saturation on Blackwell).
+extern "C" __global__ void smalltide_gemm_f32_rows_few_ldg(
+    float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ w,
+    uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    const uint32_t bm = min(8u, m_rows);
+    const uint32_t n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (n >= n_rows) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float4* wv = reinterpret_cast<const float4*>(w + static_cast<size_t>(n) * k_cols);
     const uint32_t nq = k_cols >> 2;
-    float4 a0[GF_PIPE];
+    const float4 zf = make_float4(0, 0, 0, 0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float4 a0[GF_PIPE], a1[GF_PIPE];
     #pragma unroll
     for (uint32_t j = 0u; j < GF_PIPE; ++j) {
-        a0[j] = (active && lane + 32u * j < nq) ? wv[lane + 32u * j] : make_float4(0, 0, 0, 0);
+        a0[j] = (lane + 32u * j < nq) ? __ldg(wv + lane + 32u * j) : zf;
     }
-    st_cp_async_wait(0u);
-    __syncthreads();
-    if (!active) return;
-    st_gemm_f32_few_body(y, xs_f, wv, a0, bm, n_rows, k_cols, n, lane);
+    for (uint32_t i0 = lane; i0 < nq; i0 += 2u * GF_PIPE * 32u) {
+        const uint32_t i1 = i0 + GF_PIPE * 32u;
+        if (i1 < nq) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < GF_PIPE; ++j) a1[j] = (i1 + 32u * j < nq) ? __ldg(wv + i1 + 32u * j) : zf;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+            uint32_t i = i0 + 32u * j;
+            if (i < nq) {
+                #pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (r < bm) {
+                        float4 b = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols) + i);
+                        acc[r] = fmaf(a0[j].x, b.x, fmaf(a0[j].y, b.y, fmaf(a0[j].z, b.z, fmaf(a0[j].w, b.w, acc[r]))));
+                    }
+                }
+            }
+        }
+        if (i1 >= nq) break;
+        const uint32_t i2 = i0 + 2u * GF_PIPE * 32u;
+        if (i2 < nq) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < GF_PIPE; ++j) a0[j] = (i2 + 32u * j < nq) ? __ldg(wv + i2 + 32u * j) : zf;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+            uint32_t i = i1 + 32u * j;
+            if (i < nq) {
+                #pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (r < bm) {
+                        float4 b = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols) + i);
+                        acc[r] = fmaf(a1[j].x, b.x, fmaf(a1[j].y, b.y, fmaf(a1[j].z, b.z, fmaf(a1[j].w, b.w, acc[r]))));
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        if (r < bm) {
+            float s = wave32_sum(acc[r]);
+            if (lane == 0u) y[static_cast<size_t>(r) * n_rows + n] = s;
+        }
+    }
 }
 
 // The same for up to 8 f32 segments (each with its own activations): a block serves

@@ -9,8 +9,16 @@ struct ExpertSlabHeaderGpu {
     uint32_t w2_weight_offset;
     uint32_t w2_scale_offset;
     uint32_t dtype_tag; // 0 = NVFP4, 1 = MXFP8
-    uint32_t _reserved[9];
+    uint32_t _reserved[9]; // [0]: optional w3 outer_scale f32 bits; [1]: bit0 = plain SwiGLU
 };
+
+__device__ __forceinline__ float slab_w3_outer(const ExpertSlabHeaderGpu* hdr) {
+    return (hdr->_reserved[0] != 0u) ? __uint_as_float(hdr->_reserved[0]) : hdr->w13_outer_scale;
+}
+
+__device__ __forceinline__ bool slab_plain_swiglu(const ExpertSlabHeaderGpu* hdr) {
+    return (hdr->_reserved[1] & 1u) != 0u;
+}
 
 __device__ __forceinline__ float softcap_tanh(float x, float cap) {
     return (cap > 0.0f) ? (cap * tanhf(x / cap)) : x;
@@ -171,7 +179,7 @@ extern "C" __global__ void smalltide_moe_w13_swiglu_indirect(
             w13_s + static_cast<size_t>(up_row) * s_row_stride,
             hidden_size,
             lane
-        ) * hdr->w13_outer_scale;
+        ) * slab_w3_outer(hdr);
     } else {
         // MXFP8: on-disk safetensors stores [N, K/32] UE8M0 scales
         size_t w_row_stride = hidden_size;
@@ -193,8 +201,10 @@ extern "C" __global__ void smalltide_moe_w13_swiglu_indirect(
     }
 
     if (lane == 0u) {
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_softcap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_softcap;
         mid[static_cast<size_t>(k_idx) * intermediate_size + row] =
-            situ_f32(gate_val, up_val, gate_softcap, up_softcap);
+            situ_f32(gate_val, up_val, gc, uc);
     }
 }
 
@@ -366,8 +376,12 @@ extern "C" __global__ void smalltide_moe_w13_decode(
     size_t srow = (hdr->dtype_tag == 0u) ? (hidden >> 4) : (hidden >> 5);
     float g = moe_row_dot(hdr->dtype_tag, w + (2u * r) * wrow, sc + (2u * r) * srow, x, hidden, lane);
     float u = moe_row_dot(hdr->dtype_tag, w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, lane);
-    if (hdr->dtype_tag == 0u) { g *= hdr->w13_outer_scale; u *= hdr->w13_outer_scale; }
-    if (lane == 0u) mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gate_cap, up_cap);
+    if (hdr->dtype_tag == 0u) { g *= hdr->w13_outer_scale; u *= slab_w3_outer(hdr); }
+    if (lane == 0u) {
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
+        mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gc, uc);
+    }
 }
 
 //   tmp[k][h] = w2_h . mid[k] (unweighted; 0 for a skipped expert).
@@ -443,8 +457,10 @@ struct MoeBlockCtx {
     const uint8_t* w;
     const uint8_t* sc;
     float outer;
+    float outer_u;
     uint32_t tag;
     uint32_t valid;
+    uint32_t plain_swiglu;
 };
 
 __device__ __forceinline__ void moe3_resolve(MoeBlockCtx* ctx, const uint8_t* __restrict__ pool,
@@ -460,6 +476,8 @@ __device__ __forceinline__ void moe3_resolve(MoeBlockCtx* ctx, const uint8_t* __
             ctx->sc = slab + (w13 ? hdr->w13_scale_offset : hdr->w2_scale_offset);
             ctx->tag = hdr->dtype_tag;
             ctx->outer = (hdr->dtype_tag == 0u) ? (w13 ? hdr->w13_outer_scale : hdr->w2_outer_scale) : 1.0f;
+            ctx->outer_u = (hdr->dtype_tag == 0u && w13) ? slab_w3_outer(hdr) : ctx->outer;
+            ctx->plain_swiglu = slab_plain_swiglu(hdr) ? 1u : 0u;
         }
     }
     __syncthreads();
@@ -519,7 +537,11 @@ extern "C" __global__ void smalltide_moe_w13_decode3(
         float g, u;
         moe3_row_dot2(ctx.tag, ctx.w + (2u * r) * wrow, ctx.sc + (2u * r) * srow,
                       ctx.w + (2u * r + 1u) * wrow, ctx.sc + (2u * r + 1u) * srow, xs, hidden, lane, &g, &u);
-        if (lane == 0u) mid[static_cast<size_t>(k) * inter + r] = situ_f32(g * ctx.outer, u * ctx.outer, gate_cap, up_cap);
+        if (lane == 0u) {
+            float gc = ctx.plain_swiglu ? 0.0f : gate_cap;
+            float uc = ctx.plain_swiglu ? 0.0f : up_cap;
+            mid[static_cast<size_t>(k) * inter + r] = situ_f32(g * ctx.outer, u * ctx.outer_u, gc, uc);
+        }
     }
 }
 
@@ -677,9 +699,12 @@ extern "C" __global__ void smalltide_moe_w13_rows(
     moe_row_dot_rows(hdr->dtype_tag, w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, xrow, nr, hidden, lane, u);
     if (lane == 0u) {
         float os = (hdr->dtype_tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+        float osu = (hdr->dtype_tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
         #pragma unroll
         for (uint32_t i = 0u; i < MOE_MAXR; ++i) {
-            if (i < nr) mid[static_cast<size_t>(members[i]) * inter + r] = situ_f32(g[i] * os, u[i] * os, gate_cap, up_cap);
+            if (i < nr) mid[static_cast<size_t>(members[i]) * inter + r] = situ_f32(g[i] * os, u[i] * osu, gc, uc);
         }
     }
 }

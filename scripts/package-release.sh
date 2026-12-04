@@ -75,7 +75,7 @@ mkdir -p "$STAGE_DIR/scripts" "$STAGE_DIR/profiles" "$STAGE_DIR/bench"
 install -m 755 "$EXE_PATH" "$STAGE_DIR/smalltide-cli"
 
 # Launcher, config templates, docs & license
-for f in smalltide.sh .env.cuda-16gb-headless.example .env.cuda-16gb-monitor.example .env.cuda-24gb.example .env.rtx-5090.example .env.rtx-pro-6000.example .env.headless.example .env.monitor.example README.md LICENSE LIMITATIONS.md CREDITS.md VERSION; do
+for f in smalltide.sh .env.inkling2.cuda-16gb-headless.example .env.inkling2.cuda-16gb-monitor.example .env.inkling2.cuda-24gb.example .env.inkling2.rtx-5090.example .env.inkling2.rtx-pro-6000.example .env.inkling2.headless.example .env.inkling2.monitor.example .env.qwen4.cuda-16gb-headless.example .env.qwen4.cuda-16gb-monitor.example .env.qwen4.cuda-24gb.example .env.qwen4.rtx-5090.example .env.qwen4.rtx-pro-6000.example .env.qwen4.headless.example .env.qwen4.monitor.example README.md LICENSE LIMITATIONS.md CREDITS.md VERSION; do
     [[ -f "$f" ]] || die "Missing required release file: $f"
     cp -p "$f" "$STAGE_DIR/$f"
 done

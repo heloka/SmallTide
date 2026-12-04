@@ -1,4 +1,4 @@
-//! Prompt prefix cache for the server engine: many conversations, one live sequence per lane.
+﻿//! Prompt prefix cache for the server engine: many conversations, one live sequence per lane.
 //!
 //! Each engine lane holds one live sequence (`live[lane]` tokens). Snapshots capture the engine
 //! state after a token prefix: the sliding-window KV rings, short-conv histories and the global

@@ -230,6 +230,9 @@ extern "C" __global__ void smalltide_gemv_mxfp8_f32(
 #include "gemm_staged_ops.cuh"
 #include "drafter_ops.cuh"
 #include "vision_ops.cuh"
+#include "exl3_ops.cuh"
+#include "glm5_ops.cuh"
+#include "qwen4_ops.cuh"
 
 // ---------------------------------------------------------------------------
 // 3. Multi-Segment GEMV & Tensor Core Multi-Segment GEMM
@@ -449,35 +452,47 @@ __device__ __forceinline__ void gemv_multi_wmma_rg(GemvMultiArgs a, uint32_t m_r
         if constexpr (RG == 1u) {
             if (m_rows <= 8u) {
                 uint32_t k_step = kw * 64u;
-                for (uint32_t k = warp * 64u; k < sg.k_cols; k += k_step) {
-                    uint32_t kb = k + tid * 16u;
-                    uint4 wl = blo ? *reinterpret_cast<const uint4*>(wlo + kb) : zero4;
-                    uint4 wh = bhi ? *reinterpret_cast<const uint4*>(whi + kb) : zero4;
-                    const float4* xp = reinterpret_cast<const float4*>(xr0[0] + kb);
-                    float4 x0 = ok0[0] ? xp[0] : make_float4(0, 0, 0, 0);
-                    float4 x1 = ok0[0] ? xp[1] : make_float4(0, 0, 0, 0);
-                    float4 x2 = ok0[0] ? xp[2] : make_float4(0, 0, 0, 0);
-                    float4 x3 = ok0[0] ? xp[3] : make_float4(0, 0, 0, 0);
-                    st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x >> 16)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x >> 16)));
-                    st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y >> 16)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y >> 16)));
-                    st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z >> 16)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z >> 16)));
-                    st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w >> 16)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w & 0xFFFFu)),
-                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w >> 16)));
+                uint32_t k0 = warp * 64u;
+                if (k0 < sg.k_cols) {
+                    uint32_t kb = k0 + tid * 16u;
+                    uint4 wl = blo ? __ldg(reinterpret_cast<const uint4*>(wlo + kb)) : zero4;
+                    uint4 wh = bhi ? __ldg(reinterpret_cast<const uint4*>(whi + kb)) : zero4;
+                    for (uint32_t k = k0; k < sg.k_cols; k += k_step) {
+                        uint32_t kn = k + k_step;
+                        uint4 wl_n = zero4, wh_n = zero4;
+                        if (kn < sg.k_cols) {
+                            uint32_t kbn = kn + tid * 16u;
+                            wl_n = blo ? __ldg(reinterpret_cast<const uint4*>(wlo + kbn)) : zero4;
+                            wh_n = bhi ? __ldg(reinterpret_cast<const uint4*>(whi + kbn)) : zero4;
+                        }
+                        const float4* xp = reinterpret_cast<const float4*>(xr0[0] + k + tid * 16u);
+                        float4 x0 = ok0[0] ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+                        float4 x1 = ok0[0] ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+                        float4 x2 = ok0[0] ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+                        float4 x3 = ok0[0] ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+                        st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x >> 16)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x >> 16)));
+                        st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y >> 16)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y >> 16)));
+                        st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z >> 16)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z >> 16)));
+                        st_mma_16x16x16_f16(c[0], pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w >> 16)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w >> 16)));
+                        wl = wl_n;
+                        wh = wh_n;
+                    }
                 }
                 if (kw > 1u) {
                     __shared__ float4 s_red[8][32];
@@ -491,6 +506,47 @@ __device__ __forceinline__ void gemv_multi_wmma_rg(GemvMultiArgs a, uint32_t m_r
                         store_mma_tile_scaled(sg.y, sg.scale, m_rows, sg.n_rows, 0u, n_local, g, tid, c[0]);
                     }
                 } else {
+                    store_mma_tile_scaled(sg.y, sg.scale, m_rows, sg.n_rows, 0u, n_local, g, tid, c[0]);
+                }
+                return;
+            }
+            if (kw > 1u) {
+                uint32_t k_step = kw * 64u;
+                for (uint32_t k = warp * 64u; k < sg.k_cols; k += k_step) {
+                    uint32_t kb = k + tid * 16u;
+                    uint4 wl = blo ? *reinterpret_cast<const uint4*>(wlo + kb) : zero4;
+                    uint4 wh = bhi ? *reinterpret_cast<const uint4*>(whi + kb) : zero4;
+                    const float4* xp0 = reinterpret_cast<const float4*>(xr0[0] + kb);
+                    const float4* xp1 = reinterpret_cast<const float4*>(xr1[0] + kb);
+                    uint32_t wlw[4] = {wl.x, wl.y, wl.z, wl.w};
+                    uint32_t whw[4] = {wh.x, wh.y, wh.z, wh.w};
+                    #pragma unroll
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        float4 xa = ok0[0] ? xp0[s] : make_float4(0, 0, 0, 0);
+                        float4 xb = ok1[0] ? xp1[s] : make_float4(0, 0, 0, 0);
+                        st_mma_16x16x16_f16(c[0],
+                            pack_f16x2_rn(xa.x, xa.y), pack_f16x2_rn(xb.x, xb.y),
+                            pack_f16x2_rn(xa.z, xa.w), pack_f16x2_rn(xb.z, xb.w),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wlw[s] & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(wlw[s] >> 16)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(whw[s] & 0xFFFFu)),
+                            decode_fp8x2_half2_bits(static_cast<uint16_t>(whw[s] >> 16)));
+                    }
+                }
+                __shared__ float4 s_red_lo[8][32];
+                __shared__ float4 s_red_hi[8][32];
+                if (warp > 0u) {
+                    s_red_lo[warp][l] = make_float4(c[0].v[0], c[0].v[1], c[0].v[4], c[0].v[5]);
+                    s_red_hi[warp][l] = make_float4(c[0].v[2], c[0].v[3], c[0].v[6], c[0].v[7]);
+                }
+                __syncthreads();
+                if (warp == 0u) {
+                    for (uint32_t w = 1u; w < kw; ++w) {
+                        float4 r0 = s_red_lo[w][l];
+                        float4 r1 = s_red_hi[w][l];
+                        c[0].v[0] += r0.x; c[0].v[1] += r0.y; c[0].v[4] += r0.z; c[0].v[5] += r0.w;
+                        c[0].v[2] += r1.x; c[0].v[3] += r1.y; c[0].v[6] += r1.z; c[0].v[7] += r1.w;
+                    }
                     store_mma_tile_scaled(sg.y, sg.scale, m_rows, sg.n_rows, 0u, n_local, g, tid, c[0]);
                 }
                 return;
@@ -553,6 +609,78 @@ __device__ __forceinline__ void gemv_multi_wmma_rg(GemvMultiArgs a, uint32_t m_r
 extern "C" __global__ void smalltide_gemv_multi_wmma(GemvMultiArgs a, uint32_t m_rows) { gemv_multi_wmma_rg<1u>(a, m_rows); }
 extern "C" __global__ void smalltide_gemv_multi_wmma_m32(GemvMultiArgs a, uint32_t m_rows) { gemv_multi_wmma_rg<2u>(a, m_rows); }
 extern "C" __global__ void smalltide_gemv_multi_wmma_m64(GemvMultiArgs a, uint32_t m_rows) { gemv_multi_wmma_rg<4u>(a, m_rows); }
+
+// High-occupancy N=8 multi-segment FP8 WMMA kernel for small decode/verify batches (`m_rows <= 8`, `k_cols % 64 == 0`).
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_multi_wmma_n8(GemvMultiArgs a, uint32_t m_rows) {
+    uint32_t warp = threadIdx.x >> 5, l = threadIdx.x & 31u;
+    uint32_t g = l >> 2, tid = l & 3u;
+    uint32_t kw = blockDim.x >> 5;
+    uint32_t n0 = blockIdx.x * 8u;
+    if (n0 >= a.total_rows) return;
+    uint32_t si = 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        if (i < a.n_seg && n0 >= a.seg[i].row_start) si = i;
+    }
+    const GemvSeg sg = a.seg[si];
+    uint32_t n_local = n0 - sg.row_start;
+    uint32_t nl = n_local + g;
+    bool blo = nl < sg.n_rows;
+    const uint8_t* wlo = reinterpret_cast<const uint8_t*>(sg.w) + static_cast<size_t>(blo ? nl : 0u) * sg.k_cols;
+    bool oka = g < m_rows;
+    const float* xr0 = sg.x + static_cast<size_t>(oka ? g : 0u) * sg.k_cols;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t k_step = kw * 64u;
+    uint32_t k0 = warp * 64u;
+    if (k0 < sg.k_cols) {
+        uint4 w0 = blo ? __ldg(reinterpret_cast<const uint4*>(wlo + k0 + tid * 16u)) : zero4;
+        uint32_t k1 = k0 + k_step;
+        uint4 w1 = (blo && k1 < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(wlo + k1 + tid * 16u)) : zero4;
+        for (uint32_t k = k0; k < sg.k_cols; k += k_step) {
+            uint32_t k2 = k + 2u * k_step;
+            uint4 w2 = (blo && k2 < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(wlo + k2 + tid * 16u)) : zero4;
+            const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+            float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+            float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+            float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+            float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w >> 16)), d0, d1, d2, d3);
+            w0 = w1;
+            w1 = w2;
+        }
+    }
+    if (kw > 1u) {
+        __shared__ float2 s_red[8][32];
+        if (warp > 0u) s_red[warp][l] = make_float2(d0, d1);
+        __syncthreads();
+        if (warp != 0u) return;
+        for (uint32_t w = 1u; w < kw; ++w) {
+            float2 r = s_red[w][l];
+            d0 += r.x;
+            d1 += r.y;
+        }
+    }
+    if (g < m_rows) {
+        uint32_t c0 = n_local + tid * 2u;
+        uint32_t c1 = c0 + 1u;
+        float* yr = sg.y + static_cast<size_t>(g) * sg.n_rows;
+        if (c0 < sg.n_rows) yr[c0] = d0 * (sg.scale ? __ldg(sg.scale + c0) : 1.0f);
+        if (c1 < sg.n_rows) yr[c1] = d1 * (sg.scale ? __ldg(sg.scale + c1) : 1.0f);
+    }
+}
 
 template <uint32_t RG>
 __device__ __forceinline__ void gemv_multi_wmma_bf16_rg(GemvMultiArgs a, uint32_t m_rows) {

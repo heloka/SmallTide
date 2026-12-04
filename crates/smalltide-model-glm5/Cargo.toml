@@ -1,0 +1,13 @@
+[package]
+name = "smalltide-model-glm5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+smalltide-core = { path = "../smalltide-core" }
+smalltide-io = { path = "../smalltide-io" }
+smalltide-backend-cpu = { path = "../smalltide-backend-cpu" }
+smalltide-backend-cuda = { path = "../smalltide-backend-cuda" }
+serde.workspace = true
+serde_json.workspace = true

@@ -122,12 +122,12 @@ fn engine_error(what: &str, msg: &str) -> String {
     line
 }
 
-/// `max_tokens` when a request gives none: `SMALLTIDE_MAX_TOKENS` (default 48K); the lane's
+/// `max_tokens` when a request gives none: `SMALLTIDE_MAX_TOKENS` (default 128K); the lane's
 /// context still bounds it.
 fn default_max_tokens() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("SMALLTIDE_MAX_TOKENS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(48 * 1024)
+        std::env::var("SMALLTIDE_MAX_TOKENS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(128 * 1024)
     })
 }
 

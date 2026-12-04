@@ -521,10 +521,13 @@ extern "C" __global__ void smalltide_moe_w13_grouped(
             moe_dot_mxfp8_multi(ua, x, s_rows, np, w13 + (2u * r + 1u) * ws, s13 + (2u * r + 1u) * ss, hidden, hidden, lane);
         }
         float osc = (hdr->dtype_tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+        float osc_u = (hdr->dtype_tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
         for (uint32_t pi = 0u; pi < np; ++pi) {
             float g = wave32_sum(ga[pi]) * osc;
-            float u = wave32_sum(ua[pi]) * osc;
-            if (lane == 0u) mid[static_cast<size_t>(s_pairs[pi]) * inter + r] = situ_f32(g, u, gate_cap, up_cap);
+            float u = wave32_sum(ua[pi]) * osc_u;
+            if (lane == 0u) mid[static_cast<size_t>(s_pairs[pi]) * inter + r] = situ_f32(g, u, gc, uc);
         }
     }
 }
@@ -656,17 +659,20 @@ extern "C" __global__ void smalltide_moe_w13_grouped_wmma(
         st_mma_16x16x16_f16(c, a0, a1, a2, a3, b0l, b1l, b0h, b1h);
     }
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     uint32_t r0 = (n0 >> 1) + tid;
     uint32_t r1 = (n0 >> 1) + 4u + tid;
     if (ok0) {
         size_t base = static_cast<size_t>(s_pairs[g]) * inter;
-        if (r0 < inter) mid[base + r0] = situ_f32(c.v[0] * osc, c.v[1] * osc, gate_cap, up_cap);
-        if (r1 < inter) mid[base + r1] = situ_f32(c.v[4] * osc, c.v[5] * osc, gate_cap, up_cap);
+        if (r0 < inter) mid[base + r0] = situ_f32(c.v[0] * osc, c.v[1] * osc_u, gc, uc);
+        if (r1 < inter) mid[base + r1] = situ_f32(c.v[4] * osc, c.v[5] * osc_u, gc, uc);
     }
     if (ok1) {
         size_t base = static_cast<size_t>(s_pairs[g + 8u]) * inter;
-        if (r0 < inter) mid[base + r0] = situ_f32(c.v[2] * osc, c.v[3] * osc, gate_cap, up_cap);
-        if (r1 < inter) mid[base + r1] = situ_f32(c.v[6] * osc, c.v[7] * osc, gate_cap, up_cap);
+        if (r0 < inter) mid[base + r0] = situ_f32(c.v[2] * osc, c.v[3] * osc_u, gc, uc);
+        if (r1 < inter) mid[base + r1] = situ_f32(c.v[6] * osc, c.v[7] * osc_u, gc, uc);
     }
 }
 
@@ -911,7 +917,7 @@ __device__ __forceinline__ void moe_w13_m64_body(
     const uint32_t* s_pairs, uint32_t np, uint32_t tag,
     const uint8_t* __restrict__ w_lo, const uint8_t* __restrict__ s_lo,
     const uint8_t* __restrict__ w_hi, const uint8_t* __restrict__ s_hi,
-    float osc, uint32_t n0, uint32_t g, uint32_t tid, uint32_t hidden, uint32_t inter,
+    float osc, float osc_u, uint32_t n0, uint32_t g, uint32_t tid, uint32_t hidden, uint32_t inter,
     float gate_cap, float up_cap
 ) {
     const __half* ar0[MG];
@@ -932,13 +938,13 @@ __device__ __forceinline__ void moe_w13_m64_body(
     for (uint32_t mg = 0u; mg < MG; ++mg) {
         if (ok0[mg]) {
             size_t base = static_cast<size_t>(s_pairs[16u * mg + g]) * inter;
-            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[0] * osc, c[mg].v[1] * osc, gate_cap, up_cap));
-            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[4] * osc, c[mg].v[5] * osc, gate_cap, up_cap));
+            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[0] * osc, c[mg].v[1] * osc_u, gate_cap, up_cap));
+            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[4] * osc, c[mg].v[5] * osc_u, gate_cap, up_cap));
         }
         if (!SKIP_HI && ok1[mg]) {
             size_t base = static_cast<size_t>(s_pairs[16u * mg + g + 8u]) * inter;
-            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[2] * osc, c[mg].v[3] * osc, gate_cap, up_cap));
-            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[6] * osc, c[mg].v[7] * osc, gate_cap, up_cap));
+            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[2] * osc, c[mg].v[3] * osc_u, gate_cap, up_cap));
+            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[6] * osc, c[mg].v[7] * osc_u, gate_cap, up_cap));
         }
     }
 }
@@ -968,10 +974,13 @@ extern "C" __global__ void smalltide_moe_w13_grouped_wmma2(
     const uint8_t* w_hi = slab + hdr->w13_weight_offset + (n0 + 8u + g) * wrow;
     const uint8_t* s_hi = slab + hdr->w13_scale_offset  + (n0 + 8u + g) * srow;
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     if (np <= 8u) {
-        moe_w13_m64_body<1u, true>(mid16, x16, s_pairs, np, tag, w_lo, s_lo, w_hi, s_hi, osc, n0, g, tid, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<1u, true>(mid16, x16, s_pairs, np, tag, w_lo, s_lo, w_hi, s_hi, osc, osc_u, n0, g, tid, hidden, inter, gc, uc);
     } else {
-        moe_w13_m64_body<1u, false>(mid16, x16, s_pairs, np, tag, w_lo, s_lo, w_hi, s_hi, osc, n0, g, tid, hidden, inter, gate_cap, up_cap);
+        moe_w13_m64_body<1u, false>(mid16, x16, s_pairs, np, tag, w_lo, s_lo, w_hi, s_hi, osc, osc_u, n0, g, tid, hidden, inter, gc, uc);
     }
 }
 
@@ -1189,7 +1198,7 @@ __device__ __forceinline__ void moe_w13_smem_m64_run(
     const uint32_t* s_pairs, uint4* s_x, uint4* s_w, uint8_t* s_s, uint32_t np, uint32_t tag,
     const uint8_t* __restrict__ w_blk, const uint8_t* __restrict__ s_blk,
     size_t wrow, size_t srow, uint32_t n_valid,
-    float osc, uint32_t n0, uint32_t warp, uint32_t g, uint32_t tid,
+    float osc, float osc_u, uint32_t n0, uint32_t warp, uint32_t g, uint32_t tid,
     uint32_t hidden, uint32_t inter, float gate_cap, float up_cap, bool active
 ) {
     MmaTile16x16 c[MG];
@@ -1203,13 +1212,13 @@ __device__ __forceinline__ void moe_w13_smem_m64_run(
         uint32_t m0 = 16u * mg + g, m1 = m0 + 8u;
         if (m0 < np) {
             size_t base = static_cast<size_t>(s_pairs[m0]) * inter;
-            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[0] * osc, c[mg].v[1] * osc, gate_cap, up_cap));
-            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[4] * osc, c[mg].v[5] * osc, gate_cap, up_cap));
+            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[0] * osc, c[mg].v[1] * osc_u, gate_cap, up_cap));
+            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[4] * osc, c[mg].v[5] * osc_u, gate_cap, up_cap));
         }
         if (m1 < np) {
             size_t base = static_cast<size_t>(s_pairs[m1]) * inter;
-            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[2] * osc, c[mg].v[3] * osc, gate_cap, up_cap));
-            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[6] * osc, c[mg].v[7] * osc, gate_cap, up_cap));
+            if (r0 < inter) mid16[base + r0] = __float2half_rn(situ_f32(c[mg].v[2] * osc, c[mg].v[3] * osc_u, gate_cap, up_cap));
+            if (r1 < inter) mid16[base + r1] = __float2half_rn(situ_f32(c[mg].v[6] * osc, c[mg].v[7] * osc_u, gate_cap, up_cap));
         }
     }
 }
@@ -1243,14 +1252,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void smalltide_moe_w13_grouped_w
     const uint8_t* w_blk = slab + hdr->w13_weight_offset + static_cast<size_t>(block_n0) * wrow;
     const uint8_t* s_blk = slab + hdr->w13_scale_offset  + static_cast<size_t>(block_n0) * srow;
     float osc = (tag == 0u) ? hdr->w13_outer_scale : 1.0f;
+    float osc_u = (tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
+    float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+    float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
     if (np <= 16u) {
-        moe_w13_smem_m64_run<1u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, n0, warp, g, tid, hidden, inter, gate_cap, up_cap, active);
+        moe_w13_smem_m64_run<1u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, osc_u, n0, warp, g, tid, hidden, inter, gc, uc, active);
     } else if (np <= 32u) {
-        moe_w13_smem_m64_run<2u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, n0, warp, g, tid, hidden, inter, gate_cap, up_cap, active);
+        moe_w13_smem_m64_run<2u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, osc_u, n0, warp, g, tid, hidden, inter, gc, uc, active);
     } else if (np <= 48u) {
-        moe_w13_smem_m64_run<3u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, n0, warp, g, tid, hidden, inter, gate_cap, up_cap, active);
+        moe_w13_smem_m64_run<3u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, osc_u, n0, warp, g, tid, hidden, inter, gc, uc, active);
     } else {
-        moe_w13_smem_m64_run<4u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, n0, warp, g, tid, hidden, inter, gate_cap, up_cap, active);
+        moe_w13_smem_m64_run<4u>(mid16, x16, s_pairs, s_x, s_w, s_s, np, tag, w_blk, s_blk, wrow, srow, n_valid, osc, osc_u, n0, warp, g, tid, hidden, inter, gc, uc, active);
     }
 }
 
@@ -2153,35 +2165,47 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_small(
     if ((k_cols & 63u) == 0u) {
         if (m_rows <= 8u) {
             uint32_t k_step = kw * 64u;
-            for (uint32_t k = warp * 64u; k < k_cols; k += k_step) {
-                uint32_t kb = k + tid * 16u;
-                uint4 wl = b0l ? *reinterpret_cast<const uint4*>(w0l + kb) : zero4;
-                uint4 wh = b0h ? *reinterpret_cast<const uint4*>(w0h + kb) : zero4;
-                const float4* xp = reinterpret_cast<const float4*>(xr0 + kb);
-                float4 x0 = oka ? xp[0] : make_float4(0, 0, 0, 0);
-                float4 x1 = oka ? xp[1] : make_float4(0, 0, 0, 0);
-                float4 x2 = oka ? xp[2] : make_float4(0, 0, 0, 0);
-                float4 x3 = oka ? xp[3] : make_float4(0, 0, 0, 0);
-                st_mma_16x16x16_f16(c0, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x >> 16)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x >> 16)));
-                st_mma_16x16x16_f16(c0, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y >> 16)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y >> 16)));
-                st_mma_16x16x16_f16(c0, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z >> 16)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z >> 16)));
-                st_mma_16x16x16_f16(c0, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w >> 16)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w & 0xFFFFu)),
-                    decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w >> 16)));
+            uint32_t k0 = warp * 64u;
+            if (k0 < k_cols) {
+                uint32_t kb = k0 + tid * 16u;
+                uint4 wl = b0l ? __ldg(reinterpret_cast<const uint4*>(w0l + kb)) : zero4;
+                uint4 wh = b0h ? __ldg(reinterpret_cast<const uint4*>(w0h + kb)) : zero4;
+                for (uint32_t k = k0; k < k_cols; k += k_step) {
+                    uint32_t kn = k + k_step;
+                    uint4 wl_n = zero4, wh_n = zero4;
+                    if (kn < k_cols) {
+                        uint32_t kbn = kn + tid * 16u;
+                        wl_n = b0l ? __ldg(reinterpret_cast<const uint4*>(w0l + kbn)) : zero4;
+                        wh_n = b0h ? __ldg(reinterpret_cast<const uint4*>(w0h + kbn)) : zero4;
+                    }
+                    const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+                    float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+                    float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+                    float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+                    float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+                    st_mma_16x16x16_f16(c0, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.x >> 16)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.x >> 16)));
+                    st_mma_16x16x16_f16(c0, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.y >> 16)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.y >> 16)));
+                    st_mma_16x16x16_f16(c0, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.z >> 16)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.z >> 16)));
+                    st_mma_16x16x16_f16(c0, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wl.w >> 16)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(wh.w >> 16)));
+                    wl = wl_n;
+                    wh = wh_n;
+                }
             }
             if (kw > 1u) {
                 __shared__ float4 s_red[8][32];
@@ -2199,7 +2223,8 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_small(
             }
             return;
         } else {
-            for (uint32_t k = 0u; k < k_cols; k += 64u) {
+            uint32_t k_step = kw * 64u;
+            for (uint32_t k = warp * 64u; k < k_cols; k += k_step) {
                 uint32_t kb = k + tid * 16u;
                 uint4 wl = b0l ? *reinterpret_cast<const uint4*>(w0l + kb) : zero4;
                 uint4 wh = b0h ? *reinterpret_cast<const uint4*>(w0h + kb) : zero4;
@@ -2220,6 +2245,27 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_small(
                         decode_fp8x2_half2_bits(static_cast<uint16_t>(whw[s] >> 16)));
                 }
             }
+            if (kw > 1u) {
+                __shared__ float4 s_red0[8][32];
+                __shared__ float4 s_red1[8][32];
+                if (warp > 0u) {
+                    s_red0[warp][l] = make_float4(c0.v[0], c0.v[1], c0.v[4], c0.v[5]);
+                    s_red1[warp][l] = make_float4(c0.v[2], c0.v[3], c0.v[6], c0.v[7]);
+                }
+                __syncthreads();
+                if (warp == 0u) {
+                    for (uint32_t w = 1u; w < kw; ++w) {
+                        float4 r0 = s_red0[w][l];
+                        float4 r1 = s_red1[w][l];
+                        c0.v[0] += r0.x; c0.v[1] += r0.y; c0.v[4] += r0.z; c0.v[5] += r0.w;
+                        c0.v[2] += r1.x; c0.v[3] += r1.y; c0.v[6] += r1.z; c0.v[7] += r1.w;
+                    }
+                    store_mma_tile_scaled(y, row_scale, m_rows, n_rows, 0u, n0, g, tid, c0);
+                }
+            } else {
+                store_mma_tile_scaled(y, row_scale, m_rows, n_rows, 0u, n0, g, tid, c0);
+            }
+            return;
         }
     } else {
         for (uint32_t k = 0u; k < k_cols; k += 16u) {
@@ -2238,6 +2284,76 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_small(
         }
     }
     store_mma_tile_scaled(y, row_scale, m_rows, n_rows, 0u, n0, g, tid, c0);
+}
+
+// High-occupancy N=8 FP8 WMMA kernel for small decode/verify batches (`m_rows <= 8`, `k_cols % 64 == 0`).
+// Doubles grid parallelism on 188-SM Blackwell (eliminating wave quantization on N=3072/4096) with
+// 2-ahead __ldg weight prefetch, half the register pressure, and 2 KB shared reduction.
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemm_fp8_rows_wmma_n8(
+    float* __restrict__ y, const float* __restrict__ x, const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    uint32_t warp = threadIdx.x >> 5, l = threadIdx.x & 31u;
+    uint32_t g = l >> 2, tid = l & 3u;
+    uint32_t kw = blockDim.x >> 5;
+    uint32_t n0 = blockIdx.x * 8u;
+    if (n0 >= n_rows) return;
+    bool oka = g < m_rows;
+    const float* xr0 = x + static_cast<size_t>(oka ? g : 0u) * k_cols;
+    uint32_t n0l = n0 + g;
+    bool b0l = n0l < n_rows;
+    const uint8_t* w0l = w_fp8 + static_cast<size_t>(b0l ? n0l : 0u) * k_cols;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t k_step = kw * 64u;
+    uint32_t k0 = warp * 64u;
+    if (k0 < k_cols) {
+        uint4 w0 = b0l ? __ldg(reinterpret_cast<const uint4*>(w0l + k0 + tid * 16u)) : zero4;
+        uint32_t k1 = k0 + k_step;
+        uint4 w1 = (b0l && k1 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k1 + tid * 16u)) : zero4;
+        for (uint32_t k = k0; k < k_cols; k += k_step) {
+            uint32_t k2 = k + 2u * k_step;
+            uint4 w2 = (b0l && k2 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k2 + tid * 16u)) : zero4;
+            const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+            float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+            float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+            float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+            float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z >> 16)), d0, d1, d2, d3);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w & 0xFFFFu)),
+                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w >> 16)), d0, d1, d2, d3);
+            w0 = w1;
+            w1 = w2;
+        }
+    }
+    if (kw > 1u) {
+        __shared__ float2 s_red[8][32];
+        if (warp > 0u) s_red[warp][l] = make_float2(d0, d1);
+        __syncthreads();
+        if (warp != 0u) return;
+        for (uint32_t w = 1u; w < kw; ++w) {
+            float2 r = s_red[w][l];
+            d0 += r.x;
+            d1 += r.y;
+        }
+    }
+    if (g < m_rows) {
+        uint32_t c0 = n0 + tid * 2u;
+        uint32_t c1 = c0 + 1u;
+        float* yr = y + static_cast<size_t>(g) * n_rows;
+        if (c0 < n_rows) yr[c0] = d0 * (row_scale ? __ldg(row_scale + c0) : 1.0f);
+        if (c1 < n_rows) yr[c1] = d1 * (row_scale ? __ldg(row_scale + c1) : 1.0f);
+    }
 }
 
 extern "C" __global__ void smalltide_gemv_fp8_rows(
