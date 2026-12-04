@@ -46,7 +46,9 @@ experiments/
 .env.cuda-24gb
 .env.cuda-16gb-headless
 .env.cuda-16gb-monitor
+.env.inkling2
 .env.inkling2.*
+.env.qwen4
 .env.qwen4.*
 .env.glm5*
 !.env.*.example

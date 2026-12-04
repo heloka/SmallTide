@@ -88,14 +88,15 @@ find_python() {
 
 show_help() {
     cat <<'EOF'
-SmallTide - Adaptive native-weight MoE inference for Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Linux)
+SmallTide - Adaptive native-weight MoE inference for Qwen4-35B-A3B & Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Linux)
 
 Usage: ./smalltide.sh <command> [args...]
 
 Commands:
-  setup [--serve] [--force] [--stock]  Auto-detect GPU/VRAM/RAM -> .env, download checkpoint if missing, pack experts.stide
-  auto-profile [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env for Inkling-2-Mini
-  serve [env-file]                     Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
+  setup [--serve] [--force] [--stock]            Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
+  setup-qwen4 [--serve] [--force] [--skip-dflash2] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)
+  auto-profile [--qwen4] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
+  serve [env-file]                               Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
   probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth
   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
@@ -182,6 +183,77 @@ cmd_setup() {
     fi
 }
 
+cmd_setup_qwen4() {
+    local exe serve_after=0 force_profile=0 skip_dflash2=0 custom_repo=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --serve)        serve_after=1 ;;
+            --force)        force_profile=1 ;;
+            --skip-dflash2) skip_dflash2=1 ;;
+            --repo)         shift; custom_repo="${1:-}" ;;
+            *) die "unknown setup-qwen4 option: $1" ;;
+        esac
+        shift
+    done
+
+    exe="$(resolve_exe)"
+    local qwen_env="$ROOT/.env.qwen4"
+    echo
+    echo "[setup-qwen4] 1/3 Probing GPU, free VRAM, and host RAM to generate .env.qwen4..."
+    local ap_args=(auto-profile --qwen4 --out "$qwen_env")
+    [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
+    [[ "$skip_dflash2" -eq 1 ]] && ap_args+=(--skip-dflash2)
+    "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
+
+    if [[ ! -f "$ROOT/.env" ]]; then
+        cp -p "$qwen_env" "$ROOT/.env"
+        echo "[setup-qwen4] Also copied .env.qwen4 -> .env (default profile)"
+    fi
+
+    local model_rel dflash2_rel model_dir dflash2_dir
+    model_rel="${SMALLTIDE_MODEL_DIR:-$(read_dotenv_value "$qwen_env" SMALLTIDE_MODEL_DIR models/Qwen4-35B-A3B-NVFP4)}"
+    if [[ "$model_rel" == /* ]]; then model_dir="$model_rel"; else model_dir="$ROOT/$model_rel"; fi
+    dflash2_rel="${SMALLTIDE_DFLASH2_DIR:-$(read_dotenv_value "$qwen_env" SMALLTIDE_DFLASH2_DIR models/Qwen4-35B-A3B-Dflash2)}"
+    if [[ "$dflash2_rel" == /* ]]; then dflash2_dir="$dflash2_rel"; else dflash2_dir="$ROOT/$dflash2_rel"; fi
+
+    local have_base=1 have_df=0 s shard
+    if [[ ! -f "$model_dir/config.json" || ! -f "$model_dir/tiktoken.model" || ! -f "$model_dir/model.safetensors.index.json" ]]; then
+        have_base=0
+    else
+        for s in 01 02 03 04 05 06 07 08 09 10 11; do
+            shard="$model_dir/model-000${s}-of-00011.safetensors"
+            if [[ ! -f "$shard" ]] || [[ "$(stat -c %s "$shard")" -lt 104857600 ]]; then
+                have_base=0
+                break
+            fi
+        done
+    fi
+    if [[ "$skip_dflash2" -eq 1 ]] || ([[ -f "$dflash2_dir/model.safetensors" ]] && [[ "$(stat -c %s "$dflash2_dir/model.safetensors")" -gt 524288000 ]]); then
+        have_df=1
+    fi
+
+    echo
+    if [[ "$have_base" -eq 1 && "$have_df" -eq 1 ]]; then
+        echo "[setup-qwen4] 2/3 Qwen4-35B-A3B-NVFP4 and DFlash 2 drafter already present in $model_dir (skipping download)"
+    else
+        local dl_args=(--out-dir "$model_dir")
+        [[ -n "$custom_repo" ]] && dl_args+=(--repo "$custom_repo")
+        [[ "$skip_dflash2" -eq 1 ]] && dl_args+=(--skip-dflash2)
+        echo "[setup-qwen4] 2/3 Downloading Qwen4-35B-A3B-NVFP4 weights into $model_dir ..."
+        "$ROOT/scripts/download_qwen4.sh" "${dl_args[@]}" || die "Download failed"
+    fi
+
+    echo
+    if [[ "$serve_after" -eq 1 ]]; then
+        echo "[setup-qwen4] 3/3 Starting SmallTide Qwen4 server using .env.qwen4 (first launch auto-packs experts_nvfp4.stide)..."
+        exec "$exe" serve "$qwen_env"
+    else
+        echo "[setup-qwen4] 3/3 Done! Start SmallTide Qwen4 anytime with:"
+        echo "  ./smalltide.sh serve .env.qwen4"
+        echo "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
+    fi
+}
+
 main() {
     local command="${1:-help}"
     [[ $# -gt 0 ]] && shift
@@ -200,6 +272,9 @@ main() {
             ;;
         setup)
             cmd_setup "$@"
+            ;;
+        setup-qwen4)
+            cmd_setup_qwen4 "$@"
             ;;
         pack)
             local exe

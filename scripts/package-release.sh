@@ -97,8 +97,9 @@ hip_version="$(hipcc --version 2>/dev/null | sed -n 's/^HIP version: //p' | head
     echo "Check with   : ./smalltide.sh probe"
 } > "$STAGE_DIR/BUILD_INFO"
 
-# Resumable model downloader (curl only)
+# Resumable model downloaders (curl only)
 install -m 755 scripts/download_inkling2.sh "$STAGE_DIR/scripts/download_inkling2.sh"
+install -m 755 scripts/download_qwen4.sh "$STAGE_DIR/scripts/download_qwen4.sh"
 
 # Fresh-start aggregate routing priors (floats only, no user data)
 cp profiles/inkling2-mini-priors.json "$STAGE_DIR/profiles/"

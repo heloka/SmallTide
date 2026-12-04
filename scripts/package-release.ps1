@@ -131,8 +131,9 @@ try {
         Copy-Item $src (Join-Path $stageDir $f)
     }
 
-    # Resumable model downloader (zero external dependencies, uses Windows curl.exe)
+    # Resumable model downloaders (zero external dependencies, uses Windows curl.exe)
     Copy-Item (Join-Path $repoRoot "scripts\download_inkling2.ps1") (Join-Path $stageDir "scripts\download_inkling2.ps1")
+    Copy-Item (Join-Path $repoRoot "scripts\download_qwen4.ps1") (Join-Path $stageDir "scripts\download_qwen4.ps1")
 
     # Fresh-start aggregate routing priors (floats only, no user data)
     Copy-Item (Join-Path $repoRoot "profiles\inkling2-mini-priors.json") (Join-Path $stageDir "profiles\inkling2-mini-priors.json")

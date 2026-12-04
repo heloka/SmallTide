@@ -92,14 +92,15 @@ function Find-Python {
 }
 
 function Show-Help {
-    Write-Host "SmallTide - Adaptive native-weight MoE inference for Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Windows)"
+    Write-Host "SmallTide - Adaptive native-weight MoE inference for Qwen4-35B-A3B & Inkling-2-Mini (NVIDIA CUDA & AMD RDNA 4, Windows)"
     Write-Host ""
     Write-Host "Usage: .\smalltide.cmd <command> [args...]"
     Write-Host ""
     Write-Host "Commands:"
-    Write-Host "  setup [--serve] [--force] [--stock]  Auto-detect GPU/VRAM/RAM -> .env, download checkpoint if missing, pack experts.stide"
-    Write-Host "  auto-profile [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env for Inkling-2-Mini"
-    Write-Host "  serve [env-file]                     Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
+    Write-Host "  setup [--serve] [--force] [--stock]          Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
+    Write-Host "  setup-qwen4 [--serve] [--force] [--skip-dflash2] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)"
+    Write-Host "  auto-profile [--qwen4] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
+    Write-Host "  serve [env-file]                             Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
     Write-Host "  probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth"
     Write-Host "  vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover"
@@ -208,6 +209,86 @@ try {
             } else {
                 Write-Host "[setup] Done! Start SmallTide anytime with:"
                 Write-Host "  .\smalltide.cmd serve"
+                Write-Host "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
+            }
+        }
+
+        "setup-qwen4" {
+            $exe = Resolve-SmallTideExe
+            $serveAfter = $false
+            $forceProfile = $false
+            $skipDFlash2 = $false
+            $customRepo = ""
+            for ($i = 0; $i -lt $Rest.Count; $i++) {
+                switch ($Rest[$i].ToLowerInvariant()) {
+                    "--serve"        { $serveAfter = $true }
+                    "-serve"         { $serveAfter = $true }
+                    "--force"        { $forceProfile = $true }
+                    "-force"         { $forceProfile = $true }
+                    "--skip-dflash2" { $skipDFlash2 = $true }
+                    "-skip-dflash2"  { $skipDFlash2 = $true }
+                    "--repo"         { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    "-repo"          { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                }
+            }
+
+            $qwenEnvPath = Join-Path $Root ".env.qwen4"
+            Write-Host ""
+            Write-Host "[setup-qwen4] 1/3 Probing GPU, free VRAM, and host RAM to generate .env.qwen4..."
+            $apArgs = @("auto-profile", "--qwen4", "--out", $qwenEnvPath)
+            if ($forceProfile) { $apArgs += "--force" }
+            if ($skipDFlash2)  { $apArgs += "--skip-dflash2" }
+            & $exe @apArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
+            }
+
+            # For fresh Qwen4 installs (no existing .env), copy .env.qwen4 -> .env so plain `.\smalltide.cmd serve` works too.
+            $defaultEnvPath = Join-Path $Root ".env"
+            if (-not (Test-Path $defaultEnvPath)) {
+                Copy-Item -Path $qwenEnvPath -Destination $defaultEnvPath -Force
+                Write-Host "[setup-qwen4] Also copied .env.qwen4 -> .env (default profile)"
+            }
+
+            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Qwen4-35B-A3B-NVFP4" }
+            $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
+            $dflash2DirRel = if ($env:SMALLTIDE_DFLASH2_DIR) { $env:SMALLTIDE_DFLASH2_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_DFLASH2_DIR" -Default "models/Qwen4-35B-A3B-Dflash2" }
+            $dflash2Dir = if ([System.IO.Path]::IsPathRooted($dflash2DirRel)) { $dflash2DirRel } else { Join-Path $Root $dflash2DirRel }
+
+            $haveBase = (Test-Path (Join-Path $modelDir "config.json")) -and (Test-Path (Join-Path $modelDir "tiktoken.model")) -and (Test-Path (Join-Path $modelDir "model.safetensors.index.json"))
+            if ($haveBase) {
+                for ($s = 1; $s -le 11; $s++) {
+                    $shard = Join-Path $modelDir ("model-{0:D5}-of-00011.safetensors" -f $s)
+                    if (-not (Test-Path $shard) -or ((Get-Item $shard).Length -lt 100MB)) {
+                        $haveBase = $false
+                        break
+                    }
+                }
+            }
+            $dfPath = Join-Path $dflash2Dir "model.safetensors"
+            $haveDf = $skipDFlash2 -or ((Test-Path $dfPath) -and ((Get-Item $dfPath).Length -gt 500MB))
+
+            Write-Host ""
+            if ($haveBase -and $haveDf) {
+                Write-Host "[setup-qwen4] 2/3 Qwen4-35B-A3B-NVFP4 and DFlash 2 drafter already present in $modelDir (skipping download)"
+            } else {
+                Write-Host "[setup-qwen4] 2/3 Downloading Qwen4-35B-A3B-NVFP4 weights into $modelDir ..."
+                $dlScript = Join-Path $Root "scripts\download_qwen4.ps1"
+                $dlParams = @{ OutDir = $modelDir }
+                if ($customRepo -ne "") { $dlParams["Repo"] = $customRepo }
+                if ($skipDFlash2) { $dlParams["SkipDFlash2"] = $true }
+                & $dlScript @dlParams
+                if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
+            }
+
+            Write-Host ""
+            if ($serveAfter) {
+                Write-Host "[setup-qwen4] 3/3 Starting SmallTide Qwen4 server using .env.qwen4 (first launch auto-packs experts_nvfp4.stide)..."
+                & $exe serve $qwenEnvPath
+                exit $LASTEXITCODE
+            } else {
+                Write-Host "[setup-qwen4] 3/3 Done! Start SmallTide Qwen4 anytime with:"
+                Write-Host "  .\smalltide.cmd serve .env.qwen4"
                 Write-Host "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
             }
         }

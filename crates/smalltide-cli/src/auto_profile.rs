@@ -387,12 +387,219 @@ pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
     s
 }
 
+#[derive(Debug, Clone)]
+pub struct Qwen4Profile {
+    pub tier_label: &'static str,
+    pub backend: BackendKind,
+    pub model_dir: String,
+    pub dflash2_dir: String,
+    pub drafter: &'static str,
+    pub max_seq: usize,
+    pub max_tokens: usize,
+    pub lanes: usize,
+    pub prefill_chunk: usize,
+    pub moe_native: bool,
+    pub vision_max_tokens: usize,
+    pub prefix_cache_mib: usize,
+    pub prefix_cache_convs: usize,
+    pub dense_prec: &'static str,
+    pub lm_head_prec: &'static str,
+    pub expert_vram_mb: usize,
+    pub expert_ram_mb: usize,
+    pub ple_ram_mb: usize,
+}
+
+/// Pure profile planner: maps detected GPU/VRAM/RAM to the best Qwen4-35B-A3B-NVFP4 settings.
+pub fn plan_qwen4_profile(
+    hw: &HardwareSpec,
+    model_dir: String,
+    dflash2_dir: String,
+    skip_dflash2: bool,
+) -> Qwen4Profile {
+    let usable_gib = hw.usable_vram_bytes as f64 / GIB;
+    let avail_ram_gib = hw.avail_ram_bytes as f64 / GIB;
+    let is_cuda = hw.backend == BackendKind::Cuda;
+    let drafter = if skip_dflash2 { "mtp" } else { "auto" };
+
+    if usable_gib >= 40.0 {
+        let max_seq = if usable_gib >= 56.0 { 1_048_576 } else { 524_288 };
+        let lanes = if usable_gib >= 56.0 { 4 } else { 2 };
+        let pc_mib = if avail_ram_gib >= 16.0 { 4096 } else { 2048 };
+        Qwen4Profile {
+            tier_label: "48-96 GB workstation (100% resident, 1M ctx, 4 lanes)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq,
+            max_tokens: 131_072,
+            lanes,
+            prefill_chunk: if is_cuda { 2048 } else { 1024 },
+            moe_native: is_cuda,
+            vision_max_tokens: 1536,
+            prefix_cache_mib: pc_mib,
+            prefix_cache_convs: 8,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb: 0,
+            expert_ram_mb: 0,
+            ple_ram_mb: 1024,
+        }
+    } else if usable_gib >= 25.0 {
+        let pc_mib = if avail_ram_gib >= 12.0 { 2048 } else { 1024 };
+        Qwen4Profile {
+            tier_label: "32 GB GPU (100% resident, 256K ctx)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 262_144,
+            max_tokens: 131_072,
+            lanes: 2,
+            prefill_chunk: if is_cuda { 1024 } else { 512 },
+            moe_native: is_cuda,
+            vision_max_tokens: 1536,
+            prefix_cache_mib: pc_mib,
+            prefix_cache_convs: 6,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb: 0,
+            expert_ram_mb: 0,
+            ple_ram_mb: 512,
+        }
+    } else if usable_gib >= 19.0 {
+        let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 1, 2) * 1024;
+        let pc_mib = if avail_ram_gib >= 12.0 { 2048 } else { 1024 };
+        Qwen4Profile {
+            tier_label: "24 GB GPU (~98-100% resident, 128K ctx)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 131_072,
+            max_tokens: 131_072,
+            lanes: 2,
+            prefill_chunk: 512,
+            moe_native: false,
+            vision_max_tokens: 1536,
+            prefix_cache_mib: pc_mib,
+            prefix_cache_convs: 6,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb: 0,
+            expert_ram_mb: ram_mb,
+            ple_ram_mb: 256,
+        }
+    } else if usable_gib >= 13.8 {
+        // 16 GB headless: ~14.3 GiB real VRAM with 10600 MB expert pool (leaves room for CUDA/HIP ctx + transient vision).
+        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 6) * 1024;
+        let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
+        Qwen4Profile {
+            tier_label: "16 GB headless (TideLM 3-tier NVFP4 paging, 64K ctx)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 65_536,
+            max_tokens: 65_536,
+            lanes: 2,
+            prefill_chunk: 256,
+            moe_native: false,
+            vision_max_tokens: 1024,
+            prefix_cache_mib: pc_mib,
+            prefix_cache_convs: 4,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb: 10_600,
+            expert_ram_mb,
+            ple_ram_mb: 64,
+        }
+    } else {
+        // 16 GB monitor-attached (or tighter display GPU): ~13.2 GiB real VRAM at 9800 MB, scaling down if desktop uses more.
+        let est_pool_mb = ((usable_gib - 3.4).max(6.0) * 1024.0) as usize;
+        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 9_800);
+        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 3, 6) * 1024;
+        let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
+        Qwen4Profile {
+            tier_label: "16 GB monitor-attached (extra display VRAM headroom, 32K ctx)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 32_768,
+            max_tokens: 32_768,
+            lanes: 2,
+            prefill_chunk: 256,
+            moe_native: false,
+            vision_max_tokens: 1024,
+            prefix_cache_mib: pc_mib,
+            prefix_cache_convs: 4,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb,
+            expert_ram_mb,
+            ple_ram_mb: 64,
+        }
+    }
+}
+
+pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
+    let mut s = String::with_capacity(1800);
+    let _ = writeln!(s, "# SmallTide auto-generated configuration for Qwen4-35B-A3B-NVFP4");
+    let _ = writeln!(s, "# Detected GPU  : {} ({})", hw.gpu_name, p.backend.as_str());
+    let _ = writeln!(
+        s,
+        "# Detected VRAM : {:.2} GiB usable / {:.2} GiB total",
+        hw.usable_vram_bytes as f64 / GIB,
+        hw.total_vram_bytes as f64 / GIB
+    );
+    let _ = writeln!(
+        s,
+        "# Detected RAM  : {:.1} GiB available / {:.1} GiB total",
+        hw.avail_ram_bytes as f64 / GIB,
+        hw.total_ram_bytes as f64 / GIB
+    );
+    let _ = writeln!(s, "# Profile tier  : {}", p.tier_label);
+    let _ = writeln!(s, "# Re-run `smalltide-cli auto-profile --qwen4 --out .env.qwen4 --force` anytime to regenerate.");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "SMALLTIDE_ENGINE=qwen4");
+    let _ = writeln!(s, "SMALLTIDE_BACKEND={}", p.backend.as_str());
+    let _ = writeln!(s, "SMALLTIDE_MODEL_DIR={}", p.model_dir);
+    let _ = writeln!(s, "SMALLTIDE_DFLASH2_DIR={}", p.dflash2_dir);
+    let _ = writeln!(s, "# Drafter: auto (DFlash 2 if present, else built-in MTP) | dflash2 | mtp | none");
+    let _ = writeln!(s, "SMALLTIDE_DRAFTER={}", p.drafter);
+    let _ = writeln!(s, "SMALLTIDE_MAX_SEQ={}", p.max_seq);
+    let _ = writeln!(s, "SMALLTIDE_MAX_TOKENS={}", p.max_tokens);
+    let _ = writeln!(s, "SMALLTIDE_LANES={}", p.lanes);
+    let _ = writeln!(s, "SMALLTIDE_PREFILL_CHUNK={}", p.prefill_chunk);
+    if p.moe_native {
+        let _ = writeln!(s, "SMALLTIDE_MOE_NATIVE=1");
+    }
+    let _ = writeln!(s, "SMALLTIDE_VISION=1");
+    let _ = writeln!(s, "SMALLTIDE_VISION_MAX_TOKENS={}", p.vision_max_tokens);
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE=1");
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_MIB={}", p.prefix_cache_mib);
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_CONVS={}", p.prefix_cache_convs);
+    let _ = writeln!(s, "# Switch both to `bf16` (+2.3 GiB VRAM) on 32 GB+ cards for exact native dense weights.");
+    let _ = writeln!(s, "SMALLTIDE_QWEN4_DENSE={}", p.dense_prec);
+    let _ = writeln!(s, "SMALLTIDE_QWEN4_LM_HEAD={}", p.lm_head_prec);
+    let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
+    let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
+    let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
+    let _ = writeln!(s, "SMALLTIDE_HOST=127.0.0.1");
+    let _ = writeln!(s, "SMALLTIDE_PORT=8000");
+    s
+}
+
 pub fn run_auto_profile(args: &[String]) {
-    let mut out_path = PathBuf::from(".env");
+    let mut out_path: Option<PathBuf> = None;
     let mut force = false;
     let mut dry_run = false;
     let mut stock = false;
+    let mut qwen4 = false;
+    let mut skip_dflash2 = false;
     let mut model_dir: Option<String> = None;
+    let mut dflash2_dir: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -403,11 +610,28 @@ pub fn run_auto_profile(args: &[String]) {
                     eprintln!("error: --out requires a file path");
                     std::process::exit(2);
                 };
-                out_path = PathBuf::from(p);
+                out_path = Some(PathBuf::from(p));
             }
             "--force" | "-f" => force = true,
             "--dry-run" => dry_run = true,
             "--stock" => stock = true,
+            "--qwen4" => qwen4 = true,
+            "--skip-dflash2" => skip_dflash2 = true,
+            "--engine" => {
+                i += 1;
+                let Some(e) = args.get(i) else {
+                    eprintln!("error: --engine requires inkling2 or qwen4");
+                    std::process::exit(2);
+                };
+                match e.trim().to_ascii_lowercase().as_str() {
+                    "qwen4" | "qwen" => qwen4 = true,
+                    "inkling2" | "inkling" => qwen4 = false,
+                    other => {
+                        eprintln!("error: unsupported --engine {other:?} (expected inkling2 or qwen4)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--model-dir" => {
                 i += 1;
                 let Some(d) = args.get(i) else {
@@ -416,9 +640,17 @@ pub fn run_auto_profile(args: &[String]) {
                 };
                 model_dir = Some(d.clone());
             }
+            "--dflash2-dir" => {
+                i += 1;
+                let Some(d) = args.get(i) else {
+                    eprintln!("error: --dflash2-dir requires a path");
+                    std::process::exit(2);
+                };
+                dflash2_dir = Some(d.clone());
+            }
             "--help" | "-h" => {
-                println!("Usage: smalltide-cli auto-profile [--out <path>] [--force] [--dry-run] [--stock] [--model-dir <dir>]");
-                println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini.");
+                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>]");
+                println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini or Qwen4-35B-A3B-NVFP4.");
                 return;
             }
             other => {
@@ -428,6 +660,13 @@ pub fn run_auto_profile(args: &[String]) {
         }
         i += 1;
     }
+    let out_path = out_path.unwrap_or_else(|| {
+        if qwen4 {
+            PathBuf::from(".env.qwen4")
+        } else {
+            PathBuf::from(".env")
+        }
+    });
 
     let hw = match probe_hardware() {
         Ok(h) => h,
@@ -448,27 +687,37 @@ pub fn run_auto_profile(args: &[String]) {
         );
     }
 
-    let resolved_model_dir = model_dir.unwrap_or_else(|| {
-        if stock {
-            "models/Inkling-2-Mini".to_string()
-        } else {
-            "models/Inkling-2-Mini-Unbound-noloop".to_string()
-        }
-    });
-
-    let profile = plan_inkling_profile(&hw, resolved_model_dir, stock);
-    let content = render_dotenv(&hw, &profile);
+    let (backend_str, tier_label, content) = if qwen4 {
+        let resolved_model_dir =
+            model_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-NVFP4".to_string());
+        let resolved_dflash2_dir =
+            dflash2_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-Dflash2".to_string());
+        let profile = plan_qwen4_profile(&hw, resolved_model_dir, resolved_dflash2_dir, skip_dflash2);
+        let content = render_qwen4_dotenv(&hw, &profile);
+        (profile.backend.as_str(), profile.tier_label, content)
+    } else {
+        let resolved_model_dir = model_dir.unwrap_or_else(|| {
+            if stock {
+                "models/Inkling-2-Mini".to_string()
+            } else {
+                "models/Inkling-2-Mini-Unbound-noloop".to_string()
+            }
+        });
+        let profile = plan_inkling_profile(&hw, resolved_model_dir, stock);
+        let content = render_dotenv(&hw, &profile);
+        (profile.backend.as_str(), profile.tier_label, content)
+    };
 
     println!(
         "[auto-profile] GPU: {} ({}) | VRAM: {:.2} GiB usable / {:.2} GiB total | RAM: {:.1} GiB avail / {:.1} GiB total",
         hw.gpu_name,
-        profile.backend.as_str(),
+        backend_str,
         hw.usable_vram_bytes as f64 / GIB,
         hw.total_vram_bytes as f64 / GIB,
         hw.avail_ram_bytes as f64 / GIB,
         hw.total_ram_bytes as f64 / GIB,
     );
-    println!("[auto-profile] Selected tier: {}", profile.tier_label);
+    println!("[auto-profile] Selected tier: {}", tier_label);
 
     if dry_run {
         println!();
@@ -599,5 +848,66 @@ mod tests {
         assert_eq!(p16m.ram_gb, 4);
         assert_eq!(p16m.prefix_snapshots, 2);
         assert!(p16m.loop_detect);
+    }
+
+    #[test]
+    fn plans_expected_qwen4_tiers_across_gpus_and_ram() {
+        let model = "models/Qwen4-35B-A3B-NVFP4".to_string();
+        let df2 = "models/Qwen4-35B-A3B-Dflash2".to_string();
+
+        let p96 = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX PRO 6000".into(),
+                total_vram_bytes: gb(96.0),
+                usable_vram_bytes: gb(90.0),
+                total_ram_bytes: gb(64.0),
+                avail_ram_bytes: gb(40.0),
+            },
+            model.clone(),
+            df2.clone(),
+            false,
+        );
+        assert_eq!(p96.max_seq, 1_048_576);
+        assert_eq!(p96.lanes, 4);
+        assert_eq!(p96.expert_vram_mb, 0);
+        assert_eq!(p96.drafter, "auto");
+
+        let p16h = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX 5080".into(),
+                total_vram_bytes: gb(16.0),
+                usable_vram_bytes: gb(14.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(20.0),
+            },
+            model.clone(),
+            df2.clone(),
+            false,
+        );
+        assert_eq!(p16h.max_seq, 65_536);
+        assert_eq!(p16h.expert_vram_mb, 10_600);
+        assert_eq!(p16h.expert_ram_mb, 6_144);
+        assert_eq!(p16h.dense_prec, "fp8");
+
+        let p16m = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Hip,
+                gpu_name: "RX 9070 XT".into(),
+                total_vram_bytes: gb(16.0),
+                usable_vram_bytes: gb(13.0),
+                total_ram_bytes: gb(16.0),
+                avail_ram_bytes: gb(9.5),
+            },
+            model,
+            df2,
+            true,
+        );
+        assert_eq!(p16m.backend, BackendKind::Hip);
+        assert_eq!(p16m.max_seq, 32_768);
+        assert!(p16m.expert_vram_mb <= 9_800 && p16m.expert_vram_mb >= 7_600);
+        assert_eq!(p16m.expert_ram_mb, 5_120);
+        assert_eq!(p16m.drafter, "mtp");
     }
 }

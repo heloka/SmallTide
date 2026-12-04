@@ -10,7 +10,29 @@
 
 ### One-Line Install & Serve (Recommended — All GPUs, No SDKs Needed)
 
-SmallTide automatically detects your GPU (NVIDIA CUDA or AMD RDNA 4), probes **remaining resident VRAM** (distinguishing monitor-attached vs headless cards automatically) and **available system RAM**, generates an optimal `.env`, downloads the default anti-loop checkpoint ([`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop), ~20.2 GB) + [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (~944 MB) if not already present, packs `experts.stide`, and starts the server:
+SmallTide automatically detects your GPU (NVIDIA CUDA or AMD RDNA 4), probes **remaining resident VRAM** (distinguishing monitor-attached vs headless cards automatically) and **available system RAM**, generates an optimal `.env`, downloads the checkpoint + DFlash 2 drafter if not already present, packs the expert store, and starts the server.
+
+#### Option A: Qwen4-35B-A3B-NVFP4 (Text + Vision + XML Tools + 1M Context)
+
+Downloads [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (~46 GB, resumable) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (~790 MB), auto-generates `.env.qwen4` (and `.env` on fresh installs), auto-packs `experts_nvfp4.stide` on first launch, and reads the 19.1 GB PLE n-gram table zero-copy from NVMe (**0 GiB VRAM**):
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-qwen4.ps1 | iex
+```
+
+**Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-qwen4.sh | bash
+```
+
+*(Or inside an existing SmallTide folder: `.\smalltide.cmd setup-qwen4 --serve` on Windows / `./smalltide.sh setup-qwen4 --serve` on Linux. Set `SMALLTIDE_SKIP_DFLASH2=1` or pass `--skip-dflash2` to use Qwen4's built-in MTP drafter with zero extra download. Qwen4 defaults to official thinking sampling: `temperature=1.0`, `top_p=0.95`, `top_k=20`.)*
+
+#### Option B: Inkling-2-Mini (Text + Vision, Anti-Loop Default)
+
+Downloads [`raspy135/Inkling-2-Mini-Unbound-noloop`](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (~20.2 GB, resumable) + [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (~944 MB), packs `experts.stide`, and starts the server:
 
 **Windows (PowerShell):**
 
@@ -25,24 +47,11 @@ curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/ins
 ```
 
 Once running:
-- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `inkling-2-mini` or `qwen4-35b-a3b`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
+- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `qwen4-35b-a3b` or `inkling-2-mini`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
 - **Live Expert Map:** open **`http://127.0.0.1:8000/expert-map`** in your browser to watch routed experts, VRAM residency, inline rescues, and async promotions live.
-- **Next time you want to start it:** run `.\smalltide.cmd serve` (Windows) or `./smalltide.sh serve` (Linux) inside the `SmallTide` folder.
+- **Next time you want to start it:** run `.\smalltide.cmd serve` (or `.\smalltide.cmd serve .env.qwen4`) on Windows, or `./smalltide.sh serve` (or `./smalltide.sh serve .env.qwen4`) on Linux inside the `SmallTide` folder.
 
 *(Installer options: set `SMALLTIDE_DIR` to change the install directory, `SMALLTIDE_NO_SERVE=1` to stop after setup without starting the server, or `HF_TOKEN` for higher Hugging Face download limits. Prefer the stock Inkling-2 checkpoint? Pass `--stock` to `setup` / `auto-profile` or `install.sh`.)*
-
-### Quick Start — Qwen4-35B-A3B-NVFP4 (Text + Vision + Tools + 1M Context)
-
-1. Download [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) into `models/Qwen4-35B-A3B-NVFP4` and (recommended, ~1 GB) [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) into `models/Qwen4-35B-A3B-Dflash2`. *(No DFlash 2? Set `SMALLTIDE_DRAFTER=mtp` or `auto` to use Qwen4's built-in MTP drafter with zero extra download.)*
-2. Copy the `.env.qwen4.<profile>.example` matching your GPU and serve:
-
-```powershell
-# Pick your profile: cuda-16gb-monitor | cuda-16gb-headless | cuda-24gb | rtx-5090 | rtx-pro-6000 | monitor | headless
-copy .env.qwen4.cuda-16gb-monitor.example .env.qwen4.cuda-16gb-monitor
-.\smalltide.cmd serve .env.qwen4.cuda-16gb-monitor
-```
-
-On first launch, SmallTide packs `experts_nvfp4.stide` automatically (one-time) and reads the 19.1 GB PLE n-gram embedding table zero-copy directly from safetensors on NVMe (**0 GiB VRAM**). Qwen4 defaults to its official thinking sampling parameters (`temperature=1.0`, `top_p=0.95`, `top_k=20`; override per-request or via `SMALLTIDE_TEMPERATURE`).
 
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
