@@ -188,6 +188,8 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     pub rescue_must_threshold: f32,
     pub rescue_budget: usize,
     step_rescues_used: usize,
+    /// Per-step count of inline `Tier-2 NVMe` rescues (capped separately from fast pinned-RAM DMA rescues).
+    nvme_step_rescues_used: usize,
     /// Dedicated async H2D copy stream + events for 2-stream compute/copy overlap (`shared_mlp` || rescue DMA).
     pub copy_stream: Stream,
     pub route_ready_event: Event,
@@ -199,6 +201,8 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     /// slot 0 (`off = 0`) = `ensure_routed_in_vram`, slot 1 (`off = num_experts * 4`) = `clear_rescues`
     /// so `clear_rescues` NEVER overwrites an in-flight `ensure_routed_in_vram` H2D copy!
     slot_update_pinned: PinnedBuf,
+    /// Dedicated pinned buffer for uploading per-row renormalized prefill routing weights (`4096 * 64` = 256 KiB).
+    route_renorm_pinned: PinnedBuf,
     /// Scratch aligned buffer for `NO_BUFFERING` NVMe reads.
     nvme_buf: AlignedBuffer,
     /// True when 100% of experts fit in Tier-0a VRAM (fast static path: 0 rescue overhead!).
@@ -579,6 +583,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let route_ready_event = backend.create_event()?;
         let rescue_done_event = backend.create_event()?;
+        let route_renorm_pinned = backend.alloc_pinned(4096 * 64)?;
 
         Ok(Self {
             backend,
@@ -609,12 +614,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             rescue_must_threshold: pager_cfg.rescue_must_threshold,
             rescue_budget: pager_cfg.rescue_budget,
             step_rescues_used: 0,
+            nvme_step_rescues_used: 0,
             copy_stream,
             route_ready_event,
             rescue_done_event,
             dma_pinned,
             dma_pinned_slots,
             slot_update_pinned,
+            route_renorm_pinned,
             nvme_buf,
             all_resident,
             stats,
@@ -735,6 +742,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     #[inline]
     pub fn begin_step_rescues(&mut self, rows: usize) {
         self.step_rescues_used = 0;
+        self.nvme_step_rescues_used = 0;
         if self.priors_update {
             self.priors_tokens += rows as u64;
             self.priors_dirty_tokens += rows as u64;
@@ -839,12 +847,22 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 // Sort misses highest-weight first so budget always serves the heaviest experts.
                 miss_max_wt.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let budget_on = self.rescue_budget > 0;
+                // Cap slow (~2 ms) synchronous Tier-2 NVMe inline rescues separately from fast
+                // (~0.05 ms) pinned-RAM PCIe DMA rescues so 16 GB RAM hosts don't stall on disk reads!
+                const NVME_STEP_CAP: usize = 4;
+                let mut nvme_selected = 0usize;
                 for &(e, w) in &miss_max_wt {
                     if selected.len() >= self.ring_cap {
                         break;
                     }
                     let is_must = self.rescue_must_threshold > 0.0 && w >= self.rescue_must_threshold;
-                    if is_must {
+                    let is_nvme = matches!(self.tier_map[layer][e], ExpertTier::NvmeCold);
+                    if is_nvme {
+                        if is_must && self.nvme_step_rescues_used + nvme_selected < NVME_STEP_CAP {
+                            selected.push((e, w));
+                            nvme_selected += 1;
+                        }
+                    } else if is_must {
                         selected.push((e, w));
                     } else if w >= self.rescue_threshold {
                         if !budget_on || self.step_rescues_used + selected.len() < self.rescue_budget {
@@ -852,6 +870,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         }
                     }
                 }
+                self.nvme_step_rescues_used += nvme_selected;
                 // Safety floor: guarantee every row has at least 1 executed expert (never zeroed).
                 for r in 0..rows {
                     if !row_has_hit[r] {
@@ -1104,12 +1123,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     }
 
     /// Builds a grouped `(work, pairs)` descriptor on host for chunked prefill (`rows > 16`),
-    /// staging chunks of experts through the Rescue Ring if needed so prefill works even on 16 GB cards!
-    /// Calls `dispatch_fn(n_work, desc_gpu, pairs_off)` for each batch (usually just 1 batch!).
+    /// staging missed experts through the Rescue Ring using the active TideLM rescue policy
+    /// (`Threshold` / `Disabled` with exact per-row weight renormalization, or `Exact` lossless).
+    /// Calls `dispatch_fn(n_work, pairs_off)` for each batch (at most 1 ring batch in `Threshold` mode!).
     pub fn run_prefill_moe_grouped<F>(
         &mut self,
         layer: usize,
         route_host: &[u32], // [rows * 16]
+        route_gpu: DeviceBuf,
         rows: usize,
         desc_gpu: DeviceBuf,
         desc_pinned: PinnedBuf,
@@ -1119,8 +1140,11 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     where
         F: FnMut(usize, usize) -> Result<()>,
     {
-        // Group all (row, k) pairs by expert id (and accumulate routing heat + priors!).
-        let mut by_exp: HashMap<usize, Vec<u32>> = HashMap::new();
+        // Group all (row, k) pairs by expert id (and accumulate routing heat + priors + weight stats!).
+        // Tuple per expert: (pairs, max_wt, sum_wt)
+        let mut by_exp: HashMap<usize, (Vec<u32>, f32, f32)> = HashMap::new();
+        let mut row_has_hit = vec![false; rows];
+        let mut row_best_miss: Vec<Option<(usize, f32)>> = vec![None; rows];
         for r in 0..rows {
             for k in 0..8usize {
                 let e = route_host[r * 16 + k] as usize;
@@ -1131,22 +1155,150 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         self.priors_weights[layer][e] += wt as f64;
                     }
                     self.stats.routed_weight_total += wt as f64;
-                    by_exp.entry(e).or_default().push((r * 8 + k) as u32);
+                    if self.slot_tables_host[layer][e] != MISSING_SLOT {
+                        row_has_hit[r] = true;
+                    } else if row_best_miss[r].map_or(true, |(_, bw)| wt > bw) {
+                        row_best_miss[r] = Some((e, wt));
+                    }
+                    let entry = by_exp.entry(e).or_insert_with(|| (Vec::new(), 0.0f32, 0.0f32));
+                    entry.0.push((r * 8 + k) as u32);
+                    if wt > entry.1 {
+                        entry.1 = wt;
+                    }
+                    entry.2 += wt;
                 }
             }
         }
 
-        // Partition into resident experts (run in pass 0) and missed experts (batched through rescue ring).
+        // Partition into resident experts (Pass 0) and missed experts (gated by TideLM rescue policy).
         let mut resident: Vec<(u32, Vec<u32>)> = Vec::new();
-        let mut missed: Vec<(usize, Vec<u32>)> = Vec::new();
-        for (e, pairs) in by_exp {
+        let mut all_missed: Vec<(usize, Vec<u32>, f32, f32)> = Vec::new();
+        for (e, (pairs, max_wt, sum_wt)) in by_exp {
             let sl = self.slot_tables_host[layer][e];
             if sl != MISSING_SLOT {
                 self.stats.vram_hits += pairs.len() as u64;
                 resident.push((sl, pairs));
             } else {
-                missed.push((e, pairs));
+                all_missed.push((e, pairs, max_wt, sum_wt));
             }
+        }
+
+        let total_missed = all_missed.len();
+        let can_renorm = rows * 64 <= self.route_renorm_pinned.size_bytes;
+        let missed: Vec<(usize, Vec<u32>)> = if !can_renorm || self.rescue_mode == Qwen4RescueMode::Exact {
+            all_missed.into_iter().map(|(e, p, _, _)| (e, p)).collect()
+        } else {
+            // Safety floor: any row with 0 resident hits MUST execute its heaviest missed expert.
+            let mut floor_mask = vec![false; self.num_experts];
+            for r in 0..rows {
+                if !row_has_hit[r] {
+                    if let Some((be, _)) = row_best_miss[r] {
+                        floor_mask[be] = true;
+                    }
+                }
+            }
+            let mut kept: Vec<(usize, Vec<u32>)> = Vec::new();
+            let mut ram_cands: Vec<(usize, Vec<u32>, f32, f32)> = Vec::new();
+            let mut nvme_cands: Vec<(usize, Vec<u32>, f32, f32)> = Vec::new();
+            for (e, pairs, max_wt, sum_wt) in all_missed {
+                if floor_mask[e] {
+                    kept.push((e, pairs));
+                } else if self.rescue_mode == Qwen4RescueMode::Threshold {
+                    match self.tier_map[layer][e] {
+                        ExpertTier::RamWarm(_) => ram_cands.push((e, pairs, max_wt, sum_wt)),
+                        ExpertTier::NvmeCold => nvme_cands.push((e, pairs, max_wt, sum_wt)),
+                        ExpertTier::VramResident(_) => {}
+                    }
+                }
+            }
+            if self.rescue_mode == Qwen4RescueMode::Threshold {
+                // Stage heaviest Tier-1 pinned-RAM misses up to a single Rescue Ring pass (`ring_cap`),
+                // so Pass 1 overlaps completely with Pass 0 with zero multi-pass ring sync flushes!
+                ram_cands.sort_by(|a, b| b.3.total_cmp(&a.3));
+                for (e, pairs, max_wt, sum_wt) in ram_cands {
+                    if kept.len() >= self.ring_cap {
+                        break;
+                    }
+                    if max_wt >= self.rescue_threshold || sum_wt >= 0.25 {
+                        kept.push((e, pairs));
+                    }
+                }
+                // Cap slow (~2 ms) synchronous Tier-2 NVMe prefill reads to dominant experts only.
+                const PREFILL_NVME_PER_LAYER_CAP: usize = 4;
+                nvme_cands.sort_by(|a, b| b.3.total_cmp(&a.3));
+                let mut nvme_kept = 0usize;
+                let must_t = self.rescue_must_threshold.max(0.20);
+                for (e, pairs, max_wt, sum_wt) in nvme_cands {
+                    if kept.len() >= self.ring_cap || nvme_kept >= PREFILL_NVME_PER_LAYER_CAP {
+                        break;
+                    }
+                    if max_wt >= must_t && sum_wt >= 0.75 {
+                        kept.push((e, pairs));
+                        nvme_kept += 1;
+                    }
+                }
+            }
+            kept
+        };
+
+        // If any off-card experts were skipped, apply exact per-row weight renormalization
+        // (`wt *= tot_wt / ex_wt`) into `route_gpu` BEFORE Pass 0 so `moe_grouped` scales cleanly!
+        if missed.len() < total_missed {
+            let mut executed = vec![false; self.num_experts];
+            for e in 0..self.num_experts {
+                if self.slot_tables_host[layer][e] != MISSING_SLOT {
+                    executed[e] = true;
+                }
+            }
+            for &(e, _) in &missed {
+                executed[e] = true;
+            }
+            let mut renorm = route_host[..rows * 16].to_vec();
+            let mut skipped_wt_layer = 0.0f64;
+            let mut skipped_slots = 0u64;
+            for r in 0..rows {
+                let mut tot = 0.0f32;
+                let mut ex = 0.0f32;
+                for k in 0..8usize {
+                    let e = route_host[r * 16 + k] as usize;
+                    let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
+                    tot += wt;
+                    if e < self.num_experts && executed[e] {
+                        ex += wt;
+                    } else if e < self.num_experts {
+                        skipped_wt_layer += wt as f64;
+                        skipped_slots += 1;
+                    }
+                }
+                if ex > 1e-8 && ex < tot - 1e-7 {
+                    let scale = tot / ex;
+                    for k in 0..8usize {
+                        let e = route_host[r * 16 + k] as usize;
+                        if e < self.num_experts && executed[e] {
+                            let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
+                            renorm[r * 16 + 8 + k] = (wt * scale).to_bits();
+                        }
+                    }
+                }
+            }
+            self.stats.routed_weight_skipped += skipped_wt_layer;
+            self.stats.rescues_skipped += skipped_slots;
+            let r_bytes = rows * 64;
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.route_renorm_pinned)?;
+                dst[..r_bytes].copy_from_slice(std::slice::from_raw_parts(
+                    renorm.as_ptr() as *const u8,
+                    r_bytes,
+                ));
+            }
+            self.backend.memcpy_h2d_async(
+                route_gpu,
+                0,
+                self.route_renorm_pinned,
+                0,
+                r_bytes,
+                stream,
+            )?;
         }
 
         let item_pairs = self
@@ -1494,5 +1646,6 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         }
         let _ = self.backend.free_pinned(self.dma_pinned);
         let _ = self.backend.free_pinned(self.slot_update_pinned);
+        let _ = self.backend.free_pinned(self.route_renorm_pinned);
     }
 }

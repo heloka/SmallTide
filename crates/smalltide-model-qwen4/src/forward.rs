@@ -742,6 +742,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 pager.run_prefill_moe_grouped(
                     layer_idx,
                     &r_host,
+                    sc.route,
                     rows,
                     sc.moe_desc,
                     sc.pinned_desc,
@@ -832,6 +833,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             pager.run_prefill_moe_grouped(
                 layer_idx,
                 &r_host,
+                sc.route,
                 rows,
                 sc.moe_desc,
                 sc.pinned_desc,
@@ -1432,6 +1434,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             pager.run_prefill_moe_grouped(
                 layer_idx,
                 &r_host,
+                sc.route,
                 rows,
                 sc.moe_desc,
                 sc.pinned_desc,
