@@ -742,6 +742,9 @@ unsafe impl Sync for CudaBackend {}
 const NVF4_ITEM_PAIRS: usize = 256;
 const NVF4_BLOCK_OUTS: usize = 128;
 const NVF4_BLOCK_THREADS: u32 = 512;
+/// `sizeof(StNvf4Smem)` in `kernels/native_moe_ops.cuh` (2*256*64 + 2*128*64 + 2*256*8 + 2*128*64 + 256*4 = 70,656 B).
+/// Passed as dynamic shared memory so CUDA 12.8 `ptxas` (48 KiB static limit) compiles cleanly on `sm_120a`.
+const NVF4_SMEM_BYTES: u32 = 0x11400;
 
 /// NVFP4-quantized expert inputs of one chunk: the rows' MoE inputs (`x*`) and the pairs' mid
 /// activations (`m*`): packed E2M1 nibbles, one E4M3 scale per 16 values, one f32 scale per row.
@@ -1297,6 +1300,16 @@ impl CudaBackend {
         for k in [&mut kernels.attn_prefill_staged, &mut kernels.attn_prefill_staged_nv] {
             let ok = match (*k, rt.cu_func_set_attribute) {
                 (Some(f), Some(set)) => (unsafe { set(f, 8, ATTN_STAGED_DYN_SHARED as i32) }) == 0,
+                _ => false,
+            };
+            if !ok {
+                *k = None;
+            }
+        }
+        // Native Blackwell NVFP4 MoE kernels use 70,656 B (`NVF4_SMEM_BYTES`) of dynamic shared memory.
+        for k in [&mut kernels.moe_w13_nvf4, &mut kernels.moe_w2_nvf4] {
+            let ok = match (*k, rt.cu_func_set_attribute) {
+                (Some(f), Some(set)) => (unsafe { set(f, 8, NVF4_SMEM_BYTES as i32) }) == 0,
                 _ => false,
             };
             if !ok {
@@ -2298,13 +2311,13 @@ impl CudaBackend {
         self.launch(self.kernels.nvfp4_quant_rows, (rows as u32, 1, 1), quant_block(h), &mut args, stream, "nvfp4_quant_rows")?;
         // 2. gate / up projection + SiTU -> mid [pairs][I]
         let mut args = [arg(&mut pm), arg(&mut xq), arg(&mut xs), arg(&mut xo), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut st), arg(&mut hh), arg(&mut ii), arg(&mut gc), arg(&mut uc)];
-        self.launch(self.kernels.moe_w13_nvf4, (gp.n_work as u32, (2 * i / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut args, stream, "moe_w13_nvf4")?;
+        self.launch_shared(self.kernels.moe_w13_nvf4, (gp.n_work as u32, (2 * i / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut args, stream, "moe_w13_nvf4")?;
         // 3. mid -> NVFP4
         let mut args = [arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pm), arg(&mut ii), arg(&mut ii)];
         self.launch(self.kernels.nvfp4_quant_rows, ((rows * 8) as u32, 1, 1), quant_block(i), &mut args, stream, "nvfp4_quant_rows")?;
         // 4. down projection times the routing weight -> tmp [pairs][H]
         let mut args = [arg(&mut pt), arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pr), arg(&mut st), arg(&mut hh), arg(&mut ii)];
-        self.launch(self.kernels.moe_w2_nvf4, (gp.n_work as u32, (h / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut args, stream, "moe_w2_nvf4")
+        self.launch_shared(self.kernels.moe_w2_nvf4, (gp.n_work as u32, (h / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut args, stream, "moe_w2_nvf4")
     }
 }
 
@@ -3654,11 +3667,11 @@ impl ComputeBackend for CudaBackend {
             let mut qa = [arg(&mut xq), arg(&mut xs), arg(&mut xo), arg(&mut px), arg(&mut hh), arg(&mut hh)];
             self.launch(self.kernels.nvfp4_quant_rows, (rows as u32, 1, 1), quant_block(hs), &mut qa, stream, "nvfp4_quant_rows")?;
             let mut a13 = [arg(&mut pm), arg(&mut xq), arg(&mut xs), arg(&mut xo), arg(&mut pp), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut hh), arg(&mut ii), arg(&mut gc), arg(&mut uc)];
-            self.launch(self.kernels.moe_w13_nvf4, (n_work, (2 * is / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut a13, stream, "moe_w13_nvf4")?;
+            self.launch_shared(self.kernels.moe_w13_nvf4, (n_work, (2 * is / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut a13, stream, "moe_w13_nvf4")?;
             let mut qm = [arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pm), arg(&mut ii), arg(&mut ii)];
             self.launch(self.kernels.nvfp4_quant_rows, ((rows * 8) as u32, 1, 1), quant_block(is), &mut qm, stream, "nvfp4_quant_rows")?;
             let mut a2 = [arg(&mut pt), arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pp), arg(&mut w), arg(&mut pr), arg(&mut no_route), arg(&mut st), arg(&mut hh), arg(&mut ii)];
-            return self.launch(self.kernels.moe_w2_nvf4, (n_work, (hs / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut a2, stream, "moe_w2_nvf4");
+            return self.launch_shared(self.kernels.moe_w2_nvf4, (n_work, (hs / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut a2, stream, "moe_w2_nvf4");
         }
         let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
         let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);
@@ -3730,11 +3743,11 @@ impl ComputeBackend for CudaBackend {
             let mut qa = [arg(&mut xq), arg(&mut xs), arg(&mut xo2), arg(&mut px), arg(&mut h2), arg(&mut h2)];
             self.launch(self.kernels.nvfp4_quant_rows, (rows as u32, 1, 1), quant_block(hs), &mut qa, stream, "nvfp4_quant_rows")?;
             let mut a13 = [arg(&mut pm), arg(&mut xq), arg(&mut xs), arg(&mut xo2), arg(&mut pp), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut h2), arg(&mut i2), arg(&mut gc), arg(&mut uc)];
-            self.launch(self.kernels.moe_w13_nvf4, (n_work, (2 * is / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut a13, stream, "moe_w13_nvf4")?;
+            self.launch_shared(self.kernels.moe_w13_nvf4, (n_work, (2 * is / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut a13, stream, "moe_w13_nvf4")?;
             let mut qm = [arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pm), arg(&mut i2), arg(&mut i2)];
             self.launch(self.kernels.nvfp4_quant_rows, ((rows * 8) as u32, 1, 1), quant_block(is), &mut qm, stream, "nvfp4_quant_rows")?;
             let mut a2 = [arg(&mut pt), arg(&mut mq), arg(&mut ms), arg(&mut mo), arg(&mut pp), arg(&mut w), arg(&mut pr), arg(&mut no_route), arg(&mut st), arg(&mut h2), arg(&mut i2)];
-            return self.launch(self.kernels.moe_w2_nvf4, (n_work, (hs / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, &mut a2, stream, "moe_w2_nvf4");
+            return self.launch_shared(self.kernels.moe_w2_nvf4, (n_work, (hs / NVF4_BLOCK_OUTS) as u32, 1), NVF4_BLOCK_THREADS, NVF4_SMEM_BYTES, &mut a2, stream, "moe_w2_nvf4");
         }
         let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
         let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);

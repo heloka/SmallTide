@@ -263,7 +263,8 @@ extern "C" __global__ void smalltide_moe_w13_nvf4(
     const uint8_t* __restrict__ pool, const uint32_t* __restrict__ work, const uint32_t* __restrict__ pairs,
     uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
 ) {
-    __shared__ __align__(16) StNvf4Smem sm;
+    extern __shared__ __align__(16) uint8_t sm_raw[];
+    StNvf4Smem& sm = *reinterpret_cast<StNvf4Smem*>(sm_raw);
     uint32_t wi = blockIdx.x;
     uint32_t slot = work[wi * 4u], p0 = work[wi * 4u + 1u], np = min(work[wi * 4u + 2u], static_cast<uint32_t>(ST_NVF4_ROWS));
     uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
@@ -308,7 +309,8 @@ extern "C" __global__ void smalltide_moe_w2_nvf4(
     const uint8_t* __restrict__ pool, const uint32_t* __restrict__ work, const uint32_t* __restrict__ pairs,
     const uint32_t* __restrict__ route, uint64_t slab_stride, uint32_t hidden, uint32_t inter
 ) {
-    __shared__ __align__(16) StNvf4Smem sm;
+    extern __shared__ __align__(16) uint8_t sm_raw[];
+    StNvf4Smem& sm = *reinterpret_cast<StNvf4Smem*>(sm_raw);
     uint32_t wi = blockIdx.x;
     uint32_t slot = work[wi * 4u], p0 = work[wi * 4u + 1u], np = min(work[wi * 4u + 2u], static_cast<uint32_t>(ST_NVF4_ROWS));
     uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
