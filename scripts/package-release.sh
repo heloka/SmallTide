@@ -103,6 +103,9 @@ install -m 755 scripts/download_qwen4.sh "$STAGE_DIR/scripts/download_qwen4.sh"
 
 # Fresh-start aggregate routing priors (floats only, no user data)
 cp profiles/inkling2-mini-priors.json "$STAGE_DIR/profiles/"
+if [[ -f profiles/qwen4-35b-a3b-priors.json ]]; then
+    cp profiles/qwen4-35b-a3b-priors.json "$STAGE_DIR/profiles/"
+fi
 
 # Benchmark harness
 cp bench/bench.py bench/edit_source.py.txt "$STAGE_DIR/bench/"

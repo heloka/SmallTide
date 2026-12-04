@@ -137,6 +137,10 @@ try {
 
     # Fresh-start aggregate routing priors (floats only, no user data)
     Copy-Item (Join-Path $repoRoot "profiles\inkling2-mini-priors.json") (Join-Path $stageDir "profiles\inkling2-mini-priors.json")
+    $qwen4Priors = Join-Path $repoRoot "profiles\qwen4-35b-a3b-priors.json"
+    if (Test-Path $qwen4Priors) {
+        Copy-Item $qwen4Priors (Join-Path $stageDir "profiles\qwen4-35b-a3b-priors.json")
+    }
 
     # Benchmark harness
     Copy-Item (Join-Path $repoRoot "bench\bench.py") (Join-Path $stageDir "bench\bench.py")
