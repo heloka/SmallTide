@@ -701,14 +701,25 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         self.slot_tables_gpu[layer]
     }
 
+    /// Maps a Tier-1 pinned RAM slot index to its `(PinnedBuf, local_slot)` pair (supports
+    /// arbitrary chunk sizes when Tier-1 RAM grows dynamically after a VRAM shrink).
+    #[inline]
+    fn pinned_ram_loc(&self, rslot: usize) -> Option<(PinnedBuf, usize)> {
+        let mut off = rslot;
+        for &(pb, cap) in &self.ram_pinned_chunks {
+            if off < cap {
+                return Some((pb, off));
+            }
+            off -= cap;
+        }
+        None
+    }
+
     /// Writes `slab_bytes` into Tier-1 RAM slot `rslot` (pinned chunk or pageable fallback).
     fn write_ram_slot(&mut self, rslot: usize, src: &[u8]) -> Result<()> {
-        const RAM_CHUNK_SLOTS: usize = 128;
-        if rslot < self.ram_pinned_cap {
-            let ci = rslot / RAM_CHUNK_SLOTS;
-            let si = rslot % RAM_CHUNK_SLOTS;
+        if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
             unsafe {
-                let dst = self.backend.pinned_as_mut_slice(self.ram_pinned_chunks[ci].0)?;
+                let dst = self.backend.pinned_as_mut_slice(pb)?;
                 dst[si * self.slab_bytes..(si + 1) * self.slab_bytes]
                     .copy_from_slice(&src[..self.slab_bytes]);
             }
@@ -730,14 +741,11 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         dma_used: &mut usize,
         stream: Stream,
     ) -> Result<()> {
-        const RAM_CHUNK_SLOTS: usize = 128;
-        if rslot < self.ram_pinned_cap {
-            let ci = rslot / RAM_CHUNK_SLOTS;
-            let si = rslot % RAM_CHUNK_SLOTS;
+        if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
             self.backend.memcpy_h2d_async(
                 self.expert_pool,
                 dst_vram_off,
-                self.ram_pinned_chunks[ci].0,
+                pb,
                 si * self.slab_bytes,
                 self.slab_bytes,
                 stream,
@@ -871,12 +879,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 selected = miss_max_wt;
             }
             Qwen4RescueMode::Threshold => {
-                // Sort misses highest-weight first so budget always serves the heaviest experts.
+                // Sort misses highest-weight first so ring and NVMe caps always serve the heaviest experts.
                 miss_max_wt.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let budget_on = self.rescue_budget > 0;
-                // Cap slow (~2 ms) synchronous Tier-2 NVMe inline rescues separately from fast
-                // (~0.05 ms) pinned-RAM PCIe DMA rescues so 16 GB RAM hosts don't stall on disk reads!
-                const NVME_STEP_CAP: usize = 4;
+                // Tier-1 Pinned RAM DMA (~0.04 ms, overlapped with shared_mlp on a dedicated stream)
+                // is practically free: ALWAYS rescue Tier-1 RAM misses up to `ring_cap` so systems
+                // whose VRAM+RAM holds the active expert set achieve 100% lossless quality automatically.
+                // Only gate slow (~1-2 ms) synchronous Tier-2 NVMe cold reads to prevent disk stalls.
+                const NVME_STEP_CAP: usize = 6;
+                const NVME_MUST_CAP: usize = 10;
                 let mut nvme_selected = 0usize;
                 for &(e, w) in &miss_max_wt {
                     if selected.len() >= self.ring_cap {
@@ -885,16 +895,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                     let is_must = self.rescue_must_threshold > 0.0 && w >= self.rescue_must_threshold;
                     let is_nvme = matches!(self.tier_map[layer][e], ExpertTier::NvmeCold);
                     if is_nvme {
-                        if is_must && self.nvme_step_rescues_used + nvme_selected < NVME_STEP_CAP {
+                        let used = self.nvme_step_rescues_used + nvme_selected;
+                        let cap = if is_must { NVME_MUST_CAP } else { NVME_STEP_CAP };
+                        if w >= self.rescue_threshold && used < cap {
                             selected.push((e, w));
                             nvme_selected += 1;
                         }
-                    } else if is_must {
+                    } else {
                         selected.push((e, w));
-                    } else if w >= self.rescue_threshold {
-                        if !budget_on || self.step_rescues_used + selected.len() < self.rescue_budget {
-                            selected.push((e, w));
-                        }
                     }
                 }
                 self.nvme_step_rescues_used += nvme_selected;
@@ -1239,27 +1247,22 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 }
             }
             if self.rescue_mode == Qwen4RescueMode::Threshold {
-                // Stage heaviest Tier-1 pinned-RAM misses up to a single Rescue Ring pass (`ring_cap`),
-                // so Pass 1 overlaps completely with Pass 0 with zero multi-pass ring sync flushes!
+                // ALWAYS keep all Tier-1 pinned-RAM misses (fast zero-copy PCIe DMA, chunked in
+                // passes of `ring_cap`) so prefill KV caches remain 100% exact whenever VRAM+RAM
+                // holds the active expert set!
                 ram_cands.sort_by(|a, b| b.3.total_cmp(&a.3));
-                for (e, pairs, max_wt, sum_wt) in ram_cands {
-                    if kept.len() >= self.ring_cap {
-                        break;
-                    }
-                    if max_wt >= self.rescue_threshold || sum_wt >= 0.25 {
-                        kept.push((e, pairs));
-                    }
+                for (e, pairs, _max_wt, _sum_wt) in ram_cands {
+                    kept.push((e, pairs));
                 }
-                // Cap slow (~2 ms) synchronous Tier-2 NVMe prefill reads to dominant experts only.
-                const PREFILL_NVME_PER_LAYER_CAP: usize = 4;
+                // Cap slow (~1-2 ms) synchronous Tier-2 NVMe prefill reads to dominant experts only.
+                const PREFILL_NVME_PER_LAYER_CAP: usize = 8;
                 nvme_cands.sort_by(|a, b| b.3.total_cmp(&a.3));
                 let mut nvme_kept = 0usize;
-                let must_t = self.rescue_must_threshold.max(0.20);
                 for (e, pairs, max_wt, sum_wt) in nvme_cands {
-                    if kept.len() >= self.ring_cap || nvme_kept >= PREFILL_NVME_PER_LAYER_CAP {
+                    if nvme_kept >= PREFILL_NVME_PER_LAYER_CAP {
                         break;
                     }
-                    if max_wt >= must_t && sum_wt >= 0.75 {
+                    if max_wt >= self.rescue_threshold || sum_wt >= 0.50 {
                         kept.push((e, pairs));
                         nvme_kept += 1;
                     }
@@ -1694,26 +1697,36 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                     &self.stide_path,
                 )?);
             }
-            if self._ram_cap == 0 && self.cfg_ram_budget_mb > 0 {
+            if self.cfg_ram_budget_mb > 0 {
                 let overflow = total_experts.saturating_sub(new_vram_cap);
                 let max_by_budget = (self.cfg_ram_budget_mb * 1024 * 1024) / self.slab_bytes;
-                let ram_cap = max_by_budget.min(overflow);
-                let mut rem = ram_cap;
-                while rem > 0 {
-                    let take = rem.min(RAM_CHUNK_SLOTS);
-                    match self.backend.alloc_pinned(take * self.slab_bytes) {
-                        Ok(pb) => {
-                            self.ram_pinned_chunks.push((pb, take));
-                            self.ram_pinned_cap += take;
-                            rem -= take;
+                let desired_ram_cap = max_by_budget.min(overflow);
+                if desired_ram_cap > self._ram_cap {
+                    let add = desired_ram_cap - self._ram_cap;
+                    if self.ram_pageable.is_empty() {
+                        let mut rem = add;
+                        while rem > 0 {
+                            let take = rem.min(RAM_CHUNK_SLOTS);
+                            match self.backend.alloc_pinned(take * self.slab_bytes) {
+                                Ok(pb) => {
+                                    self.ram_pinned_chunks.push((pb, take));
+                                    self.ram_pinned_cap += take;
+                                    rem -= take;
+                                }
+                                Err(_) => break,
+                            }
                         }
-                        Err(_) => break,
+                        if rem > 0 {
+                            self.ram_pageable.resize(rem * self.slab_bytes, 0);
+                        }
+                    } else {
+                        let new_pageable_slots =
+                            desired_ram_cap.saturating_sub(self.ram_pinned_cap);
+                        self.ram_pageable.resize(new_pageable_slots * self.slab_bytes, 0);
                     }
+                    self.ram_slot_owner.resize(desired_ram_cap, None);
+                    self._ram_cap = desired_ram_cap;
                 }
-                self.ram_pageable =
-                    vec![0u8; ram_cap.saturating_sub(self.ram_pinned_cap) * self.slab_bytes];
-                self.ram_slot_owner = vec![None; ram_cap];
-                self._ram_cap = ram_cap;
             }
         }
 
@@ -1850,11 +1863,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         bulk_file.seek(SeekFrom::Start(off))?;
                         cur_file_pos = off;
                     }
-                    if rslot < self.ram_pinned_cap {
-                        let ci = rslot / RAM_CHUNK_SLOTS;
-                        let si = rslot % RAM_CHUNK_SLOTS;
+                    if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
                         unsafe {
-                            let dst = self.backend.pinned_as_mut_slice(self.ram_pinned_chunks[ci].0)?;
+                            let dst = self.backend.pinned_as_mut_slice(pb)?;
                             bulk_file.read_exact(
                                 &mut dst[si * self.slab_bytes..(si + 1) * self.slab_bytes],
                             )?;

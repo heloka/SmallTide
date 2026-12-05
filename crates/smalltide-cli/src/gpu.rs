@@ -156,6 +156,7 @@ macro_rules! fwd {
 
 impl ComputeBackend for GpuBackend {
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
+    fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }
     fn free_device(&self, buf: DeviceBuf) -> Result<()> { fwd!(self, free_device(buf)) }
     fn alloc_pinned(&self, size_bytes: usize) -> Result<PinnedBuf> { fwd!(self, alloc_pinned(size_bytes)) }

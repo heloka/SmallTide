@@ -328,9 +328,35 @@ pub fn run_qwen4_generate(args: &[String]) {
         .windows(2)
         .find(|w| w[0] == "--bench-prefill")
         .and_then(|w| w[1].parse().ok());
-    run_qwen4_generate_with(backend, ecfg, &tok, &prompt, max_tokens, temperature, thinking, bench_suite, bench_prefill);
+    let kl_dump: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--kl-dump")
+        .map(|w| w[1].clone());
+    let kl_eval: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--kl-eval")
+        .map(|w| w[1].clone());
+    let kl_corpus: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--kl-corpus")
+        .map(|w| w[1].clone());
+    run_qwen4_generate_with(
+        backend,
+        ecfg,
+        &tok,
+        &prompt,
+        max_tokens,
+        temperature,
+        thinking,
+        bench_suite,
+        bench_prefill,
+        kl_dump.as_deref(),
+        kl_eval.as_deref(),
+        kl_corpus.as_deref(),
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_qwen4_generate_with<B: ComputeBackend>(
     backend: Arc<B>,
     ecfg: Qwen4EngineConfig,
@@ -341,6 +367,9 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
     thinking: bool,
     bench_suite: bool,
     bench_prefill: Option<usize>,
+    kl_dump: Option<&str>,
+    kl_eval: Option<&str>,
+    kl_corpus: Option<&str>,
 ) {
     let info = backend.device_info().unwrap();
     eprintln!(
@@ -361,6 +390,11 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
     let msgs = vec![Qwen4ChatMessage::simple("user", prompt)];
     let prompt_ids = encode_qwen4_chat(tok, &msgs, thinking, None);
     eprintln!("[qwen4] Prompt: {} tokens", prompt_ids.len());
+
+    if kl_dump.is_some() || kl_eval.is_some() {
+        run_qwen4_kl_eval(&mut engine, tok, kl_dump, kl_eval, kl_corpus);
+        return;
+    }
 
     if let Some(target_len) = bench_prefill {
         let mut long_ids = Vec::with_capacity(target_len);
@@ -677,6 +711,301 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
     );
 }
 
+/// Teacher-forced exact full-vocabulary KL divergence, Top-1/Top-5 agreement, Perplexity, and
+/// real DFlash 2 decode throughput benchmark across multi-domain passages.
+fn run_qwen4_kl_eval<B: ComputeBackend>(
+    engine: &mut Qwen4Engine<B>,
+    tok: &smalltide_io::tokenizer::BpeTokenizer,
+    kl_dump: Option<&str>,
+    kl_eval: Option<&str>,
+    kl_corpus: Option<&str>,
+) {
+    let raw_corpus = if let Some(path) = kl_corpus {
+        std::fs::read_to_string(path).expect("read --kl-corpus file")
+    } else {
+        "Explain how a lock-free single-producer single-consumer ring buffer works in Rust with Acquire/Release memory ordering, cache-line padding to prevent false sharing, and power-of-two masking.".to_string()
+    };
+    let passages: Vec<Vec<u32>> = raw_corpus
+        .split("\n===PASSAGE===\n")
+        .map(|p| tok.encode(p.trim()))
+        .filter(|ids| ids.len() >= 48)
+        .collect();
+    assert!(!passages.is_empty(), "kl corpus must contain at least one passage >= 48 tokens");
+
+    let vocab = engine.cfg.vocab_size;
+    let total_eval_tokens: usize = passages.iter().map(|ids| ids.len() - 32).sum();
+    eprintln!(
+        "[kl-eval] Corpus: {} passages, {} teacher-forced decode tokens (vocab={vocab})",
+        passages.len(),
+        total_eval_tokens
+    );
+
+    let log_softmax_stats = |logits: &[f32]| -> (f64, u32, [u32; 5]) {
+        let mut max_v = f32::NEG_INFINITY;
+        let mut top5 = [(f32::NEG_INFINITY, 0u32); 5];
+        for (i, &v) in logits.iter().enumerate() {
+            if v > max_v {
+                max_v = v;
+            }
+            if v > top5[4].0 {
+                top5[4] = (v, i as u32);
+                let mut j = 4usize;
+                while j > 0 && top5[j].0 > top5[j - 1].0 {
+                    top5.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        let m = max_v as f64;
+        let mut sum = 0.0f64;
+        for &v in logits {
+            sum += ((v as f64) - m).exp();
+        }
+        let lse = m + sum.ln();
+        let top5_ids = [top5[0].1, top5[1].1, top5[2].1, top5[3].1, top5[4].1];
+        (lse, top5_ids[0], top5_ids)
+    };
+
+    if let Some(dump_path) = kl_dump {
+        let file = std::fs::File::create(dump_path).expect("create --kl-dump file");
+        let mut w = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+        w.write_all(&(total_eval_tokens as u32).to_le_bytes()).unwrap();
+        w.write_all(&(vocab as u32).to_le_bytes()).unwrap();
+
+        let mut nll_sum = 0.0f64;
+        let mut n_tok = 0usize;
+        let t0 = Instant::now();
+        for (pi, ids) in passages.iter().enumerate() {
+            engine.reset().expect("reset kl dump");
+            let mut logits = engine.prefill(&ids[..32]).expect("prefill kl").to_vec();
+            for pos in 32..ids.len() {
+                let target = ids[pos];
+                let (lse, top1, _) = log_softmax_stats(&logits);
+                let lp_target = (logits[target as usize] as f64) - lse;
+                nll_sum -= lp_target;
+                n_tok += 1;
+
+                w.write_all(&target.to_le_bytes()).unwrap();
+                w.write_all(&top1.to_le_bytes()).unwrap();
+                let raw_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(logits.as_ptr() as *const u8, vocab * 4)
+                };
+                w.write_all(raw_bytes).unwrap();
+
+                if pos + 1 < ids.len() {
+                    logits = engine.decode_step(target).expect("decode kl").to_vec();
+                }
+            }
+            eprintln!(
+                "[kl-dump] passage {}/{} ({} tok) done ({:.2}s)",
+                pi + 1,
+                passages.len(),
+                ids.len() - 32,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        w.flush().unwrap();
+        let ref_ppl = (nll_sum / (n_tok.max(1) as f64)).exp();
+
+        let (speed_tps, spec_al) = bench_qwen4_dflash_speed(engine, tok);
+        let j = serde_json::json!({
+            "mode": "reference",
+            "vram_experts": engine.pager.vram_cap,
+            "total_experts": engine.pager.stats.total_experts,
+            "eval_tokens": n_tok,
+            "ref_ppl": ref_ppl,
+            "cand_ppl": ref_ppl,
+            "kl_mean": 0.0,
+            "kl_median": 0.0,
+            "kl_p95": 0.0,
+            "top1_pct": 100.0,
+            "top5_pct": 100.0,
+            "vram_hit_pct": 100.0,
+            "skipped_weight_pct": 0.0,
+            "ram_rescues": 0,
+            "nvme_rescues": 0,
+            "dflash_tok_s": speed_tps,
+            "dflash_al": spec_al,
+        });
+        println!("[kl-eval-json] {j}");
+        return;
+    }
+
+    if let Some(eval_path) = kl_eval {
+        let file = std::fs::File::open(eval_path).expect("open --kl-eval file");
+        let mut r = std::io::BufReader::with_capacity(8 * 1024 * 1024, file);
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr).unwrap();
+        let ref_n = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let ref_vocab = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        assert_eq!(ref_n, total_eval_tokens, "corpus token count mismatch vs ref dump");
+        assert_eq!(ref_vocab, vocab, "vocab mismatch vs ref dump");
+
+        let mut ref_logits = vec![0.0f32; vocab];
+        let mut kl_vals: Vec<f64> = Vec::with_capacity(ref_n);
+        let mut ref_nll_sum = 0.0f64;
+        let mut cand_nll_sum = 0.0f64;
+        let mut top1_hits = 0usize;
+        let mut top5_hits = 0usize;
+        let mut n_tok = 0usize;
+        let mut steps_since_reb = 0usize;
+
+        engine.pager.stats.vram_hits = 0;
+        engine.pager.stats.ram_rescues = 0;
+        engine.pager.stats.nvme_rescues = 0;
+        engine.pager.stats.rescues_skipped = 0;
+        engine.pager.stats.routed_weight_total = 0.0;
+        engine.pager.stats.routed_weight_skipped = 0.0;
+
+        let t0 = Instant::now();
+        for (pi, ids) in passages.iter().enumerate() {
+            engine.reset().expect("reset kl eval");
+            let mut logits = engine.prefill(&ids[..32]).expect("prefill kl").to_vec();
+            for pos in 32..ids.len() {
+                let target = ids[pos];
+                let mut rec_hdr = [0u8; 8];
+                r.read_exact(&mut rec_hdr).unwrap();
+                let ref_target = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap());
+                let ref_top1 = u32::from_le_bytes(rec_hdr[4..8].try_into().unwrap());
+                assert_eq!(ref_target, target);
+                let ref_bytes: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(ref_logits.as_mut_ptr() as *mut u8, vocab * 4)
+                };
+                r.read_exact(ref_bytes).unwrap();
+
+                let (lse_r, _, _) = log_softmax_stats(&ref_logits);
+                let (lse_c, cand_top1, cand_top5) = log_softmax_stats(&logits);
+                if cand_top1 == ref_top1 {
+                    top1_hits += 1;
+                }
+                if cand_top5.contains(&ref_top1) {
+                    top5_hits += 1;
+                }
+                ref_nll_sum -= (ref_logits[target as usize] as f64) - lse_r;
+                cand_nll_sum -= (logits[target as usize] as f64) - lse_c;
+
+                let mut kl = 0.0f64;
+                for v in 0..vocab {
+                    let lpr = (ref_logits[v] as f64) - lse_r;
+                    let pr = lpr.exp();
+                    if pr > 1e-12 {
+                        let lpc = (logits[v] as f64) - lse_c;
+                        kl += pr * (lpr - lpc);
+                    }
+                }
+                kl_vals.push(kl.max(0.0));
+                n_tok += 1;
+
+                if pos + 1 < ids.len() {
+                    logits = engine.decode_step(target).expect("decode kl").to_vec();
+                    steps_since_reb += 1;
+                    if !engine.pager.all_resident && steps_since_reb >= 64 {
+                        steps_since_reb = 0;
+                        let _ = engine.adaptive_rebalance(32);
+                    }
+                }
+            }
+            if !engine.pager.all_resident {
+                let _ = engine.adaptive_rebalance(128);
+            }
+            eprintln!(
+                "[kl-eval] passage {}/{} ({} tok) done ({:.2}s)",
+                pi + 1,
+                passages.len(),
+                ids.len() - 32,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+
+        let ps = &engine.pager.stats;
+        let tot_routes = ps.vram_hits + ps.ram_rescues + ps.nvme_rescues + ps.rescues_skipped;
+        let vram_hit_pct = if tot_routes > 0 {
+            100.0 * (ps.vram_hits as f64) / (tot_routes as f64)
+        } else {
+            100.0
+        };
+        let skipped_wt_pct = if ps.routed_weight_total > 0.0 {
+            100.0 * ps.routed_weight_skipped / ps.routed_weight_total
+        } else {
+            0.0
+        };
+        let ram_rescues = ps.ram_rescues;
+        let nvme_rescues = ps.nvme_rescues;
+
+        kl_vals.sort_by(|a, b| a.total_cmp(b));
+        let kl_mean = kl_vals.iter().sum::<f64>() / (kl_vals.len().max(1) as f64);
+        let kl_median = kl_vals[kl_vals.len() / 2];
+        let kl_p95 = kl_vals[(kl_vals.len() * 95 / 100).min(kl_vals.len() - 1)];
+        let ref_ppl = (ref_nll_sum / (n_tok as f64)).exp();
+        let cand_ppl = (cand_nll_sum / (n_tok as f64)).exp();
+
+        let (speed_tps, spec_al) = bench_qwen4_dflash_speed(engine, tok);
+        let j = serde_json::json!({
+            "mode": "paged",
+            "vram_experts": engine.pager.vram_cap,
+            "total_experts": engine.pager.stats.total_experts,
+            "eval_tokens": n_tok,
+            "ref_ppl": ref_ppl,
+            "cand_ppl": cand_ppl,
+            "kl_mean": kl_mean,
+            "kl_median": kl_median,
+            "kl_p95": kl_p95,
+            "top1_pct": 100.0 * (top1_hits as f64) / (n_tok as f64),
+            "top5_pct": 100.0 * (top5_hits as f64) / (n_tok as f64),
+            "vram_hit_pct": vram_hit_pct,
+            "skipped_weight_pct": skipped_wt_pct,
+            "ram_rescues": ram_rescues,
+            "nvme_rescues": nvme_rescues,
+            "dflash_tok_s": speed_tps,
+            "dflash_al": spec_al,
+        });
+        println!("[kl-eval-json] {j}");
+    }
+}
+
+/// Runs 2 realistic 256-token greedy DFlash2 generations (code + prose) and returns `(tok/s, AL)`.
+fn bench_qwen4_dflash_speed<B: ComputeBackend>(
+    engine: &mut Qwen4Engine<B>,
+    tok: &smalltide_io::tokenizer::BpeTokenizer,
+) -> (f64, f64) {
+    let prompts = [
+        "Write a concise Rust function implementing Dijkstra's shortest path algorithm with BinaryHeap, including a brief usage example.",
+        "Explain how modern NVMe SSDs manage wear leveling, garbage collection, and write amplification in clear technical prose.",
+    ];
+    engine.spec_stats = Default::default();
+    let mut total_gen = 0usize;
+    let mut total_secs = 0.0f64;
+    for p in prompts {
+        let msgs = vec![Qwen4ChatMessage::simple("user", p)];
+        let ids = encode_qwen4_chat(tok, &msgs, false, None);
+        engine.reset().expect("reset speed bench");
+        let f0 = argmax_logits(engine.prefill(&ids).expect("prefill speed"));
+        let mut cur = f0;
+        let mut gen = 1usize;
+        let t0 = Instant::now();
+        while gen < 256 && !engine.is_stop_token(cur) {
+            let em = if engine.dflash2.is_some() || engine.mtp.is_some() {
+                engine.speculative_step_greedy(cur).expect("spec speed")
+            } else {
+                vec![engine.decode_step_greedy(cur).expect("dec speed")]
+            };
+            for &t in &em {
+                if gen >= 256 {
+                    break;
+                }
+                gen += 1;
+                cur = t;
+                if engine.is_stop_token(t) {
+                    break;
+                }
+            }
+        }
+        total_secs += t0.elapsed().as_secs_f64();
+        total_gen += gen.saturating_sub(1);
+    }
+    (total_gen as f64 / total_secs.max(1e-6), engine.spec_stats.avg_accept_len())
+}
+
 /// Multi-lane concurrent OpenAI-compatible HTTP server with common paged prefix cache for Qwen4.
 pub fn run_qwen4_serve(args: &[String]) {
     let (mut ecfg, _prompt, _max_tokens, _temp, _thinking) = build_qwen4_config_from_args(args);
@@ -824,7 +1153,7 @@ fn default_qwen4_temperature() -> f32 {
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(1.0)
+        .unwrap_or(0.7)
 }
 
 #[derive(Debug)]
@@ -2131,6 +2460,7 @@ fn format_tide_stats<B: ComputeBackend>(
     } else {
         tot as f64
     };
+    let vp = engine.vram_pressure_stats();
     serde_json::json!({
         "vram_hit_rate_pct": hit_pct,
         "prelude_hit_rate_pct": hit_pct,
@@ -2150,6 +2480,16 @@ fn format_tide_stats<B: ComputeBackend>(
         "kv_expanded": engine.kv_is_expanded(),
         "vram_resident_experts": engine.pager.vram_cap,
         "total_experts": ps.total_experts,
+        "vram_pressure": {
+            "enabled": vp.enabled,
+            "baseline_pool_slots": vp.baseline_pool_slots,
+            "current_pool_slots": vp.current_pool_slots,
+            "yielded_slots": vp.yielded_slots,
+            "shrinks": vp.shrinks,
+            "regrows": vp.regrows,
+            "usage_mib": vp.last_usage_mib,
+            "budget_mib": vp.last_budget_mib,
+        },
         "prefix_cache": {
             "live_hits": pstats.live_hits,
             "park_hits": pstats.park_hits,
@@ -2426,11 +2766,22 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 }
                 rebalanced_since_work = true;
             }
+            match engine.maybe_adapt_vram_pressure(true) {
+                Ok(_) => {
+                    *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
+                }
+                Err(e) => eprintln!("[qwen4-pressure] idle adapt failed: {e}"),
+            }
             if idle_shrink_secs > 0 && engine.kv_is_expanded() {
                 let since = *idle_since.get_or_insert_with(Instant::now);
-                let wait = std::time::Duration::from_secs(idle_shrink_secs)
+                let full_wait = std::time::Duration::from_secs(idle_shrink_secs)
                     .saturating_sub(since.elapsed());
-                let timed_out = if wait.is_zero() {
+                let wait = if engine.vram_pressure_enabled() {
+                    full_wait.min(std::time::Duration::from_secs(2))
+                } else {
+                    full_wait
+                };
+                let timed_out = if full_wait.is_zero() {
                     true
                 } else {
                     match msg_rx.recv_timeout(wait) {
@@ -2448,7 +2799,9 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             );
                             false
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            since.elapsed() >= std::time::Duration::from_secs(idle_shrink_secs)
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 };
@@ -2499,11 +2852,25 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         idle_since = Some(Instant::now());
                         continue;
                     }
+                } else if pending.is_empty() {
+                    continue;
                 }
             } else {
                 idle_since = None;
-                match msg_rx.recv() {
-                    Ok(m) => handle_admin(
+                let recv_res = if engine.vram_pressure_enabled() {
+                    match msg_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok(m) => Some(m),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match msg_rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
+                    }
+                };
+                if let Some(m) = recv_res {
+                    handle_admin(
                         m,
                         &mut engine,
                         &mut pending,
@@ -2513,12 +2880,18 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         &mut last_map_poll,
                         last_prefill_info,
                         decoded_tokens_total,
-                    ),
-                    Err(_) => break,
+                    );
                 }
             }
         } else {
             idle_since = None;
+            match engine.maybe_adapt_vram_pressure(false) {
+                Ok(true) => {
+                    *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("[qwen4-pressure] active adapt failed: {e}"),
+            }
         }
         while let Ok(m) = msg_rx.try_recv() {
             handle_admin(

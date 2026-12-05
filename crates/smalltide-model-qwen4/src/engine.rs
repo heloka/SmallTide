@@ -92,6 +92,116 @@ struct ElasticKvState {
     vram_headroom_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Qwen4VramPressureStats {
+    pub enabled: bool,
+    pub baseline_pool_slots: usize,
+    pub current_pool_slots: usize,
+    pub yielded_slots: usize,
+    pub shrinks: u64,
+    pub regrows: u64,
+    pub last_usage_mib: u64,
+    pub last_budget_mib: u64,
+}
+
+struct VramPressureState {
+    enabled: bool,
+    /// Configured initial `vram_cap + ring_cap` ceiling (regrow NEVER exceeds this).
+    baseline_pool_slots: usize,
+    /// Minimum resident expert slots kept even under sustained external VRAM pressure.
+    min_vram_cap: usize,
+    /// Quantization step for shrinks and regrows (default 512 MiB).
+    step_bytes: usize,
+    /// Target headroom after shrinking (Windows: +256 MiB, Linux: +512 MiB).
+    target_margin_bytes: i64,
+    /// Headroom below which shrink debounce starts (Windows: -256 MiB = accepts 256 MiB pressure).
+    shrink_trigger_bytes: i64,
+    /// Headroom below which shrink triggers immediately without debounce (Windows: -1024 MiB).
+    urgent_trigger_bytes: i64,
+    /// Debounce before non-urgent shrink (default 2s).
+    shrink_delay: std::time::Duration,
+    /// Sustained idle hysteresis before regrowing (default 12s).
+    regrow_delay: std::time::Duration,
+    /// Optional budget ceiling override in bytes (`SMALLTIDE_VRAM_PRESSURE_BUDGET_MB`, 0 = OS only).
+    budget_override_bytes: u64,
+    last_check: Option<std::time::Instant>,
+    over_since: Option<std::time::Instant>,
+    clear_since: Option<std::time::Instant>,
+    shrinks: u64,
+    regrows: u64,
+    last_usage_bytes: u64,
+    last_budget_bytes: u64,
+}
+
+impl VramPressureState {
+    fn from_env(
+        backend_has_info: bool,
+        total_vram_bytes: usize,
+        baseline_pool_slots: usize,
+        baseline_vram_cap: usize,
+        num_layers: usize,
+    ) -> Self {
+        let enabled_env = std::env::var("SMALLTIDE_VRAM_PRESSURE")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !(s == "0" || s == "false" || s == "off" || s == "no")
+            })
+            .unwrap_or(true);
+        // On Windows WDDM (CUDA/HIP) and Linux amdgpu, `D3DKMTQueryStatistics` / sysfs hits a
+        // ~2% un-allocatable KMD reserve floor (`~350 MiB` on 16 GB, `~2 GiB` on 96 GB) right as
+        // physical GDDR saturates and WDDM begins spilling to Shared System RAM.
+        let default_trigger_mib: i64 = (((total_vram_bytes as f64) * 0.022) as i64 / (1024 * 1024))
+            .clamp(256, 2048);
+        let trigger_mib: i64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_TRIGGER_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default_trigger_mib)
+            .max(64);
+        let step_mib: usize = std::env::var("SMALLTIDE_VRAM_PRESSURE_STEP_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+            .max(128);
+        let regrow_secs: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_REGROW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(12)
+            .max(1);
+        let budget_override_mb: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let min_vram_cap = (num_layers * 8).max(baseline_vram_cap / 4);
+        let shrink_trigger_bytes = trigger_mib * 1024 * 1024;
+        let target_margin_bytes = shrink_trigger_bytes + 384i64 * 1024 * 1024;
+        let urgent_trigger_bytes = if cfg!(windows) {
+            0i64
+        } else {
+            (shrink_trigger_bytes / 2).max(64i64 * 1024 * 1024)
+        };
+        Self {
+            enabled: enabled_env && backend_has_info,
+            baseline_pool_slots,
+            min_vram_cap,
+            step_bytes: step_mib * 1024 * 1024,
+            target_margin_bytes,
+            shrink_trigger_bytes,
+            urgent_trigger_bytes,
+            shrink_delay: std::time::Duration::from_secs(2),
+            regrow_delay: std::time::Duration::from_secs(regrow_secs),
+            budget_override_bytes: budget_override_mb.saturating_mul(1024 * 1024),
+            last_check: None,
+            over_since: None,
+            clear_since: None,
+            shrinks: 0,
+            regrows: 0,
+            last_usage_bytes: 0,
+            last_budget_bytes: 0,
+        }
+    }
+}
+
 pub struct Qwen4Engine<B: ComputeBackend> {
     pub backend: Arc<B>,
     pub cfg: Qwen4Config,
@@ -100,6 +210,7 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     pub pager: Qwen4TidePager<B>,
     pub kv_pool: Qwen4KvPool<B>,
     elastic_kv: Option<ElasticKvState>,
+    vram_pressure: VramPressureState,
     pub lanes: Vec<Qwen4SeqState<B>>,
     pub sc: Qwen4Scratch<B>,
     pub dflash2: Option<Qwen4DFlash2Drafter<B>>,
@@ -284,6 +395,29 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             None
         };
 
+        let baseline_pool_slots = pager.vram_cap + pager.ring_cap;
+        let total_vram_bytes = backend.device_info().map_or(0, |i| i.total_vram_bytes);
+        let vram_pressure = VramPressureState::from_env(
+            backend.resident_vram_info().is_some(),
+            total_vram_bytes,
+            baseline_pool_slots,
+            pager.vram_cap,
+            cfg.num_hidden_layers,
+        );
+        if vram_pressure.enabled {
+            if let Some((u, c)) = backend.resident_vram_info() {
+                eprintln!(
+                    "[qwen4-pressure] Active (half-aware): usage={:.2} GiB / budget={:.2} GiB, baseline={} slots, trigger={} MiB, step={} MiB, regrow={}s",
+                    u as f64 / (1024.0 * 1024.0 * 1024.0),
+                    c as f64 / (1024.0 * 1024.0 * 1024.0),
+                    baseline_pool_slots,
+                    vram_pressure.shrink_trigger_bytes / (1024 * 1024),
+                    vram_pressure.step_bytes / (1024 * 1024),
+                    vram_pressure.regrow_delay.as_secs(),
+                );
+            }
+        }
+
         let mut engine = Self {
             backend,
             cfg,
@@ -292,6 +426,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             pager,
             kv_pool,
             elastic_kv,
+            vram_pressure,
             lanes,
             sc,
             dflash2,
@@ -511,6 +646,23 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
         };
 
+        // If shrinking KV while OS VRAM pressure is currently active, avoid expanding experts back
+        // into WDDM spillover; `maybe_adapt_vram_pressure` will regrow them once pressure clears.
+        let new_vram_cap = if new_pages < old_pages && new_vram_cap > cur_vram_cap {
+            if let Some((used, cap)) = self.query_pressure_vram() {
+                let headroom = (cap as i64) - (used as i64);
+                if headroom < self.vram_pressure.target_margin_bytes {
+                    cur_vram_cap
+                } else {
+                    new_vram_cap
+                }
+            } else {
+                new_vram_cap
+            }
+        } else {
+            new_vram_cap
+        };
+
         let live_pages_bound = self
             .lanes
             .iter()
@@ -539,6 +691,194 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             (new_pages * bpp) as f64 / (1024.0 * 1024.0),
             cur_vram_cap,
             self.pager.vram_cap,
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(true)
+    }
+
+    pub fn vram_pressure_enabled(&self) -> bool {
+        self.vram_pressure.enabled
+    }
+
+    fn query_pressure_vram(&self) -> Option<(u64, u64)> {
+        let (used, cap) = self.backend.resident_vram_info()?;
+        let eff_cap = if self.vram_pressure.budget_override_bytes > 0 {
+            cap.min(self.vram_pressure.budget_override_bytes)
+        } else {
+            cap
+        };
+        Some((used, eff_cap))
+    }
+
+    /// Maximum expert pool slots (`vram_cap + ring_cap`) allowed by the startup baseline minus
+    /// any slots currently borrowed by Elastic KV expansion.
+    fn configured_max_pool_slots(&self) -> usize {
+        let kv_extra_bytes = self
+            .elastic_kv
+            .map(|e| {
+                self.kv_pool
+                    .total_pages
+                    .saturating_sub(e.init_pages)
+                    * self.kv_pool.bytes_per_page()
+            })
+            .unwrap_or(0);
+        let kv_borrowed_slots = kv_extra_bytes.div_ceil(self.pager.slab_bytes.max(1));
+        self.vram_pressure
+            .baseline_pool_slots
+            .saturating_sub(kv_borrowed_slots)
+    }
+
+    pub fn vram_pressure_stats(&self) -> Qwen4VramPressureStats {
+        let cur_pool_slots = self.pager.vram_cap + self.pager.ring_cap;
+        let max_allowed = self.configured_max_pool_slots();
+        Qwen4VramPressureStats {
+            enabled: self.vram_pressure.enabled,
+            baseline_pool_slots: self.vram_pressure.baseline_pool_slots,
+            current_pool_slots: cur_pool_slots,
+            yielded_slots: max_allowed.saturating_sub(cur_pool_slots),
+            shrinks: self.vram_pressure.shrinks,
+            regrows: self.vram_pressure.regrows,
+            last_usage_mib: self.vram_pressure.last_usage_bytes / (1024 * 1024),
+            last_budget_mib: self.vram_pressure.last_budget_bytes / (1024 * 1024),
+        }
+    }
+
+    /// Half-aware OS VRAM-pressure monitor (works on Windows WDDM CUDA/HIP and Linux amdgpu):
+    /// - Accepts small transient pressure (up to `SLACK_MIB`, default 256 MiB on Windows) without
+    ///   resizing so normal desktop activity never causes churn.
+    /// - When another app takes substantial VRAM, yields the coldest tail experts cleanly into
+    ///   Tier-1 Pinned RAM (preventing WDDM / TTM spillover of hot weights).
+    /// - When pressure clears and the server is idle for `REGROW_SECS` (default 12s), regrows
+    ///   smoothly back up to `min(configured_baseline - elastic_kv_borrowed, os_budget)`.
+    ///
+    /// Throttled to at most once per second (~5 us DXGI / sysfs query). Returns `Ok(true)` if
+    /// `expert_pool` was resized.
+    pub fn maybe_adapt_vram_pressure(&mut self, is_idle: bool) -> Result<bool> {
+        if !self.vram_pressure.enabled {
+            return Ok(false);
+        }
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.vram_pressure.last_check {
+            if now.duration_since(prev) < std::time::Duration::from_secs(1) {
+                return Ok(false);
+            }
+        }
+        self.vram_pressure.last_check = Some(now);
+
+        let Some((used, cap)) = self.query_pressure_vram() else {
+            return Ok(false);
+        };
+        self.vram_pressure.last_usage_bytes = used;
+        self.vram_pressure.last_budget_bytes = cap;
+
+        let headroom: i64 = (cap as i64) - (used as i64);
+        let slab_bytes = self.pager.slab_bytes.max(1);
+        let total_experts = self.cfg.num_hidden_layers * self.cfg.num_experts;
+        let ring_when_paged = self.pager.cfg_rescue_ring_slots.max(16);
+        let cur_vram_cap = self.pager.vram_cap;
+        let cur_pool_slots = cur_vram_cap + self.pager.ring_cap;
+        let min_vram_cap = self.vram_pressure.min_vram_cap;
+        let step_bytes = self.vram_pressure.step_bytes;
+
+        // 1. Pressure SHRINK: another process pushed us meaningfully over our resident VRAM budget.
+        if headroom < self.vram_pressure.shrink_trigger_bytes && cur_vram_cap > min_vram_cap {
+            self.vram_pressure.clear_since = None;
+            let since = *self.vram_pressure.over_since.get_or_insert(now);
+            let urgent = headroom < self.vram_pressure.urgent_trigger_bytes;
+            if !urgent && now.duration_since(since) < self.vram_pressure.shrink_delay {
+                return Ok(false);
+            }
+            let raw_need = (self.vram_pressure.target_margin_bytes - headroom).max(step_bytes as i64) as usize;
+            let quantized = raw_need.div_ceil(step_bytes) * step_bytes;
+            let shrink_slots = quantized.div_ceil(slab_bytes);
+            let target_pool_slots = cur_pool_slots.saturating_sub(shrink_slots);
+            let new_vram_cap = if target_pool_slots >= total_experts {
+                total_experts
+            } else {
+                target_pool_slots.saturating_sub(ring_when_paged).max(min_vram_cap)
+            };
+            if new_vram_cap >= cur_vram_cap {
+                self.vram_pressure.over_since = None;
+                return Ok(false);
+            }
+            let t0 = std::time::Instant::now();
+            let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
+            self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+            self.vram_pressure.over_since = None;
+            self.vram_pressure.shrinks += 1;
+            eprintln!(
+                "[qwen4-pressure] OS VRAM pressure (usage={:.2} GiB > budget={:.2} GiB): yielded experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
+                used as f64 / (1024.0 * 1024.0 * 1024.0),
+                cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                cur_vram_cap,
+                self.pager.vram_cap,
+                (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+            return Ok(true);
+        }
+
+        // Not under shrink pressure.
+        self.vram_pressure.over_since = None;
+
+        // 2. Idle REGROW: once external VRAM pressure is gone, expand smoothly back up to the
+        //    configured ceiling (`baseline_pool_slots - elastic_kv_borrowed`), NEVER above it.
+        let max_allowed_pool_slots = self.configured_max_pool_slots();
+        let max_allowed_vram_cap = if max_allowed_pool_slots >= total_experts {
+            total_experts
+        } else {
+            max_allowed_pool_slots
+                .saturating_sub(ring_when_paged)
+                .max(min_vram_cap)
+        };
+        if !is_idle || cur_vram_cap >= max_allowed_vram_cap {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+
+        let avail_bytes = headroom - self.vram_pressure.target_margin_bytes;
+        let missing_slots = max_allowed_vram_cap - cur_vram_cap;
+        let missing_bytes = missing_slots * slab_bytes;
+        let min_trigger = (step_bytes.min(missing_bytes)) as i64;
+        if avail_bytes < min_trigger {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+
+        let since = *self.vram_pressure.clear_since.get_or_insert(now);
+        if now.duration_since(since) < self.vram_pressure.regrow_delay {
+            return Ok(false);
+        }
+
+        let grow_slots = (avail_bytes as usize) / slab_bytes;
+        let target_pool_slots = (cur_pool_slots + grow_slots).min(max_allowed_pool_slots);
+        let new_vram_cap = if target_pool_slots >= total_experts {
+            total_experts
+        } else {
+            target_pool_slots
+                .saturating_sub(ring_when_paged)
+                .max(min_vram_cap)
+                .min(max_allowed_vram_cap)
+        };
+        if new_vram_cap <= cur_vram_cap {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+
+        let t0 = std::time::Instant::now();
+        let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
+        self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        self.vram_pressure.clear_since = None;
+        self.vram_pressure.regrows += 1;
+        eprintln!(
+            "[qwen4-pressure] OS VRAM pressure cleared (usage={:.2} GiB / budget={:.2} GiB): regrew experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
+            used as f64 / (1024.0 * 1024.0 * 1024.0),
+            cap as f64 / (1024.0 * 1024.0 * 1024.0),
+            cur_vram_cap,
+            self.pager.vram_cap,
+            (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             t0.elapsed().as_secs_f64() * 1000.0,
         );
         Ok(true)

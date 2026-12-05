@@ -2613,6 +2613,10 @@ impl ComputeBackend for CudaBackend {
         })
     }
 
+    fn resident_vram_info(&self) -> Option<(u64, u64)> {
+        CudaBackend::resident_vram_info(self)
+    }
+
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> {
         self.bind();
         let sz = size_bytes.max(16);

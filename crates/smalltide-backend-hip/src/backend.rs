@@ -678,6 +678,10 @@ impl ComputeBackend for HipBackend {
         })
     }
 
+    fn resident_vram_info(&self) -> Option<(u64, u64)> {
+        HipBackend::resident_vram_info(self)
+    }
+
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> {
         self.bind();
         let mut ptr: *mut c_void = ptr::null_mut();

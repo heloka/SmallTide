@@ -248,6 +248,13 @@ pub struct FusedMixParams {
 pub trait ComputeBackend: Send + Sync {
     fn device_info(&self) -> Result<DeviceInfo>;
 
+    /// Returns `(current_usage_bytes, resident_budget_bytes)` from OS/WDDM/sysfs memory accounting,
+    /// where `resident_budget_bytes` is the max physical VRAM usable before OS spillover to system
+    /// RAM (`None` when unsupported).
+    fn resident_vram_info(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     // --- Memory management ---
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf>;
     fn free_device(&self, buf: DeviceBuf) -> Result<()>;
