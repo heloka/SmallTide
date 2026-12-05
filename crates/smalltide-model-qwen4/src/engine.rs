@@ -9,14 +9,15 @@ use crate::dflash2::{Qwen4DFlash2Drafter, QWEN4_DFLASH_BLOCK, QWEN4_DFLASH_TAP_L
 use crate::forward::{qwen4_forward_decode_batch, qwen4_forward_rows, DFlashTapMode};
 use crate::kv_pager::{Qwen4KvPool, QWEN4_KV_PAGE_POS};
 use crate::mtp::Qwen4MtpDrafter;
-use crate::packer::pack_qwen4_model;
+use crate::packer::{
+    detect_qwen4_expert_dtype, pack_qwen4_model, qwen4_slab_layout, qwen4_stide_filename,
+};
 use crate::pager::{Qwen4BulkRebalanceReport, Qwen4TidePager, Qwen4TidePagerConfig};
 use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
 use crate::weights::{DensePrecision, Qwen4DenseWeights};
 use smalltide_core::{ComputeBackend, QueueKind, Result, Stream};
-use smalltide_io::stide_pack::ExpertSlabLayout;
 use smalltide_tide::expert_map::ExpertMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,13 +126,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let copy_stream = backend.create_stream(QueueKind::AsyncCopyH2D)?;
         let num_lanes = ecfg.lanes.max(1);
 
-        // Auto-pack `experts_nvfp4.stide` if missing (PLE reads safetensors shards zero-copy!).
-        let stide_path = ecfg.model_dir.join("experts_nvfp4.stide");
+        // Auto-detect routed expert format (`FP8B128` vs `NVFP4`) and pack `.stide` if missing.
+        let expert_dtype = detect_qwen4_expert_dtype(&ecfg.model_dir)?;
+        let stide_path = ecfg.model_dir.join(qwen4_stide_filename(expert_dtype));
         if !stide_path.exists() {
             let stats = pack_qwen4_model(&ecfg.model_dir, false)?;
             eprintln!(
-                "[qwen4] Packed {} experts ({:.2} GiB) in {:.1}s",
+                "[qwen4] Packed {} {:?} experts ({:.2} GiB) in {:.1}s",
                 stats.experts_packed,
+                expert_dtype,
                 stats.stide_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 stats.elapsed_secs,
             );
@@ -213,8 +216,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             cfg.head_dim,
         );
         let full_kv_bytes = max_pages * bpp;
-        let slab_bytes =
-            ExpertSlabLayout::for_nvfp4(cfg.hidden_size, cfg.moe_intermediate_size).aligned_slab_bytes;
+        let slab_bytes = qwen4_slab_layout(&cfg, expert_dtype).aligned_slab_bytes;
         let all_experts_bytes = cfg.num_hidden_layers * cfg.num_experts * slab_bytes;
         let headroom_bytes = ecfg.pager.vram_headroom_mb * 1024 * 1024;
         let free_vram_before_kv = backend.device_info().map_or(0, |i| i.free_vram_bytes);
@@ -252,11 +254,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             sc.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
-        // 4. Initialize 3-Tier TideLM NVFP4 Expert Pager!
+        // 4. Initialize 3-Tier TideLM Expert Pager (NVFP4 or FP8B128)!
         let pager = Qwen4TidePager::initialize(
             Arc::clone(&backend),
             &cfg,
             &stide_path,
+            expert_dtype,
             &ecfg.pager,
             copy_stream,
         )?;

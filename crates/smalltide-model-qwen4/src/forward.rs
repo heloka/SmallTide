@@ -9,7 +9,7 @@ use crate::state::{Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{build_mrope_chunk, QWEN4_IMAGE_PAD};
 use crate::weights::{matmul_multi_rows, Qwen4AttnWeights, Qwen4DenseWeights, Qwen4HcWeights};
 use smalltide_core::backend::{GroupedMoeParams, MoeDispatchParams};
-use smalltide_core::{ComputeBackend, DType, Result, Stream};
+use smalltide_core::{ComputeBackend, Result, Stream};
 
 /// How to extract a `[H=2048]` DFlash2 auxiliary hidden tap from a Qwen4 layer (`[19, 23, 27, 31, 35]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,12 +641,13 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         let tp_m0 = sync_mark(prof);
         if prof { t_shared_router += tp_sr0.elapsed().as_secs_f64() * 1000.0; }
 
+        let expert_dtype = pager.expert_dtype;
         let moe_params = MoeDispatchParams {
             batch_size: rows,
             hidden_size: h,
             intermediate_size: cfg.moe_intermediate_size,
             top_k: cfg.num_experts_per_tok,
-            weight_dtype: DType::NVFP4,
+            weight_dtype: expert_dtype,
             expert_stride_bytes: pager.slab_bytes,
         };
 
@@ -755,7 +756,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                             intermediate_size: inter,
                             expert_stride_bytes: stride,
                             pairs_offset_bytes: pairs_off,
-                            weight_dtype: DType::NVFP4,
+                            weight_dtype: expert_dtype,
                         };
                         backend.moe_grouped(
                             sc.block_out,
@@ -779,7 +780,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             pager.stats.vram_hits += (rows * 8) as u64;
             let st_gpu = pager.layer_slot_table(layer_idx);
             let item_pairs = backend
-                .moe_grouped_item_pairs(DType::NVFP4)
+                .moe_grouped_item_pairs(expert_dtype)
                 .unwrap_or(64);
             let pairs_off = 16384usize;
             let max_work = (cfg.num_experts + (rows * 8) / item_pairs).min(pairs_off / 16);
@@ -800,7 +801,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 intermediate_size: cfg.moe_intermediate_size,
                 expert_stride_bytes: pager.slab_bytes,
                 pairs_offset_bytes: pairs_off,
-                weight_dtype: DType::NVFP4,
+                weight_dtype: expert_dtype,
             };
             backend.moe_grouped(
                 sc.block_out,
@@ -846,7 +847,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                         intermediate_size: inter,
                         expert_stride_bytes: stride,
                         pairs_offset_bytes: pairs_off,
-                        weight_dtype: DType::NVFP4,
+                        weight_dtype: expert_dtype,
                     };
                     backend.moe_grouped(
                         sc.block_out,
@@ -1398,12 +1399,13 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             }
         };
 
+        let expert_dtype = pager.expert_dtype;
         let moe_params = MoeDispatchParams {
             batch_size: rows,
             hidden_size: h,
             intermediate_size: cfg.moe_intermediate_size,
             top_k: cfg.num_experts_per_tok,
-            weight_dtype: DType::NVFP4,
+            weight_dtype: expert_dtype,
             expert_stride_bytes: pager.slab_bytes,
         };
         if let Some(temp_mapped) = fast_mapped {
@@ -1447,7 +1449,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                         intermediate_size: inter,
                         expert_stride_bytes: stride,
                         pairs_offset_bytes: pairs_off,
-                        weight_dtype: DType::NVFP4,
+                        weight_dtype: expert_dtype,
                     };
                     backend.moe_grouped(
                         sc.block_out,

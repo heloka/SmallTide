@@ -85,6 +85,43 @@ impl ExpertSlabLayout {
         }
     }
 
+    /// Generic `[128, 128]` f32 block-scaled FP8 E4M3FN contiguous expert slab layout
+    /// (e.g. `Qwen/Qwen4-35B-A3B-FP8`: `2048, 512` -> `3,248,128 B` = `3.098 MiB`/slab).
+    ///
+    /// Per-row replicated `[K / 128]` f32 scales have byte stride `(K / 128) * 4 == K / 32`,
+    /// matching MXFP8's exact row/scale byte strides across all CUDA and HIP MoE kernels!
+    pub fn for_fp8_b128(hidden_size: usize, intermediate_size: usize) -> Self {
+        assert_eq!(hidden_size % 128, 0, "FP8B128 hidden_size must be multiple of 128");
+        assert_eq!(intermediate_size % 128, 0, "FP8B128 intermediate_size must be multiple of 128");
+        let w13_params = (2 * intermediate_size) * hidden_size;
+        let w2_params = hidden_size * intermediate_size;
+        let w13_w = w13_params;
+        let w13_s = w13_params / 32; // (K / 128) * 4 B per row
+        let w2_w = w2_params;
+        let w2_s = w2_params / 32; // (inter / 128) * 4 B per row
+
+        let header_bytes = 64;
+        let w13_weight_offset = align_up(header_bytes, 64);
+        let w13_scale_offset = align_up(w13_weight_offset + w13_w, 64);
+        let w2_weight_offset = align_up(w13_scale_offset + w13_s, 64);
+        let w2_scale_offset = align_up(w2_weight_offset + w2_w, 64);
+        let aligned_slab_bytes = align_up(w2_scale_offset + w2_s, SECTOR_ALIGN);
+
+        Self {
+            dtype: DType::FP8B128,
+            header_bytes,
+            w13_weight_offset,
+            w13_weight_bytes: w13_w,
+            w13_scale_offset,
+            w13_scale_bytes: w13_s,
+            w2_weight_offset,
+            w2_weight_bytes: w2_w,
+            w2_scale_offset,
+            w2_scale_bytes: w2_s,
+            aligned_slab_bytes,
+        }
+    }
+
     pub fn for_inkling2(cfg: &Inkling2Config, dtype: DType) -> Self {
         let d = cfg.hidden_size; // 2304
         let ff = cfg.intermediate_size; // 1152
@@ -879,5 +916,17 @@ mod tests {
         assert!(nvfp4.aligned_slab_bytes >= 4_478_976 && nvfp4.aligned_slab_bytes < 4_490_000);
         // MXFP8 payload ~8,211,456 B ([N, K/32] scales) -> aligned slab = 8,212,480 B (~7.832 MiB)
         assert!(mxfp8.aligned_slab_bytes >= 8_211_456 && mxfp8.aligned_slab_bytes < 8_225_000);
+    }
+
+    #[test]
+    fn test_qwen4_fp8_b128_slab_layout_4kb_aligned() {
+        let fp8 = ExpertSlabLayout::for_fp8_b128(2048, 512);
+        assert_eq!(fp8.dtype, DType::FP8B128);
+        assert_eq!(fp8.w13_weight_bytes, 1024 * 2048);
+        assert_eq!(fp8.w13_scale_bytes, 1024 * (2048 / 128) * 4);
+        assert_eq!(fp8.w2_weight_bytes, 2048 * 512);
+        assert_eq!(fp8.w2_scale_bytes, 2048 * (512 / 128) * 4);
+        assert_eq!(fp8.aligned_slab_bytes % SECTOR_ALIGN, 0);
+        assert_eq!(fp8.aligned_slab_bytes, 3_248_128);
     }
 }

@@ -10,6 +10,8 @@ pub enum DType {
     FP8E4M3,
     /// Native Inkling-2-Mini layers 20-23 experts: FP8 E4M3 with block-32 E8M0 scales (~8.25 bits/param).
     MXFP8,
+    /// Block-128x128 f32-scaled FP8 E4M3FN routed experts (e.g. Qwen4-35B-A3B-FP8, ~8.25 bits/param).
+    FP8B128,
     /// Native Inkling-2-Mini layers 0-19 experts: FP4 E2M1 with block-16 FP8 scales (~4.5 bits/param).
     NVFP4,
     /// EXL3 (QTIP trellis-coded 4bpw + 128-pt Hadamard scales) routed experts (e.g. GLM-5.3-Flash).
@@ -26,7 +28,7 @@ impl DType {
             DType::F32 => 32.0,
             DType::F16 | DType::BF16 => 16.0,
             DType::FP8E4M3 => 8.0,
-            DType::MXFP8 => 8.25,
+            DType::MXFP8 | DType::FP8B128 => 8.25,
             DType::NVFP4 => 4.5,
             DType::EXL3_4BPW => 4.02,
             DType::Q8_0 => 8.5,

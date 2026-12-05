@@ -462,13 +462,14 @@ __device__ __forceinline__ void moe_dot_nvfp4_multi(
 }
 
 __device__ __forceinline__ void moe_dot_mxfp8_multi(
+    uint32_t dtype_tag,
     float* acc, const float* __restrict__ x, const uint32_t* __restrict__ prow, uint32_t np,
     const uint8_t* __restrict__ w_row, const uint8_t* __restrict__ s_row, uint32_t k_cols, uint32_t x_stride,
     uint32_t lane
 ) {
     const uint4* wv = reinterpret_cast<const uint4*>(w_row);
     for (uint32_t b = lane; b < (k_cols >> 5); b += 32u) {
-        float bs = decode_ue8m0(s_row[b]);
+        float bs = fp8_block_scale(dtype_tag, s_row, b << 5);
         uint4 wa = wv[b * 2u], wb = wv[b * 2u + 1u];
         float4 d0 = decode_fp8x4(wa.x), d1 = decode_fp8x4(wa.y), d2 = decode_fp8x4(wa.z), d3 = decode_fp8x4(wa.w);
         float4 d4 = decode_fp8x4(wb.x), d5 = decode_fp8x4(wb.y), d6 = decode_fp8x4(wb.z), d7 = decode_fp8x4(wb.w);
@@ -517,8 +518,8 @@ extern "C" __global__ void smalltide_moe_w13_grouped(
             moe_dot_nvfp4_multi(ua, x, s_rows, np, w13 + (2u * r + 1u) * ws, s13 + (2u * r + 1u) * ss, hidden, hidden, lane);
         } else {
             size_t ws = hidden, ss = hidden >> 5;
-            moe_dot_mxfp8_multi(ga, x, s_rows, np, w13 + (2u * r) * ws, s13 + (2u * r) * ss, hidden, hidden, lane);
-            moe_dot_mxfp8_multi(ua, x, s_rows, np, w13 + (2u * r + 1u) * ws, s13 + (2u * r + 1u) * ss, hidden, hidden, lane);
+            moe_dot_mxfp8_multi(hdr->dtype_tag, ga, x, s_rows, np, w13 + (2u * r) * ws, s13 + (2u * r) * ss, hidden, hidden, lane);
+            moe_dot_mxfp8_multi(hdr->dtype_tag, ua, x, s_rows, np, w13 + (2u * r + 1u) * ws, s13 + (2u * r + 1u) * ss, hidden, hidden, lane);
         }
         float osc = (hdr->dtype_tag == 0u) ? hdr->w13_outer_scale : 1.0f;
         float osc_u = (hdr->dtype_tag == 0u) ? slab_w3_outer(hdr) : 1.0f;
@@ -562,7 +563,7 @@ extern "C" __global__ void smalltide_moe_w2_grouped(
             moe_dot_nvfp4_multi(acc, mid, s_pairs, np, w2 + static_cast<size_t>(h) * (inter >> 1),
                                 s2 + static_cast<size_t>(h) * (inter >> 4), inter, inter, lane);
         } else {
-            moe_dot_mxfp8_multi(acc, mid, s_pairs, np, w2 + static_cast<size_t>(h) * inter,
+            moe_dot_mxfp8_multi(hdr->dtype_tag, acc, mid, s_pairs, np, w2 + static_cast<size_t>(h) * inter,
                                 s2 + static_cast<size_t>(h) * (inter >> 5), inter, inter, lane);
         }
         float osc = (hdr->dtype_tag == 0u) ? hdr->w2_outer_scale : 1.0f;
@@ -612,7 +613,7 @@ __device__ __forceinline__ void mma_load_w4_f16x2(
         e2m1x4_to_f16x2_pair(w16, s, b0, b1);
     } else {
         uint32_t w32 = *reinterpret_cast<const uint32_t*>(w_row + kb);
-        float s = decode_ue8m0(s_row[kb >> 5]);
+        float s = fp8_block_scale(tag, s_row, kb);
         float4 f = decode_fp8x4(w32);
         b0 = pack_f16x2_rn(f.x * s, f.y * s);
         b1 = pack_f16x2_rn(f.z * s, f.w * s);
@@ -869,8 +870,8 @@ __device__ __forceinline__ void mma_dot_k_mg(
                     bool in = k + i * 64u < K;
                     wl4[i] = in ? *reinterpret_cast<const uint4*>(w_lo + bi) : zero4;
                     wh4[i] = in ? *reinterpret_cast<const uint4*>(w_hi + bi) : zero4;
-                    sl4[i] = in ? s_lo[bi >> 5] : 0u;
-                    sh4[i] = in ? s_hi[bi >> 5] : 0u;
+                    sl4[i] = in ? ((tag == 3u) ? reinterpret_cast<const uint32_t*>(s_lo)[bi >> 7] : static_cast<uint32_t>(s_lo[bi >> 5])) : 0u;
+                    sh4[i] = in ? ((tag == 3u) ? reinterpret_cast<const uint32_t*>(s_hi)[bi >> 7] : static_cast<uint32_t>(s_hi[bi >> 5])) : 0u;
                 }
             }
             uint4 wl = wl4[0], wh = wh4[0];
@@ -879,8 +880,8 @@ __device__ __forceinline__ void mma_dot_k_mg(
             for (uint32_t i = 1u; i < 4u; ++i) {
                 if (q == i) { wl = wl4[i]; wh = wh4[i]; sl_c = sl4[i]; sh_c = sh4[i]; }
             }
-            float sl = decode_ue8m0(sl_c);
-            float sh = decode_ue8m0(sh_c);
+            float sl = (tag == 3u) ? __uint_as_float(sl_c) : decode_ue8m0(sl_c);
+            float sh = (tag == 3u) ? __uint_as_float(sh_c) : decode_ue8m0(sh_c);
             uint32_t wlw[4] = {wl.x, wl.y, wl.z, wl.w};
             uint32_t whw[4] = {wh.x, wh.y, wh.z, wh.w};
             uint32_t bl[8], bh[8];
@@ -1150,8 +1151,8 @@ __device__ __forceinline__ void mma_dot_k_smem_m64(
             const uint4 wl = w_buf[(out_lo << 2) | (tid ^ (out_lo & 3u))];
             const uint4 wh = w_buf[(out_hi << 2) | (tid ^ (out_hi & 3u))];
             const uint32_t sb_idx = (t << 1) | (tid >> 1);
-            const float sl = decode_ue8m0(s_lo_row[sb_idx]);
-            const float sh = decode_ue8m0(s_hi_row[sb_idx]);
+            const float sl = (tag == 3u) ? reinterpret_cast<const float*>(s_lo_row)[t >> 1] : decode_ue8m0(s_lo_row[sb_idx]);
+            const float sh = (tag == 3u) ? reinterpret_cast<const float*>(s_hi_row)[t >> 1] : decode_ue8m0(s_hi_row[sb_idx]);
 
             uint32_t bl[4], bh[4];
             {

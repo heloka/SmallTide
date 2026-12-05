@@ -62,7 +62,7 @@ pub fn run_qwen4_pack(model_dir: &Path, force: bool) {
     match pack_qwen4_model(model_dir, force) {
         Ok(stats) => {
             println!(
-                "Packed Qwen4-35B-A3B in {:.2}s:\n  experts_nvfp4.stide: {} experts x {} B = {:.2} GiB\n  ple_ngram.bin:       {} rows = {:.2} GiB",
+                "Packed Qwen4-35B-A3B in {:.2}s:\n  experts .stide: {} experts x {} B = {:.2} GiB\n  ple_ngram.bin:  {} rows = {:.2} GiB",
                 stats.elapsed_secs,
                 stats.experts_packed,
                 stats.slab_bytes,

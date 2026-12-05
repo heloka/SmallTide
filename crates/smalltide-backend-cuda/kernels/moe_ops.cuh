@@ -10,9 +10,13 @@ struct ExpertSlabHeaderGpu {
     uint32_t w13_scale_offset;
     uint32_t w2_weight_offset;
     uint32_t w2_scale_offset;
-    uint32_t dtype_tag; // 0 = NVFP4, 1 = MXFP8
+    uint32_t dtype_tag; // 0 = NVFP4, 1 = MXFP8, 2 = EXL3, 3 = FP8_B128 ([128, 128] f32 scales)
     uint32_t _reserved[9]; // [0]: optional w3 (up_proj) outer_scale f32 bits (0 => w13_outer_scale); [1]: bit0 = plain SwiGLU (no softcap)
 };
+
+__device__ __forceinline__ float fp8_block_scale(uint32_t tag, const uint8_t* __restrict__ s_row, uint32_t k_elem) {
+    return (tag == 3u) ? reinterpret_cast<const float*>(s_row)[k_elem >> 7] : decode_ue8m0(s_row[k_elem >> 5]);
+}
 
 __device__ __forceinline__ float slab_w3_outer(const ExpertSlabHeaderGpu* hdr) {
     return (hdr->_reserved[0] != 0u) ? __uint_as_float(hdr->_reserved[0]) : hdr->w13_outer_scale;
@@ -71,6 +75,7 @@ __device__ __forceinline__ float dot_nvfp4_row_wave32(
 }
 
 __device__ __forceinline__ float dot_mxfp8_row_wave32(
+    uint32_t dtype_tag,
     const float4* __restrict__ x_vec,
     const uint8_t* __restrict__ w_fp8_row,
     const uint8_t* __restrict__ w_scales_row,
@@ -81,7 +86,7 @@ __device__ __forceinline__ float dot_mxfp8_row_wave32(
     const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8_row);
     float acc = 0.0f;
     for (uint32_t b = lane; b < n_blocks32; b += 32u) {
-        float blk_scale = decode_ue8m0(w_scales_row[b]);
+        float blk_scale = fp8_block_scale(dtype_tag, w_scales_row, b << 5);
         uint4 wa = w_vec[b * 2u + 0u];
         uint4 wb = w_vec[b * 2u + 1u];
         uint32_t base4 = b << 3;
@@ -143,8 +148,8 @@ extern "C" __global__ void smalltide_moe_w13_swiglu_indirect(
     } else {
         size_t w_row_stride = hidden_size;
         size_t s_row_stride = hidden_size >> 5;
-        gate_val = dot_mxfp8_row_wave32(x_vec, w13_w + static_cast<size_t>(gate_row) * w_row_stride, w13_s + static_cast<size_t>(gate_row) * s_row_stride, hidden_size, lane);
-        up_val   = dot_mxfp8_row_wave32(x_vec, w13_w + static_cast<size_t>(up_row) * w_row_stride,   w13_s + static_cast<size_t>(up_row) * s_row_stride,   hidden_size, lane);
+        gate_val = dot_mxfp8_row_wave32(hdr->dtype_tag, x_vec, w13_w + static_cast<size_t>(gate_row) * w_row_stride, w13_s + static_cast<size_t>(gate_row) * s_row_stride, hidden_size, lane);
+        up_val   = dot_mxfp8_row_wave32(hdr->dtype_tag, x_vec, w13_w + static_cast<size_t>(up_row) * w_row_stride,   w13_s + static_cast<size_t>(up_row) * s_row_stride,   hidden_size, lane);
     }
 
     if (lane == 0u) {
@@ -199,7 +204,7 @@ extern "C" __global__ void smalltide_moe_w2_accum_indirect(
         } else {
             size_t w_row_stride = intermediate_size;
             size_t s_row_stride = intermediate_size >> 5;
-            val = dot_mxfp8_row_wave32(m_vec, w2_w + static_cast<size_t>(row) * w_row_stride, w2_s + static_cast<size_t>(row) * s_row_stride, intermediate_size, lane);
+            val = dot_mxfp8_row_wave32(hdr->dtype_tag, m_vec, w2_w + static_cast<size_t>(row) * w_row_stride, w2_s + static_cast<size_t>(row) * s_row_stride, intermediate_size, lane);
         }
         total_out = fmaf(val, topk_weights[k] * renorm, total_out);
     }
@@ -251,7 +256,7 @@ __device__ __forceinline__ float moe_row_dot(
     } else {
         uint32_t n16 = k_cols >> 4;
         for (uint32_t c = lane; c < n16; c += 32u) {
-            float sc = decode_ue8m0(s_row[c >> 1]);
+            float sc = fp8_block_scale(dtype_tag, s_row, c << 4);
             acc = fmaf(mxfp8_chunk_dot(wv[c], xv + 4u * c), sc, acc);
         }
     }
@@ -398,7 +403,7 @@ __device__ __forceinline__ void moe3_row_dot2(
         uint32_t n16 = k_cols >> 4;
         for (uint32_t c = lane; c < n16; c += 32u) {
             uint4 a = va[c], b = vb[c];
-            float sa_ = decode_ue8m0(sa[c >> 1]), sb_ = decode_ue8m0(sb[c >> 1]);
+            float sa_ = fp8_block_scale(tag, sa, c << 4), sb_ = fp8_block_scale(tag, sb, c << 4);
             acc_a = fmaf(mxfp8_chunk_dot(a, xv + 4u * c), sa_, acc_a);
             acc_b = fmaf(mxfp8_chunk_dot(b, xv + 4u * c), sb_, acc_b);
         }
@@ -530,7 +535,7 @@ __device__ __forceinline__ void moe_row_dot_rows(
     } else {
         uint32_t n16 = k_cols >> 4;
         for (uint32_t c = lane; c < n16; c += 32u) {
-            float sc = decode_ue8m0(s_row[c >> 1]);
+            float sc = fp8_block_scale(dtype_tag, s_row, c << 4);
             uint4 w = wv[c];
             float4 a = decode_fp8x4(w.x), b = decode_fp8x4(w.y), cc = decode_fp8x4(w.z), d = decode_fp8x4(w.w);
             #pragma unroll

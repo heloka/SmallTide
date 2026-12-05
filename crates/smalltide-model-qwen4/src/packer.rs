@@ -12,7 +12,7 @@
 use crate::config::Qwen4Config;
 use crate::ple::{PleNgramMeta, PleRowFormat, PLE_HEADER_BYTES};
 use serde::Deserialize;
-use smalltide_core::{Result, SmallTideError};
+use smalltide_core::{DType, Result, SmallTideError};
 use smalltide_io::safetensors::{inspect_safetensors_header, SafetensorsHeader};
 use smalltide_io::stide_pack::{ExpertSlabHeader, ExpertSlabLayout, STIDE_MAGIC};
 use smalltide_io::win_direct_io::{align_up, SECTOR_ALIGN};
@@ -147,6 +147,31 @@ impl ShardedSafetensors {
             .collect())
     }
 
+    /// Reads any floating-point tensor (`F32`, `BF16`, or `F16`) as a flat `Vec<f32>`.
+    pub fn read_f32_vec(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (dtype, shape, buf) = self.read_tensor_bytes(name)?;
+        let vals = match dtype.as_str() {
+            "F32" => buf
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            "BF16" => buf
+                .chunks_exact(2)
+                .map(|c| smalltide_io::quant::bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+                .collect(),
+            "F16" => buf
+                .chunks_exact(2)
+                .map(|c| f16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+                .collect(),
+            other => {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "unsupported float tensor dtype '{other}' for '{name}'"
+                )));
+            }
+        };
+        Ok((shape, vals))
+    }
+
     /// Streams raw bytes of tensor `name` into `writer` using a reusable `chunk_buf`.
     pub fn stream_tensor_to<W: Write>(
         &mut self,
@@ -193,29 +218,68 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Packs both `experts_nvfp4.stide` and `ple_ngram.bin` inside `model_dir` (skips any file that
-/// already exists unless `force == true`).
+/// Auto-detects the routed MoE expert quantization format of a Qwen4 model directory:
+/// - `DType::FP8B128` for `[128, 128]` block-scaled FP8 checkpoints (`Qwen/Qwen4-35B-A3B-FP8`)
+/// - `DType::NVFP4` for NVFP4 checkpoints (`RadixArk/Qwen4-35B-A3B-NVFP4`)
+pub fn detect_qwen4_expert_dtype(model_dir: &Path) -> Result<DType> {
+    if let Ok(st) = ShardedSafetensors::open(model_dir) {
+        if st.has_tensor("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv") {
+            return Ok(DType::FP8B128);
+        }
+        if st.has_tensor("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2") {
+            return Ok(DType::NVFP4);
+        }
+    }
+    if model_dir.join("experts_fp8.stide").exists() {
+        return Ok(DType::FP8B128);
+    }
+    Ok(DType::NVFP4)
+}
+
+/// Returns the `.stide` filename corresponding to `expert_dtype`.
+pub fn qwen4_stide_filename(expert_dtype: DType) -> &'static str {
+    match expert_dtype {
+        DType::FP8B128 => "experts_fp8.stide",
+        _ => "experts_nvfp4.stide",
+    }
+}
+
+/// Returns the `ExpertSlabLayout` for a Qwen4 model with the given `expert_dtype`.
+pub fn qwen4_slab_layout(cfg: &Qwen4Config, expert_dtype: DType) -> ExpertSlabLayout {
+    match expert_dtype {
+        DType::FP8B128 => ExpertSlabLayout::for_fp8_b128(cfg.hidden_size, cfg.moe_intermediate_size),
+        _ => ExpertSlabLayout::for_nvfp4(cfg.hidden_size, cfg.moe_intermediate_size),
+    }
+}
+
+/// Packs routed experts (`experts_nvfp4.stide` or `experts_fp8.stide`) and optional `ple_ngram.bin`
+/// inside `model_dir` (skips any file that already exists unless `force == true`).
 pub fn pack_qwen4_model(model_dir: &Path, force: bool) -> Result<Qwen4PackStats> {
     let t0 = Instant::now();
     let cfg = Qwen4Config::from_model_dir(model_dir)?;
     let mut st = ShardedSafetensors::open(model_dir)?;
+    let expert_dtype = detect_qwen4_expert_dtype(model_dir)?;
 
-    let stide_path = model_dir.join("experts_nvfp4.stide");
+    let stide_path = model_dir.join(qwen4_stide_filename(expert_dtype));
     let ple_path = model_dir.join("ple_ngram.bin");
 
-    let layout = ExpertSlabLayout::for_nvfp4(cfg.hidden_size, cfg.moe_intermediate_size);
+    let layout = qwen4_slab_layout(&cfg, expert_dtype);
     let total_experts = cfg.total_experts();
 
-    // ---- 1. Pack NVFP4 Routed Experts -> experts_nvfp4.stide ----
+    // ---- 1. Pack Routed Experts -> experts_{nvfp4,fp8}.stide ----
     let stide_bytes = if force || !stide_path.exists() {
         eprintln!(
-            "[qwen4-pack] Packing {} NVFP4 experts ({} B/slab = {:.2} GiB) -> {}",
+            "[qwen4-pack] Packing {} {:?} experts ({} B/slab = {:.2} GiB) -> {}",
             total_experts,
+            expert_dtype,
             layout.aligned_slab_bytes,
             (total_experts as f64 * layout.aligned_slab_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             stide_path.display()
         );
-        pack_nvfp4_stide(&cfg, &mut st, &layout, &stide_path)?
+        match expert_dtype {
+            DType::FP8B128 => pack_fp8_b128_stide(&cfg, &mut st, &layout, &stide_path)?,
+            _ => pack_nvfp4_stide(&cfg, &mut st, &layout, &stide_path)?,
+        }
     } else {
         let len = std::fs::metadata(&stide_path)?.len();
         eprintln!(
@@ -383,6 +447,160 @@ fn pack_nvfp4_stide(
 
             slab[layout.w2_weight_offset..layout.w2_weight_offset + w2_w_bytes].copy_from_slice(&down_w);
             slab[layout.w2_scale_offset..layout.w2_scale_offset + w2_s_bytes].copy_from_slice(&down_s);
+
+            w.write_all(&slab)?;
+        }
+        if layer % 5 == 0 || layer + 1 == cfg.num_hidden_layers {
+            eprintln!(
+                "  [qwen4-pack] layer {:2}/{} packed ({:.2}s)",
+                layer + 1,
+                cfg.num_hidden_layers,
+                t_layer.elapsed().as_secs_f64()
+            );
+        }
+    }
+    w.flush()?;
+    Ok(cursor)
+}
+
+/// Packs `[128, 128]` f32 block-scaled FP8 E4M3FN routed experts (`Qwen/Qwen4-35B-A3B-FP8`) into
+/// `STIDE001` contiguous slabs (`dtype_tag = 3`), interleaving `gate_proj` (even rows) and
+/// `up_proj` (odd rows) and expanding each `[128, 128]` f32 scale block into per-row `[K/128]` f32s.
+fn pack_fp8_b128_stide(
+    cfg: &Qwen4Config,
+    st: &mut ShardedSafetensors,
+    layout: &ExpertSlabLayout,
+    out_path: &Path,
+) -> Result<u64> {
+    let total_experts = cfg.total_experts();
+    let toc_bytes = align_up(16 + total_experts * 16, SECTOR_ALIGN);
+    let mut toc = vec![0u8; toc_bytes];
+    toc[0..8].copy_from_slice(STIDE_MAGIC);
+    toc[8..12].copy_from_slice(&(total_experts as u32).to_le_bytes());
+    toc[12..16].copy_from_slice(&(cfg.num_experts as u32).to_le_bytes());
+
+    let mut cursor = toc_bytes as u64;
+    for i in 0..total_experts {
+        let off = 16 + i * 16;
+        toc[off..off + 8].copy_from_slice(&cursor.to_le_bytes());
+        toc[off + 8..off + 16].copy_from_slice(&(layout.aligned_slab_bytes as u64).to_le_bytes());
+        cursor += layout.aligned_slab_bytes as u64;
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(out_path)?;
+    let mut w = BufWriter::with_capacity(16 * 1024 * 1024, file);
+    w.write_all(&toc)?;
+
+    let h = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let w13_w_row = h;
+    let w13_k_blks = h / 128;
+    let w13_s_row = w13_k_blks * 4;
+    let w2_w_bytes = h * inter;
+    let w2_k_blks = inter / 128;
+    let w2_s_row = w2_k_blks * 4;
+    let inter_r_blks = inter / 128;
+    let h_r_blks = h / 128;
+
+    let mut slab = vec![0u8; layout.aligned_slab_bytes];
+    for layer in 0..cfg.num_hidden_layers {
+        let t_layer = Instant::now();
+        for exp in 0..cfg.num_experts {
+            slab.fill(0);
+            let pfx = format!("model.language_model.layers.{layer}.mlp.experts.{exp}");
+
+            let (_dt, _sh, gate_w) = st.read_tensor_bytes(&format!("{pfx}.gate_proj.weight"))?;
+            let (_gsh, gate_s) = st.read_f32_vec(&format!("{pfx}.gate_proj.weight_scale_inv"))?;
+
+            let (_dt, _sh, up_w) = st.read_tensor_bytes(&format!("{pfx}.up_proj.weight"))?;
+            let (_ush, up_s) = st.read_f32_vec(&format!("{pfx}.up_proj.weight_scale_inv"))?;
+
+            let (_dt, _sh, down_w) = st.read_tensor_bytes(&format!("{pfx}.down_proj.weight"))?;
+            let (_dsh, down_s) = st.read_f32_vec(&format!("{pfx}.down_proj.weight_scale_inv"))?;
+
+            if gate_w.len() != inter * w13_w_row
+                || up_w.len() != inter * w13_w_row
+                || down_w.len() != w2_w_bytes
+                || gate_s.len() != inter_r_blks * w13_k_blks
+                || up_s.len() != inter_r_blks * w13_k_blks
+                || down_s.len() != h_r_blks * w2_k_blks
+            {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "unexpected FP8_B128 expert tensor sizes at layer {layer} exp {exp}: \
+                     gate_w={} up_w={} down_w={} gate_s={} up_s={} down_s={}",
+                    gate_w.len(),
+                    up_w.len(),
+                    down_w.len(),
+                    gate_s.len(),
+                    up_s.len(),
+                    down_s.len(),
+                )));
+            }
+
+            let mut reserved = [0u32; 9];
+            reserved[1] = 1u32; // bit 0 = plain SwiGLU (no SiTU softcap)
+
+            let hdr = ExpertSlabHeader {
+                w13_outer_scale: 1.0,
+                w2_outer_scale: 1.0,
+                w13_weight_offset: layout.w13_weight_offset as u32,
+                w13_scale_offset: layout.w13_scale_offset as u32,
+                w2_weight_offset: layout.w2_weight_offset as u32,
+                w2_scale_offset: layout.w2_scale_offset as u32,
+                dtype_tag: 3, // FP8_B128 ([128, 128] f32 block-scaled FP8 E4M3FN)
+                _reserved: reserved,
+            };
+            let hdr_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    (&hdr as *const ExpertSlabHeader) as *const u8,
+                    std::mem::size_of::<ExpertSlabHeader>(),
+                )
+            };
+            slab[..64].copy_from_slice(hdr_bytes);
+
+            // Interleave gate_proj (even rows 2*r) and up_proj (odd rows 2*r + 1).
+            {
+                let w13_w_dst = &mut slab[layout.w13_weight_offset..layout.w13_weight_offset + layout.w13_weight_bytes];
+                for r in 0..inter {
+                    let gw_src = &gate_w[r * w13_w_row..(r + 1) * w13_w_row];
+                    let uw_src = &up_w[r * w13_w_row..(r + 1) * w13_w_row];
+                    w13_w_dst[(2 * r) * w13_w_row..(2 * r + 1) * w13_w_row].copy_from_slice(gw_src);
+                    w13_w_dst[(2 * r + 1) * w13_w_row..(2 * r + 2) * w13_w_row].copy_from_slice(uw_src);
+                }
+            }
+            {
+                let w13_s_dst = &mut slab[layout.w13_scale_offset..layout.w13_scale_offset + layout.w13_scale_bytes];
+                for r in 0..inter {
+                    let rb = r / 128;
+                    let gs = &gate_s[rb * w13_k_blks..(rb + 1) * w13_k_blks];
+                    let us = &up_s[rb * w13_k_blks..(rb + 1) * w13_k_blks];
+                    let gs_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(gs.as_ptr() as *const u8, w13_s_row)
+                    };
+                    let us_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(us.as_ptr() as *const u8, w13_s_row)
+                    };
+                    w13_s_dst[(2 * r) * w13_s_row..(2 * r + 1) * w13_s_row].copy_from_slice(gs_bytes);
+                    w13_s_dst[(2 * r + 1) * w13_s_row..(2 * r + 2) * w13_s_row].copy_from_slice(us_bytes);
+                }
+            }
+
+            slab[layout.w2_weight_offset..layout.w2_weight_offset + w2_w_bytes].copy_from_slice(&down_w);
+            {
+                let w2_s_dst = &mut slab[layout.w2_scale_offset..layout.w2_scale_offset + layout.w2_scale_bytes];
+                for row in 0..h {
+                    let rb = row / 128;
+                    let ds = &down_s[rb * w2_k_blks..(rb + 1) * w2_k_blks];
+                    let ds_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ds.as_ptr() as *const u8, w2_s_row)
+                    };
+                    w2_s_dst[row * w2_s_row..(row + 1) * w2_s_row].copy_from_slice(ds_bytes);
+                }
+            }
 
             w.write_all(&slab)?;
         }

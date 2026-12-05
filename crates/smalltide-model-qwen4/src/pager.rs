@@ -164,6 +164,7 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     db: Option<Qwen4ExpertDatabase>,
     stide_path: PathBuf,
     layout: ExpertSlabLayout,
+    pub expert_dtype: DType,
     pub cfg_rescue_ring_slots: usize,
     cfg_ram_budget_mb: usize,
     pub num_layers: usize,
@@ -234,11 +235,12 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         backend: Arc<B>,
         cfg: &Qwen4Config,
         stide_path: &Path,
+        expert_dtype: DType,
         pager_cfg: &Qwen4TidePagerConfig,
         copy_stream: Stream,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let layout = ExpertSlabLayout::for_nvfp4(cfg.hidden_size, cfg.moe_intermediate_size);
+        let layout = crate::packer::qwen4_slab_layout(cfg, expert_dtype);
         let num_layers = cfg.num_hidden_layers;
         let num_experts = cfg.num_experts;
         let total_experts = num_layers * num_experts;
@@ -593,7 +595,12 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let db = if all_resident {
             None
         } else {
-            Some(Qwen4ExpertDatabase::open(cfg, stide_path)?)
+            Some(Qwen4ExpertDatabase::open_with_layout(
+                layout,
+                num_layers,
+                num_experts,
+                stide_path,
+            )?)
         };
 
         let route_ready_event = backend.create_event()?;
@@ -605,6 +612,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             db,
             stide_path: stide_path.to_path_buf(),
             layout,
+            expert_dtype,
             cfg_rescue_ring_slots: pager_cfg.rescue_ring_slots.max(16),
             cfg_ram_budget_mb: pager_cfg.ram_budget_mb,
             num_layers,
@@ -1322,7 +1330,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let item_pairs = self
             .backend
-            .moe_grouped_item_pairs(DType::NVFP4)
+            .moe_grouped_item_pairs(self.expert_dtype)
             .unwrap_or(64);
         let pairs_off = 16384usize;
 
