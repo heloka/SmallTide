@@ -1153,7 +1153,15 @@ fn default_qwen4_temperature() -> f32 {
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.7)
+        .unwrap_or(0.6)
+}
+
+fn default_qwen4_thinking_temperature() -> f32 {
+    std::env::var("SMALLTIDE_THINKING_TEMPERATURE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.9)
 }
 
 #[derive(Debug)]
@@ -1191,6 +1199,8 @@ struct ChatJob {
     max_tokens: usize,
     max_tokens_from_client: bool,
     temperature: f32,
+    thinking_temperature: f32,
+    started_in_think: bool,
     top_p: f32,
     top_k: usize,
     repetition_penalty: f32,
@@ -1213,6 +1223,7 @@ enum LanePhase {
         pf_ms: f64,
         t_dec: Instant,
         recent_tokens: Vec<u32>,
+        in_think: bool,
     },
 }
 
@@ -1495,6 +1506,8 @@ fn handle_http_client(
             max_tokens: max_tokens.max(1),
             max_tokens_from_client,
             temperature,
+            thinking_temperature: temperature,
+            started_in_think: false,
             top_p,
             top_k,
             repetition_penalty,
@@ -1687,11 +1700,17 @@ fn handle_http_client(
         .filter(|&v| v > 0);
     let max_tokens = client_max_tokens.unwrap_or_else(default_qwen4_max_tokens);
     let max_tokens_from_client = client_max_tokens.is_some();
-    let temperature = json
+    let client_temp = json
         .get("temperature")
         .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or_else(default_qwen4_temperature);
+        .map(|v| v as f32);
+    let client_think_temp = json
+        .get("thinking_temperature")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    let temperature = client_temp.unwrap_or_else(default_qwen4_temperature);
+    let thinking_temperature = client_think_temp
+        .unwrap_or_else(|| client_temp.unwrap_or_else(default_qwen4_thinking_temperature));
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let top_k = json.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let repetition_penalty = json
@@ -1785,7 +1804,7 @@ fn handle_http_client(
         let _ = f.flush();
     }
     eprintln!(
-        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} top_p={top_p:.2} top_k={top_k} stop={}",
+        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} think_temp={thinking_temperature:.2} top_p={top_p:.2} top_k={top_k} stop={}",
         prompt_ids.len(),
         max_tokens.max(1),
         if max_tokens_from_client { "client" } else { "default" },
@@ -1832,6 +1851,8 @@ fn handle_http_client(
         max_tokens: max_tokens.max(1),
         max_tokens_from_client,
         temperature,
+        thinking_temperature,
+        started_in_think: enc.started_in_think,
         top_p,
         top_k,
         repetition_penalty,
@@ -3185,9 +3206,14 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                                 lm.store_checkpoint(cp, max_checkpoints);
                             }
                         }
+                        let first_temp = if job.started_in_think {
+                            job.thinking_temperature
+                        } else {
+                            job.temperature
+                        };
                         let first_tok = sample_from_logits_penalized(
                             logits,
-                            job.temperature,
+                            first_temp,
                             job.top_p,
                             job.top_k,
                             job.repetition_penalty,
@@ -3211,6 +3237,12 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             );
                             return None;
                         }
+                        let mut in_think = job.started_in_think;
+                        if first_tok == crate::qwen4_chat::QWEN4_THINK_START {
+                            in_think = true;
+                        } else if first_tok == crate::qwen4_chat::QWEN4_THINK_END {
+                            in_think = false;
+                        }
                         Some(LanePhase::Decode {
                             cur: first_tok,
                             generated: 1,
@@ -3218,6 +3250,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             pf_ms,
                             t_dec: Instant::now(),
                             recent_tokens: vec![first_tok],
+                            in_think,
                         })
                     };
 
@@ -3323,6 +3356,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 pf_ms,
                 t_dec,
                 mut recent_tokens,
+                mut in_think,
             } = act.phase
             else {
                 return Some(act);
@@ -3346,6 +3380,11 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     break;
                 }
                 cur = tid;
+                if tid == crate::qwen4_chat::QWEN4_THINK_START {
+                    in_think = true;
+                } else if tid == crate::qwen4_chat::QWEN4_THINK_END {
+                    in_think = false;
+                }
                 if engine.is_stop_token(tid) {
                     finished = true;
                     finish_reason = "stop";
@@ -3436,6 +3475,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     pf_ms,
                     t_dec,
                     recent_tokens,
+                    in_think,
                 };
                 Some(act)
             }
@@ -3447,27 +3487,33 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 let step_res = if let LanePhase::Decode {
                     cur,
                     ref recent_tokens,
+                    in_think,
                     ..
                 } = act.phase
                 {
+                    let step_temp = if in_think {
+                        act.job.thinking_temperature
+                    } else {
+                        act.job.temperature
+                    };
                     let has_rep = (act.job.repetition_penalty - 1.0).abs() > 1e-4;
                     if use_dflash && !has_rep {
                         engine.speculative_step_sampled_lane(
                             lane,
                             cur,
-                            act.job.temperature,
+                            step_temp,
                             act.job.top_p,
                             act.job.top_k,
                             &mut act.job.rng,
                         )
-                    } else if act.job.temperature <= 1e-4 && !has_rep {
+                    } else if step_temp <= 1e-4 && !has_rep {
                         engine.decode_step_greedy_lane(lane, cur).map(|t| vec![t])
                     } else {
                         let recent = recent_tokens.clone();
                         engine.decode_step_lane(lane, cur).map(|lg| {
                             vec![sample_from_logits_penalized(
                                 lg,
-                                act.job.temperature,
+                                step_temp,
                                 act.job.top_p,
                                 act.job.top_k,
                                 act.job.repetition_penalty,
@@ -3516,15 +3562,21 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         let LanePhase::Decode {
                             cur,
                             ref recent_tokens,
+                            in_think,
                             ..
                         } = act.phase
                         else {
                             unreachable!()
                         };
+                        let step_temp = if in_think {
+                            act.job.thinking_temperature
+                        } else {
+                            act.job.temperature
+                        };
                         BatchDecodeReq {
                             lane: *lane,
                             token: cur,
-                            temperature: act.job.temperature,
+                            temperature: step_temp,
                             top_p: act.job.top_p,
                             top_k: act.job.top_k,
                             repetition_penalty: act.job.repetition_penalty,
