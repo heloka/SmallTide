@@ -497,7 +497,8 @@ pub fn plan_qwen4_profile(
         }
     } else if usable_gib >= 13.8 {
         // 16 GB headless: ~14.0 GiB real VRAM with elastic 32K->256K QSA KV + 10400 MB expert pool (~60% VRAM!).
-        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 6) * 1024;
+        // Allow up to 8 GB Tier-1 Pinned RAM on 24-32 GB+ hosts so 100% of remaining experts stay off NVMe.
+        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 8) * 1024;
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
             tier_label: "16 GB headless (TideLM 3-tier paging, elastic 32K->256K KV)",
@@ -522,9 +523,10 @@ pub fn plan_qwen4_profile(
         }
     } else {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
+        // Allow up to 10 GB Tier-1 Pinned RAM on 24-32 GB+ hosts so 100% of remaining experts stay off NVMe.
         let est_pool_mb = ((usable_gib - 3.9).max(7.5) * 1024.0) as usize;
         let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 9_400);
-        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 3, 6) * 1024;
+        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 3, 10) * 1024;
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
             tier_label: "16 GB monitor-attached (display VRAM headroom, elastic 32K->256K KV)",
@@ -906,7 +908,7 @@ mod tests {
         assert_eq!(p16h.max_seq, 262_144);
         assert_eq!(p16h.kv_initial_tokens, 32_768);
         assert_eq!(p16h.expert_vram_mb, 10_400);
-        assert_eq!(p16h.expert_ram_mb, 6_144);
+        assert_eq!(p16h.expert_ram_mb, 8_192);
         assert_eq!(p16h.dense_prec, "fp8");
 
         let p16m = plan_qwen4_profile(
