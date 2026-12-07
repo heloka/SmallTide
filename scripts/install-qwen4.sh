@@ -55,7 +55,13 @@ detect_vendor() {
 }
 
 VENDOR="$(detect_vendor)"
-echo "[install-qwen4] Detected GPU backend: $VENDOR"
+ARCH_TAG="$(uname -m)"
+IS_DGX_SPARK=0
+if [[ "$VENDOR" == "cuda" ]] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qiE 'GB10|DGX Spark'; then
+    IS_DGX_SPARK=1
+fi
+echo "[install-qwen4] Detected GPU backend: $VENDOR ($ARCH_TAG)"
+[[ "$IS_DGX_SPARK" -eq 1 ]] && echo "[install-qwen4] Detected NVIDIA GB10 (DGX Spark, sm_121 — 128 GB unified memory)"
 echo "[install-qwen4] Install directory   : $DIR"
 
 if [[ ! -x "$DIR/smalltide-cli" || ! -x "$DIR/smalltide.sh" || "$FORCE" -eq 1 ]]; then
@@ -63,11 +69,15 @@ if [[ ! -x "$DIR/smalltide-cli" || ! -x "$DIR/smalltide.sh" || "$FORCE" -eq 1 ]]
     RELEASE_JSON="$(curl -fsSL -H 'User-Agent: SmallTide-Installer' "https://api.github.com/repos/$REPO/releases/latest" || true)"
     ASSET_URL=""
     if [[ -n "$RELEASE_JSON" ]]; then
+        case "$ARCH_TAG" in
+            aarch64|arm64) ARCH_RE='(aarch64|arm64)' ;;
+            *)             ARCH_RE='(x86_64|x64|amd64)' ;;
+        esac
         if [[ "$VENDOR" == "cuda" ]]; then
-            ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE 'https://[^"]+linux[^"]*cuda[^"]*\.tar\.gz' | head -n1 || true)"
+            ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE "https://[^\"]+linux[^\"]*${ARCH_RE}[^\"]*cuda[^\"]*\.tar\.gz" | head -n1 || true)"
         else
-            ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE 'https://[^"]+linux[^"]*(gfx1201|hip|rocm)[^"]*\.tar\.gz' | head -n1 || true)"
-            [[ -n "$ASSET_URL" ]] || ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE 'https://[^"]+linux[^"]*\.tar\.gz' | grep -vi cuda | head -n1 || true)"
+            ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE "https://[^\"]+linux[^\"]*${ARCH_RE}[^\"]*(gfx1201|hip|rocm)[^\"]*\.tar\.gz" | head -n1 || true)"
+            [[ -n "$ASSET_URL" ]] || ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | grep -oE "https://[^\"]+linux[^\"]*${ARCH_RE}[^\"]*\.tar\.gz" | grep -vi cuda | head -n1 || true)"
         fi
     fi
 
@@ -86,13 +96,18 @@ if [[ ! -x "$DIR/smalltide-cli" || ! -x "$DIR/smalltide.sh" || "$FORCE" -eq 1 ]]
         fi
         chmod +x "$DIR/smalltide.sh" "$DIR/smalltide-cli" 2>/dev/null || true
     else
-        echo "[install-qwen4] No pre-built Linux $VENDOR tarball in latest release; falling back to source clone..."
+        echo "[install-qwen4] No pre-built Linux $ARCH_TAG $VENDOR tarball in latest release; falling back to source clone..."
         if [[ ! -d "$DIR/.git" ]]; then
             command -v git >/dev/null 2>&1 || die "git is required for source fallback"
             git clone "https://github.com/$REPO.git" "$DIR"
         fi
         chmod +x "$DIR/smalltide.sh"
-        "$DIR/smalltide.sh" build
+        if [[ "$IS_DGX_SPARK" -eq 1 && -z "${SMALLTIDE_CUDA_ARCH:-}" ]]; then
+            echo "[install-qwen4] Building specifically for DGX Spark (SMALLTIDE_CUDA_ARCH=sm_121)..."
+            SMALLTIDE_CUDA_ARCH=sm_121 "$DIR/smalltide.sh" build
+        else
+            "$DIR/smalltide.sh" build
+        fi
     fi
 else
     echo "[install-qwen4] Existing SmallTide installation found in $DIR (pass --force to update)"

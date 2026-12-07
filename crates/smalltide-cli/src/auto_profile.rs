@@ -125,6 +125,15 @@ pub fn query_system_ram() -> (u64, u64) {
     }
 }
 
+/// Detects NVIDIA GB10 / DGX Spark unified-memory systems (`sm_121`, 128 GB LPDDR5X).
+pub fn is_dgx_spark(hw: &HardwareSpec) -> bool {
+    if hw.backend != BackendKind::Cuda {
+        return false;
+    }
+    let name = hw.gpu_name.to_ascii_lowercase();
+    name.contains("gb10") || name.contains("dgx spark")
+}
+
 /// Probes the active GPU and host memory to build a `HardwareSpec`.
 pub fn probe_hardware() -> smalltide_core::Result<HardwareSpec> {
     let gpu = GpuBackend::new_auto()?;
@@ -134,20 +143,29 @@ pub fn probe_hardware() -> smalltide_core::Result<HardwareSpec> {
     };
     let info = gpu.device_info()?;
     let total_vram_bytes = info.total_vram_bytes as u64;
-    let usable_vram_bytes = gpu
+    let raw_usable_vram = gpu
         .resident_vram_info()
         .map(|(used, cap)| cap.saturating_sub(used))
         .unwrap_or(info.free_vram_bytes as u64)
         .min(total_vram_bytes);
     let (total_ram_bytes, avail_ram_bytes) = query_system_ram();
-    Ok(HardwareSpec {
+    let mut hw = HardwareSpec {
         backend,
         gpu_name: info.device_name,
         total_vram_bytes,
-        usable_vram_bytes,
+        usable_vram_bytes: raw_usable_vram,
         total_ram_bytes,
         avail_ram_bytes,
-    })
+    };
+    // On unified-memory GB10 (DGX Spark), `cuMemGetInfo` free excludes reclaimable Linux page
+    // cache (`buff/cache`), which can temporarily under-report free memory after model downloads.
+    // Reclaimable `MemAvailable` minus a 6 GiB OS reserve reflects true usable unified memory.
+    if is_dgx_spark(&hw) {
+        let reserve = 6u64 * 1024 * 1024 * 1024;
+        let unified_avail = avail_ram_bytes.saturating_sub(reserve).min(total_vram_bytes);
+        hw.usable_vram_bytes = hw.usable_vram_bytes.max(unified_avail);
+    }
+    Ok(hw)
 }
 
 fn safe_ram_gb(avail_ram_gib: f64, reserve_gib: f64, min_gb: usize, max_gb: usize) -> usize {
@@ -166,7 +184,31 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
     let is_cuda = hw.backend == BackendKind::Cuda;
     let loop_detect = stock || !model_dir.to_ascii_lowercase().contains("noloop");
 
-    if usable_gib >= 40.0 {
+    if is_dgx_spark(hw) {
+        let max_ctx = 524_288;
+        InklingProfile {
+            tier_label: "NVIDIA GB10 / DGX Spark (128 GB unified memory, 100% resident, BF16 dense, upfront 512K FP8 KV)",
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx,
+            kv_initial_tokens: max_ctx,
+            kv_fmt: "fp8",
+            dense_fmt: "bf16",
+            lanes: 8,
+            ram_gb: 2,
+            prefill_chunk: 6144,
+            attn_vtiles: "all",
+            attn_vtiles_max: Some(max_ctx),
+            prefix_snapshots: 4,
+            prefix_tokens: 262_144,
+            rescue_threshold: "0.10",
+            rescue_threshold_core: "0.10",
+            rescue_auto_min: "0.10",
+            rescue_budgets: (25, 24, 30),
+            swap_hysteresis: None,
+        }
+    } else if usable_gib >= 40.0 {
         let max_ctx = if usable_gib >= 64.0 { 524_288 } else { 262_144 };
         let lanes = if usable_gib >= 64.0 { 8 } else { 4 };
         InklingProfile {
@@ -422,7 +464,29 @@ pub fn plan_qwen4_profile(
     let is_cuda = hw.backend == BackendKind::Cuda;
     let drafter = if skip_dflash2 { "mtp" } else { "auto" };
 
-    if usable_gib >= 40.0 {
+    if is_dgx_spark(hw) {
+        Qwen4Profile {
+            tier_label: "NVIDIA GB10 / DGX Spark (128 GB unified memory, 100% resident, 1M ctx, 8 lanes)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 1_048_576,
+            kv_initial_tokens: 0,
+            max_tokens: 131_072,
+            lanes: 8,
+            prefill_chunk: 2048,
+            moe_native: true,
+            vision_max_tokens: 1536,
+            prefix_cache_mib: 4096,
+            prefix_cache_convs: 8,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb: 0,
+            expert_ram_mb: 0,
+            ple_ram_mb: 1024,
+        }
+    } else if usable_gib >= 40.0 {
         let max_seq = if usable_gib >= 56.0 { 1_048_576 } else { 524_288 };
         let lanes = if usable_gib >= 56.0 { 4 } else { 2 };
         let pc_mib = if avail_ram_gib >= 16.0 { 4096 } else { 2048 };
@@ -519,7 +583,7 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb: 10_400,
             expert_ram_mb,
-            ple_ram_mb: 64,
+            ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
         }
     } else {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
@@ -547,7 +611,7 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb,
             expert_ram_mb,
-            ple_ram_mb: 64,
+            ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
         }
     }
 }
@@ -931,5 +995,58 @@ mod tests {
         assert!(p16m.expert_vram_mb <= 9_400 && p16m.expert_vram_mb >= 7_600);
         assert_eq!(p16m.expert_ram_mb, 5_120);
         assert_eq!(p16m.drafter, "mtp");
+
+        // 16 GB RDNA 4 + 32 GB DDR4 RAM (headless): full 8 GB RAM tier + 512 MiB PLE LRU
+        let p_rdna4_32g = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Hip,
+                gpu_name: "AMD Radeon RX 9070 XT".into(),
+                total_vram_bytes: gb(16.0),
+                usable_vram_bytes: gb(14.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(24.0),
+            },
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert_eq!(p_rdna4_32g.backend, BackendKind::Hip);
+        assert_eq!(p_rdna4_32g.expert_vram_mb, 10_400);
+        assert_eq!(p_rdna4_32g.expert_ram_mb, 8_192);
+        assert_eq!(p_rdna4_32g.ple_ram_mb, 512);
+
+        // NVIDIA GB10 / DGX Spark (128 GB unified memory, even if cuMemGetInfo free is low due to page cache)
+        let spark_hw = HardwareSpec {
+            backend: BackendKind::Cuda,
+            gpu_name: "NVIDIA GB10".into(),
+            total_vram_bytes: gb(121.7),
+            usable_vram_bytes: gb(48.0),
+            total_ram_bytes: gb(121.7),
+            avail_ram_bytes: gb(112.0),
+        };
+        assert!(is_dgx_spark(&spark_hw));
+        let ps_qwen = plan_qwen4_profile(
+            &spark_hw,
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert!(ps_qwen.tier_label.contains("DGX Spark"));
+        assert_eq!(ps_qwen.max_seq, 1_048_576);
+        assert_eq!(ps_qwen.lanes, 8);
+        assert_eq!(ps_qwen.expert_vram_mb, 0);
+        assert_eq!(ps_qwen.expert_ram_mb, 0);
+        assert!(ps_qwen.moe_native);
+
+        let ps_ink = plan_inkling_profile(
+            &spark_hw,
+            "models/Inkling-2-Mini-Unbound-noloop".to_string(),
+            false,
+        );
+        assert!(ps_ink.tier_label.contains("DGX Spark"));
+        assert_eq!(ps_ink.max_ctx, 524_288);
+        assert_eq!(ps_ink.kv_initial_tokens, 524_288);
+        assert_eq!(ps_ink.lanes, 8);
+        assert_eq!(ps_ink.ram_gb, 2);
     }
 }
