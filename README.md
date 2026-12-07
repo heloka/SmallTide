@@ -77,7 +77,7 @@ Inspect or regenerate your `.env` anytime without re-downloading weights (add `-
 .\smalltide.cmd auto-profile --force             # overwrite .env after changing display setup or upgrading hardware
 ```
 
-**Manual profile templates:** all `.env.<engine>.<profile>.example` templates (`<engine>` = `inkling2` or `qwen4`; `<profile>` = `cuda-16gb-monitor`, `cuda-16gb-headless`, `cuda-24gb`, `rtx-5090`, `rtx-pro-6000`, `monitor`, `headless`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. The engine is chosen via `SMALLTIDE_ENGINE` in `.env` (`inkling2` by default, `qwen4`, or `auto`), so `serve` and `run` work identically across engines. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
+**Manual profile templates:** all `.env.<engine>.<profile>.example` templates (`<engine>` = `inkling2` or `qwen4`; `<profile>` = `cuda-16gb-monitor`, `cuda-16gb-headless`, `cuda-24gb`, `rtx-5090`, `rtx-pro-6000`, `dgx-spark`, `monitor`, `headless`) remain available if you want to customize settings by hand and run `.\smalltide.cmd serve <path-to-env>`. The engine is chosen via `SMALLTIDE_ENGINE` in `.env` (`inkling2` by default, `qwen4`, or `auto`), so `serve` and `run` work identically across engines. For 16 GB cards, plugging your monitor into the motherboard / CPU iGPU frees 2–5 GB of VRAM for extra resident experts — see [Monitor on the card or on the motherboard](#monitor-on-the-card-or-on-the-motherboard).
 
 **One-shot CLI test:**
 
@@ -126,15 +126,17 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `qwen4` | **RTX PRO 6000** (96 GB, CUDA, 1M ctx) | **181.7** | **337.3** | **645.0** | **248.7** | **259.6** | **471.8** | **449.4** |
 | `qwen4` | **RTX 5070 Ti** (16 GB, CUDA, 256K ctx, headless) | **108.8** | **136.4** | **267.8** | **154.7** | **86.0** | **155.8** | **181.6** |
+| `qwen4` | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, 1M ctx) | **57.2** | **113.6** | **207.8** | **114.8** | — | — | — |
 | `qwen4` | **RX 9070 XT** (16 GB, HIP, 256K ctx, 16 GB RAM, monitor) | **61.5** | **91.0** | **216.3** | — | **54.1** | **147.6** | **156.3** |
 | `inkling2` | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **176.1** | **302.8** | **266.1** | **136.6** | **290.5** | **266.6** |
 | `inkling2` | **RTX 3090** (24 GB, CUDA, Linux) *community* | **98.6** | **136.8** | — | — | — | — | — |
+| `inkling2` | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, BF16 dense) *community* | **45.8** | **59.7** | **91.5** | **72.4** | **45.9** | **78.5** | **79.0** |
 | `inkling2` | **RX 9070 XT** (16 GB, HIP, headless) | **87.0** | **91.0** | **109.1** | **115.2** | 68.8 / **95.0**† | **114.4** | **126.2** |
 | `inkling2` | **RX 9060 XT** (16 GB, HIP, monitor) *community* | **48.4** | **50.3** | **50.9** | — | **39.5** | **63.9** | **70.9** |
 
 - **Prefill & TTFT:** `qwen4` reaches **10,500–11,800 tok/s** HTTP TTFT on RTX PRO 6000 (`49–130 ms` short, `0.79 s` 8K `random`, `12,969 tok/s` warm CLI), **`203–248 ms` short / `4.47–4.76 s` 8K (`~1.8K tok/s`)** on RTX 5070 Ti 16 GB (`14.05 GiB` VRAM, 32 GB RAM, `1.2–5.6%` skipped weight), and **`215–631 ms` short / `6.78–7.66 s` 8K (`~1.2K tok/s`)** on RX 9070 XT 16 GB (Windows 10, 16 GB RAM, monitor on GPU). `inkling2` reaches `74–199 ms` / `0.93 s` (8K) on RTX PRO 6000 and **~1,900 tok/s** (`~1,450+` at 58K) on RX 9070 XT.
 - **Drafters & concurrency:** `qwen4` built-in MTP (`SMALLTIDE_DRAFTER=mtp`, 0 extra download) runs `188–295 tok/s` and batched `c=4` reaches **351.4 tok/s** aggregate at 1M context on RTX PRO 6000. On `inkling2`, †DSpark (`SMALLTIDE_DRAFTER=dspark`) wins on synthetic 8K `random` (`95.0 tok/s` on RX 9070 XT); RTX PRO 6000 multi-lane throughput scales from **160.8 tok/s** (`c=1`) to **527.7 tok/s** (`c=16`).
-- **16 GB adaptive fidelity & community credits:** 16 GB GPUs (NVIDIA RTX 50/40 16 GB & AMD RX 9070 XT / 9060 XT) use TideLM adaptive residency (`qwen4`: Elastic 32K→256K KV — **`92.3%` Top-1 / `99.6%` Top-5 / `0.046` KL / `+0.002` PPL** vs official `36.9 GiB` **FP8 + BF16 dense** reference at `15.0–15.5 GiB` headless [`169–171 tok/s`], identical to `23.2 GiB` 100%-resident NVFP4 with zero paging loss down to `10.2 GiB` / 12 GB via Tier-1 Pinned RAM — see [Qwen4 Quality & VRAM Scaling Study](docs/qwen4-vram-quality-scaling.md) and [Qwen4 Reasoning Benchmarks](docs/qwen4-benchmarks.md); `inkling2`: elastic 32K→192K/128K, **95.9%** verify / **96.2%** single-step top-1 agreement with the exact model). RTX 3090 *community* run courtesy of [@limegreenpeper1](https://x.com/limegreenpeper1) (median of 2 runs, CUDA 13.2, 100% resident); RX 9060 XT *community* run measured on Windows 11 with monitor on GPU (`97.3–98.3%` VRAM hit rate, `0.62–2.47%` skipped weight).
+- **16 GB adaptive fidelity & community credits:** 16 GB GPUs (NVIDIA RTX 50/40 16 GB & AMD RX 9070 XT / 9060 XT) use TideLM adaptive residency (`qwen4`: Elastic 32K→256K KV — **`92.3%` Top-1 / `99.6%` Top-5 / `0.046` KL / `+0.002` PPL** vs official `36.9 GiB` **FP8 + BF16 dense** reference at `15.0–15.5 GiB` headless [`169–171 tok/s`], identical to `23.2 GiB` 100%-resident NVFP4 with zero paging loss down to `10.2 GiB` / 12 GB via Tier-1 Pinned RAM — see [Qwen4 Quality & VRAM Scaling Study](docs/qwen4-vram-quality-scaling.md) and [Qwen4 Reasoning Benchmarks](docs/qwen4-benchmarks.md); `inkling2`: elastic 32K→192K/128K, **95.9%** verify / **96.2%** single-step top-1 agreement with the exact model). RTX 3090 and DGX Spark / GB10 (`inkling2`) *community* runs courtesy of [@limegreenpeper1](https://x.com/limegreenpeper1) (100% resident; GB10 port via PR #6); RX 9060 XT *community* run measured on Windows 11 with monitor on GPU (`97.3–98.3%` VRAM hit rate, `0.62–2.47%` skipped weight).
 
 <details>
 <summary><strong>Details: Multi-Lane Scaling &amp; 16 GB Top-1 Agreement</strong></summary>
@@ -165,9 +167,9 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 ## Requirements
 
 - **GPU (16 GB+ VRAM recommended):**
-  - **NVIDIA CUDA:** RTX 50-series / RTX PRO Blackwell (`sm_120`: RTX 5060 Ti 16 GB, 5070 Ti, 5080, 5090, RTX PRO 4000/4500/6000), RTX 40-series Ada (`sm_89`: RTX 4060 Ti 16 GB, 4070 Ti SUPER, 4080, 4080 SUPER, 4090), or RTX 30-series / Ampere (`sm_86` / `sm_80`: RTX 3090, 3090 Ti, RTX A4000, A5000, A100).
+  - **NVIDIA CUDA:** RTX 50-series / RTX PRO Blackwell (`sm_120`: RTX 5060 Ti 16 GB, 5070 Ti, 5080, 5090, RTX PRO 4000/4500/6000), **DGX Spark / GB10** (`sm_121`, `aarch64` Linux, 128 GB unified memory), RTX 40-series Ada (`sm_89`: RTX 4060 Ti 16 GB, 4070 Ti SUPER, 4080, 4080 SUPER, 4090), or RTX 30-series / Ampere (`sm_86` / `sm_80`: RTX 3090, 3090 Ti, RTX A4000, A5000, A100).
   - **AMD Radeon RDNA 4:** **RX 9070 XT** (developed & measured here), **RX 9060 XT 16 GB** (verified by community), or **RX 9070 / Radeon AI PRO R9700 32 GB**. See [Supported cards](#supported-cards).
-- **OS:** Windows 11 (64-bit) or Linux x86-64
+- **OS:** Windows 11 (64-bit) or Linux (`x86-64` / `aarch64`)
 - **Driver / Runtime:**
   - **NVIDIA (Windows & Linux):** standard GeForce / NVIDIA driver (`nvcuda.dll` / `libcuda.so.1` — **no CUDA Toolkit install needed at runtime**).
   - **AMD Windows:** **AMD Software: Adrenalin Edition 26.10.44 (ROCm / AI preview, `32.0.31044.16`)** (ships `amdhip64_7.dll` and fixes the `ROCm/TheRock#7221` WDDM ~9–10 GB residency cap bug — no ROCm SDK needed). Note: mainstream gaming Adrenalin branches such as `26.11.2` may still hit that ~9–10 GB cap; if staying on a gaming branch, set `SMALLTIDE_RESIDENT_CAP=reservation` in `.env` (see [LIMITATIONS.md](LIMITATIONS.md)).
@@ -186,6 +188,7 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 | **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | Inkling-2: 100% resident, elastic 32K→192K; Qwen4: **1M** ctx (TideLM VRAM + pinned RAM, or 128K 100% VRAM). |
 | **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-5090` | Inkling-2: 100% resident, 256K BF16 dense; Qwen4: **1M** ctx, 2 lanes (TideLM VRAM + pinned RAM, or 256K 100% VRAM). |
 | **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-pro-6000` | **Developed & measured on this card** (Inkling-2: 156–303 tok/s; Qwen4: 182–645 tok/s). |
+| **DGX Spark / NVIDIA GB10 (128 GB unified)** | CUDA `sm_121` *(source build on `aarch64` Linux)* | `.env.{inkling2,qwen4}.dgx-spark` | **Verified on GB10** (100% resident; Qwen4: **57–208 tok/s** at **1M** ctx / 8 lanes; Inkling-2: 46–92 tok/s). |
 | **Radeon RX 9070 XT (16 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.{headless,monitor}` | **Developed & measured on this card** (Qwen4: **62–216 tok/s** on 16 GB RAM Win 10; Inkling-2: 87–126 tok/s). |
 | **Radeon RX 9060 XT 16 GB** | HIP `gfx1200` | `.env.{inkling2,qwen4}.{monitor,headless}` | **Verified (community report on Windows 11):** Inkling-2 48–71 tok/s median, 97.3–98.3% hit rate. |
 | **Radeon RX 9070 / AI PRO R9700 (32 GB)** | HIP `gfx1201` | `.env.{inkling2,qwen4}.headless` | Same `gfx1201` kernels (R9700 fits 100% experts + BF16 dense). |
