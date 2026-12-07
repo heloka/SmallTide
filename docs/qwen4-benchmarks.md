@@ -61,6 +61,35 @@ Evaluated on the exact same problem splits (`livecodebench/code_generation_lite/
 
 ---
 
+## 4. Controlled Temperature Sweeps (`T_think` Inverted-U & Frozen-`<think>` Low-Pass Proof)
+
+### 4.1 Sweeping `T_think` on GPQA Diamond 16K (`N = 198` per point = `1,188` trials, `T_answer = 0.6` fixed)
+
+| `T_think` (`T_ans = 0.6`) | GPQA 16K Acc | Answered | 16K Stalls | Loops (`T/S`) | `<think>` 8-Gram Rep (All / Stalled) | Mean Tok |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.00` *(Greedy)* | `78.28%` (`155/198`) | `167` | `29` | `3` (`2T/1S`) | `1.79%` / `4.61%` | `4,238` |
+| `0.30` | `77.27%` (`153/198`) | `167` | `28` | `6` (`3T/3S`) | `2.98%` / `12.12%` | `4,429` |
+| `0.60` *(Flat)* | `78.79%` (`156/198`) | `171` | `27` | `1` (`0T/1S`) | `0.44%` / `1.70%` | `4,200` |
+| `0.90` | `79.29%` (`157/198`) | `173` | **24** | `1` (`1T/0S`) | `0.19%` / **0.19%** | `4,373` |
+| **`0.93` *(v0.3.3 Default ★)*** | **`79.80%` (`158/198`)** | `171` | `27` | **0** (`0T/0S`) | `0.27%` / `0.64%` | `4,451` |
+| `1.00` *(Diffusive Cliff)* | `76.77%` (`152/198`) | `164` | `34` *(`+42%`)* | **0** (`0T/0S`) | `0.15%` / `0.04%` | `4,782` |
+
+- Two opposite failure modes flank the **`0.90–0.93`** peak: **loop trapping** below `0.6` (up to `6` loops, `12.12%` stalled repetition) and **diffusive non-convergence** at `1.0` (`0` loops yet stalls surge `+42%` and accuracy drops `-3.03 pp`).
+- Pooled across both full `N=198` GPQA 16K paired runs (`N=396`), phase-aware sampling reduced 16K stalls by **`-16.7%`** (`60 → 50`, one-sided exact McNemar `p = 0.032`).
+- Cross-family check on **`Inkling-2-Mini`** (`AIME 2024`, `N=30`, `T_ans=0.6`): `Flat 0.6` scored `80.0%` (`2` loops, `3.61%` rep) vs **`T_think=1.0`** scoring **`83.3%` with `0` loops and `0.31%` repetition (`11.6×` lower)** — confirming each model family has its own optimal peak.
+
+### 4.2 Sweeping `T_answer` on Identical Frozen `<think>` Traces (Japanese Purity, `169` trials, `presence_penalty = 0`)
+
+| `T_answer` (Frozen `<think>`) | Strict Cross-Lingual Glitches / 10K CJK | Median Prompt / 10K | Stray Foreign Scripts | Ratio vs `0.6` (Exact Poisson $p$) |
+| :---: | :---: | :---: | :---: | :---: |
+| `0.0` *(Greedy)* | `24.1` | `14.9` | `0` | `1.01×` (`p = 1.00`, tied) |
+| **`0.6` *(Low-Pass ★)*** | **`23.9`** | **`20.8`** | **`2`** | **Reference (`1.00×`)** |
+| `0.9` *(No Cooling)* | `40.4` | `41.9` | `12` *(`6×`)* | **`1.69×`** (`p = 5.95 × 10⁻⁴`) |
+| `1.0` *(Phase Cliff)* | `228.0` | `61.9` | `21` | **`9.56×`** (`p = 1.37 × 10⁻¹⁰²`) |
+| `1.2` | `152.9` | `88.9` | `37` *(`18.5×`)* | **`6.41×`** (`p = 4.16 × 10⁻⁵⁹`) |
+
+---
+
 ## Why Phase-Aware Sampling Works (Reasoning Dithering)
 
 - **During `<think>` (`temperature = 0.9`):** Higher temperature injects controlled stochastic exploration ("dithering"), helping the model escape dead-end reasoning branches, repetition traps, and minor 4-bit quantization logit-tie biases — where self-verification inside `<think>` catches and corrects bad branches.

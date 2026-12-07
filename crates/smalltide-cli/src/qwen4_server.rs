@@ -1161,7 +1161,148 @@ fn default_qwen4_thinking_temperature() -> f32 {
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.9)
+        .unwrap_or(0.93)
+}
+
+fn thermal_kick_enabled() -> bool {
+    std::env::var("SMALLTIDE_THERMAL_KICK")
+        .map(|v| {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(false)
+}
+
+fn thermal_kick_tokens() -> usize {
+    std::env::var("SMALLTIDE_THERMAL_KICK_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(12)
+}
+
+fn thermal_kick_delta() -> f32 {
+    std::env::var("SMALLTIDE_THERMAL_KICK_DELTA")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.22)
+}
+
+/// Per-lane Adaptive Thermal-Kick state inside `<think>`.
+///
+/// When a genuine repetition loop or paraphrased 8-gram spiral is detected inside `<think>`,
+/// instead of aborting generation or applying destructive `repetition_penalty`, this transiently
+/// spikes sampling temperature for a short burst (default 12 tokens) to kick the trajectory out
+/// of the local attractor, then smoothly returns to `thinking_temperature` (and immediately
+/// cancels on `</think>` so final answers stay clean low-pass).
+#[derive(Default)]
+struct ThermalKickState {
+    think_window: Vec<u32>,
+    kick_left: usize,
+    kick_temp: f32,
+    cooldown: usize,
+    kick_count: u32,
+}
+
+impl ThermalKickState {
+    fn reset_think(&mut self) {
+        self.think_window.clear();
+        self.kick_left = 0;
+        self.cooldown = 0;
+    }
+
+    fn effective_temp(&self, in_think: bool, base_think_temp: f32, answer_temp: f32) -> f32 {
+        if !in_think {
+            return answer_temp;
+        }
+        if self.kick_left > 0 && base_think_temp > 1e-4 {
+            self.kick_temp
+        } else {
+            base_think_temp
+        }
+    }
+
+    /// Detects an exact 3x periodic motif (`p in 4..=128`) or a fuzzy 8-gram spiral inside `<think>`.
+    fn detect_think_loop(window: &[u32]) -> Option<&'static str> {
+        let n = window.len();
+        let max_p = (n / 3).min(128);
+        for p in 4..=max_p {
+            let a = &window[n - p..n];
+            let b = &window[n - 2 * p..n - p];
+            if a == b && a == &window[n - 3 * p..n - 2 * p] {
+                return Some("periodic");
+            }
+        }
+        if n >= 256 {
+            let tail_len = 48usize;
+            let tail = &window[n - tail_len..n];
+            let prior_start = n.saturating_sub(tail_len + 768);
+            let prior = &window[prior_start..n - tail_len];
+            if prior.len() >= 16 {
+                let mut counts: std::collections::HashMap<[u32; 8], u16> =
+                    std::collections::HashMap::with_capacity(prior.len().min(512));
+                for gram in prior.windows(8) {
+                    let key: [u32; 8] = gram.try_into().unwrap();
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                let total = tail.len() - 7;
+                let hits = tail
+                    .windows(8)
+                    .filter(|g| {
+                        let key: [u32; 8] = (*g).try_into().unwrap();
+                        counts.get(&key).copied().unwrap_or(0) >= 2
+                    })
+                    .count();
+                if hits * 100 >= total * 65 {
+                    return Some("8gram-spiral");
+                }
+            }
+        }
+        None
+    }
+
+    /// Advances state by one emitted token inside `<think>`. Returns `Some((reason, kick_temp, count))`
+    /// when a new Thermal Kick is triggered.
+    fn on_think_token(
+        &mut self,
+        tid: u32,
+        base_think_temp: f32,
+        enabled: bool,
+        kick_len: usize,
+        kick_delta: f32,
+    ) -> Option<(&'static str, f32, u32)> {
+        if self.think_window.len() >= 1024 {
+            self.think_window.remove(0);
+        }
+        self.think_window.push(tid);
+        if self.kick_left > 0 {
+            self.kick_left -= 1;
+            if self.kick_left == 0 {
+                self.cooldown = 48;
+            }
+            return None;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return None;
+        }
+        if !enabled || base_think_temp <= 1e-4 || self.think_window.len() < 12 {
+            return None;
+        }
+        if self.think_window.len() % 8 != 0 {
+            return None;
+        }
+        if let Some(reason) = Self::detect_think_loop(&self.think_window) {
+            self.kick_count += 1;
+            let escal = 0.05 * self.kick_count.saturating_sub(1).min(3) as f32;
+            // Stay below the 1.00 diffusive cliff (1,188-trial GPQA sweep showed a sharp drop at T>=1.0).
+            self.kick_temp = (base_think_temp + kick_delta + escal).clamp(base_think_temp, 0.98);
+            self.kick_left = kick_len;
+            return Some((reason, self.kick_temp, self.kick_count));
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -1224,6 +1365,7 @@ enum LanePhase {
         t_dec: Instant,
         recent_tokens: Vec<u32>,
         in_think: bool,
+        thermal: ThermalKickState,
     },
 }
 
@@ -3243,6 +3385,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         } else if first_tok == crate::qwen4_chat::QWEN4_THINK_END {
                             in_think = false;
                         }
+                        let mut thermal = ThermalKickState::default();
+                        if in_think && first_tok != crate::qwen4_chat::QWEN4_THINK_START {
+                            thermal.think_window.push(first_tok);
+                        }
                         Some(LanePhase::Decode {
                             cur: first_tok,
                             generated: 1,
@@ -3251,6 +3397,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             t_dec: Instant::now(),
                             recent_tokens: vec![first_tok],
                             in_think,
+                            thermal,
                         })
                     };
 
@@ -3357,10 +3504,14 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 t_dec,
                 mut recent_tokens,
                 mut in_think,
+                mut thermal,
             } = act.phase
             else {
                 return Some(act);
             };
+            let tk_enabled = thermal_kick_enabled();
+            let tk_tokens = thermal_kick_tokens();
+            let tk_delta = thermal_kick_delta();
             lm.cached_tokens.push(cur);
             if emitted.len() > 1 {
                 lm.cached_tokens.extend_from_slice(&emitted[..emitted.len() - 1]);
@@ -3382,8 +3533,23 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 cur = tid;
                 if tid == crate::qwen4_chat::QWEN4_THINK_START {
                     in_think = true;
+                    thermal.reset_think();
                 } else if tid == crate::qwen4_chat::QWEN4_THINK_END {
                     in_think = false;
+                    thermal.reset_think();
+                } else if in_think {
+                    if let Some((reason, ktemp, kcnt)) = thermal.on_think_token(
+                        tid,
+                        act.job.thinking_temperature,
+                        tk_enabled,
+                        tk_tokens,
+                        tk_delta,
+                    ) {
+                        eprintln!(
+                            "[qwen4-server] lane={lane} thermal-kick #{kcnt} ({reason}): temp {:.2} -> {ktemp:.2} for {tk_tokens} tok",
+                            act.job.thinking_temperature
+                        );
+                    }
                 }
                 if engine.is_stop_token(tid) {
                     finished = true;
@@ -3476,6 +3642,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     t_dec,
                     recent_tokens,
                     in_think,
+                    thermal,
                 };
                 Some(act)
             }
@@ -3488,14 +3655,15 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     cur,
                     ref recent_tokens,
                     in_think,
+                    ref thermal,
                     ..
                 } = act.phase
                 {
-                    let step_temp = if in_think {
-                        act.job.thinking_temperature
-                    } else {
-                        act.job.temperature
-                    };
+                    let step_temp = thermal.effective_temp(
+                        in_think,
+                        act.job.thinking_temperature,
+                        act.job.temperature,
+                    );
                     let has_rep = (act.job.repetition_penalty - 1.0).abs() > 1e-4;
                     if use_dflash && !has_rep {
                         engine.speculative_step_sampled_lane(
@@ -3563,16 +3731,17 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             cur,
                             ref recent_tokens,
                             in_think,
+                            ref thermal,
                             ..
                         } = act.phase
                         else {
                             unreachable!()
                         };
-                        let step_temp = if in_think {
-                            act.job.thinking_temperature
-                        } else {
-                            act.job.temperature
-                        };
+                        let step_temp = thermal.effective_temp(
+                            in_think,
+                            act.job.thinking_temperature,
+                            act.job.temperature,
+                        );
                         BatchDecodeReq {
                             lane: *lane,
                             token: cur,
@@ -3633,5 +3802,71 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
         // Refresh lock-free `/v1/tide/stats` JSON snapshot.
         *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
+    }
+}
+
+#[cfg(test)]
+mod thermal_kick_tests {
+    use super::ThermalKickState;
+
+    #[test]
+    fn normal_varied_tokens_never_kick() {
+        let mut st = ThermalKickState::default();
+        for tid in 100u32..600 {
+            assert!(
+                st.on_think_token(tid, 0.93, true, 12, 0.22).is_none(),
+                "false positive kick on varied token {tid}"
+            );
+        }
+        assert_eq!(st.kick_count, 0);
+        assert!((st.effective_temp(true, 0.93, 0.6) - 0.93).abs() < 1e-6);
+        assert!((st.effective_temp(false, 0.93, 0.6) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_periodic_loop_triggers_and_recovers() {
+        let mut st = ThermalKickState::default();
+        let motif = [11u32, 22, 33, 44, 55, 66];
+        let mut fired = None;
+        for step in 0..32 {
+            let tid = motif[step % motif.len()];
+            if let Some(ev) = st.on_think_token(tid, 0.60, true, 12, 0.22) {
+                fired = Some(ev);
+                break;
+            }
+        }
+        let (reason, ktemp, kcnt) = fired.expect("periodic loop should trigger thermal kick");
+        assert_eq!(reason, "periodic");
+        assert_eq!(kcnt, 1);
+        assert!((ktemp - 0.82).abs() < 1e-4);
+        assert!((st.effective_temp(true, 0.60, 0.6) - 0.82).abs() < 1e-4);
+        // Immediately cancels after </think> so final output is untouched low-pass 0.6!
+        assert!((st.effective_temp(false, 0.60, 0.6) - 0.6).abs() < 1e-6);
+        // After 12 tokens, returns smoothly to 0.60
+        for tid in 1000u32..1012 {
+            assert!(st.on_think_token(tid, 0.60, true, 12, 0.22).is_none());
+        }
+        assert!((st.effective_temp(true, 0.60, 0.6) - 0.60).abs() < 1e-6);
+        // Cap stays safely below the 1.00 diffusive cliff even from 0.93
+        let mut hi = ThermalKickState::default();
+        let mut hi_temp = None;
+        for step in 0..32 {
+            if let Some((_, t, _)) = hi.on_think_token(motif[step % motif.len()], 0.93, true, 12, 0.22) {
+                hi_temp = Some(t);
+                break;
+            }
+        }
+        assert!((hi_temp.unwrap() - 0.98).abs() < 1e-4);
+    }
+
+    #[test]
+    fn greedy_and_disabled_never_kick() {
+        let mut st = ThermalKickState::default();
+        let motif = [1u32, 2, 3, 4, 5, 6];
+        for step in 0..48 {
+            assert!(st.on_think_token(motif[step % 6], 0.0, true, 12, 0.22).is_none());
+            assert!(st.on_think_token(motif[step % 6], 0.93, false, 12, 0.22).is_none());
+        }
+        assert_eq!(st.kick_count, 0);
     }
 }

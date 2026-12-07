@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-qw
 curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-qwen4.sh | bash
 ```
 
-*(Or inside an existing SmallTide folder: `.\smalltide.cmd setup-qwen4 --serve` on Windows / `./smalltide.sh setup-qwen4 --serve` on Linux. Set `SMALLTIDE_SKIP_DFLASH2=1` or pass `--skip-dflash2` to use Qwen4's built-in MTP drafter with zero extra download. Qwen4 uses phase-aware sampling by default: `temperature=0.9` inside `<think>` for loop-free reasoning and `temperature=0.6` after `</think>` for clean multilingual/Japanese output, `top_p=0.95`, `top_k=20`, overrideable via client request or `SMALLTIDE_TEMPERATURE` / `SMALLTIDE_THINKING_TEMPERATURE`.)*
+*(Or inside an existing SmallTide folder: `.\smalltide.cmd setup-qwen4 --serve` on Windows / `./smalltide.sh setup-qwen4 --serve` on Linux. Set `SMALLTIDE_SKIP_DFLASH2=1` or pass `--skip-dflash2` to use Qwen4's built-in MTP drafter with zero extra download. Qwen4 uses phase-aware sampling by default: `temperature=0.93` inside `<think>` and `temperature=0.6` after `</think>` for clean multilingual/Japanese output, `top_p=0.95`, `top_k=20`, overrideable via client request `"thinking_temperature"` / `"temperature"` or `SMALLTIDE_THINKING_TEMPERATURE` / `SMALLTIDE_TEMPERATURE` — also supported on Inkling-2-Mini. Optional `SMALLTIDE_THERMAL_KICK=1` enables adaptive loop-escape bursts up to `0.98` for low-temperature setups.)*
 
 #### Option B: Inkling-2-Mini (Text + Vision, Anti-Loop Default)
 
@@ -56,7 +56,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.2-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.2-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.3-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.3-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
@@ -260,7 +260,8 @@ Edit `.env` and restart `.\smalltide.cmd serve` (Windows) or `./smalltide.sh ser
 | `SMALLTIDE_QWEN4_DENSE` / `SMALLTIDE_QWEN4_LM_HEAD` | `fp8` / `fp8` | *(Qwen4)* Dense & `lm_head` precision: `fp8` (`2.18 GiB`, recommended on 16 GB cards) or `bf16` (`4.49 GiB`, exact native checkpoint weights). |
 | `SMALLTIDE_EXPERT_VRAM_MB` / `SMALLTIDE_EXPERT_RAM_MB` / `SMALLTIDE_PLE_RAM_MB` | `0` / `4096` / `64` | *(Qwen4)* TideLM Tier-0 VRAM expert cap (`0` = auto-fill remaining VRAM), Tier-1 warm RAM expert cap (`0` = off when 100% VRAM resident), and hot-row RAM LRU for the zero-copy NVMe PLE n-gram table. |
 | `SMALLTIDE_TEMPERATURE` | `0.6` *(Qwen4 & Inkling-2)* | Default sampling temperature for answers when a request omits `temperature`. |
-| `SMALLTIDE_THINKING_TEMPERATURE` | `0.9` *(Qwen4)* | Default sampling temperature inside Qwen4 `<think>` blocks when a request omits `temperature` (prevents thinking loops while keeping answers crisp). |
+| `SMALLTIDE_THINKING_TEMPERATURE` | `0.93` *(Qwen4)* | Default sampling temperature inside `<think>` blocks (Qwen4 & Inkling-2-Mini; breaks repetition ruts while keeping final answers clean at `0.6`). |
+| `SMALLTIDE_THERMAL_KICK` | `0` *(opt-in)* | Optional Adaptive Thermal-Kick inside `<think>` (Qwen4): when enabled (`1`), transiently boosts temperature (`+0.22` for `12` tokens, capped safely at `0.98` below the `1.0` cliff) if a repetition loop is detected, then cools back cleanly (`0` = off by default to avoid false positives on math/LaTeX; also `SMALLTIDE_THERMAL_KICK_TOKENS`, `SMALLTIDE_THERMAL_KICK_DELTA`). |
 | `SMALLTIDE_KV_INITIAL_TOKENS` / `SMALLTIDE_KV_IDLE_SHRINK_SECS` | `32768` / `300` | Elastic KV starting size in VRAM and idle timeout (seconds, `0` = off) before offloading expanded lanes to RAM prefix cache and shrinking back to baseline. |
 | `SMALLTIDE_KV_FMT` | `k8v4` | Global KV format: `k8v4` (FP8 keys + Q4 values, saves ~708 MiB @ 192K / ~944 MiB @ 256K) or `fp8` (full FP8 K/V). |
 | `SMALLTIDE_DENSE_FMT` | `fp8` | Dense weight precision (attention projections, loop controllers, `unembed`): `fp8` (~1.10 GiB VRAM; recommended on 16 GB) or `bf16` (~2.15 GiB, exact native checkpoint weights for 32 GB R9700 / parity evals). |

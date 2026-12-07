@@ -141,6 +141,7 @@ enum EngineCommand {
         single_tool_call: bool,
         max_tokens: usize,
         sampling: SamplingParams,
+        thinking_temperature: Option<f32>,
         stop_strings: Vec<String>,
         cache_prompt: bool,
         learn_routing: bool,
@@ -178,6 +179,8 @@ struct ChatCompletionReq {
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    thinking_temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
@@ -648,6 +651,8 @@ struct ActiveReq {
     single_tool_call: bool,
     max_tokens: usize,
     sampling: SamplingParams,
+    answer_temperature: f32,
+    thinking_temperature: f32,
     parser: AnswerParser,
     raw_utf8: Utf8Stream,
     stopper: StopMatcher,
@@ -774,6 +779,13 @@ impl ActiveReq {
             return false;
         }
         let in_thinking = self.is_chat && self.parser.in_thinking();
+        if was_thinking != in_thinking {
+            self.sampling.temperature = if in_thinking {
+                self.thinking_temperature
+            } else {
+                self.answer_temperature
+            };
+        }
         if was_thinking && !in_thinking {
             // Clean natural exit from thinking into answer/tool output: start a fresh loop-scan
             // window so restating the planned answer cannot false-positive against thinking text.
@@ -1346,6 +1358,7 @@ fn engine_worker_loop(
                     single_tool_call,
                     max_tokens,
                     sampling,
+                    thinking_temperature,
                     stop_strings,
                     cache_prompt,
                     learn_routing,
@@ -1394,6 +1407,7 @@ fn engine_worker_loop(
                             single_tool_call,
                             max_tokens,
                             sampling,
+                            thinking_temperature,
                             stop_strings,
                             cache_prompt,
                             learn_routing,
@@ -1490,7 +1504,7 @@ fn engine_worker_loop(
                         let _ = event_tx.send(StreamEvent::Admitted);
                         if let Some(req) = admit(
                             &mut engine, &tok, &mut pc, disk_cache.as_mut(), lane, plan, prompt_ids, is_chat, forced_tool,
-                            single_tool_call, max_tokens, sampling, stop_strings, cache_prompt, learn_routing,
+                            single_tool_call, max_tokens, sampling, thinking_temperature, stop_strings, cache_prompt, learn_routing,
                             drafter_coherent_in, event_tx, &mut last_prefill_tok_s, &mut last_prefill_info,
                             vision.as_ref(), &images, &image_starts,
                         ) {
@@ -2186,6 +2200,7 @@ fn admit(
     single_tool_call: bool,
     max_tokens: usize,
     sampling: SamplingParams,
+    thinking_temperature: Option<f32>,
     stop_strings: Vec<String>,
     cache_prompt: bool,
     learn_routing: bool,
@@ -2386,6 +2401,10 @@ fn admit(
             return None;
         }
     };
+    let answer_temperature = sampling.temperature;
+    let thinking_temperature = thinking_temperature
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(answer_temperature);
     Some(ActiveReq {
         lane,
         prompt_key: prompt_ids[..end.saturating_sub(1)].to_vec(),
@@ -2397,6 +2416,8 @@ fn admit(
         single_tool_call,
         max_tokens,
         sampling,
+        answer_temperature,
+        thinking_temperature,
         parser: match &forced_tool {
             Some(n) => AnswerParser::new_forced_tool(n),
             None => AnswerParser::new(),
@@ -2682,6 +2703,17 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
+            let env_think_temp = std::env::var("SMALLTIDE_THINKING_TEMPERATURE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let thinking_temperature = req.thinking_temperature.or_else(|| {
+                if req.temperature.is_some() {
+                    req.temperature
+                } else {
+                    env_think_temp
+                }
+            });
             let stop_strings = parse_stop_strings(&req.stop);
             let is_stream = req.stream.unwrap_or(false);
             let req_id = format!("chatcmpl-st-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -2696,6 +2728,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                     single_tool_call,
                     max_tokens,
                     sampling,
+                    thinking_temperature,
                     stop_strings,
                     cache_prompt: req.cache_prompt.unwrap_or(true),
                     learn_routing: req.learn_routing.unwrap_or(true),
@@ -2968,6 +3001,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
+            let thinking_temperature = None;
             let stop_strings = parse_stop_strings(&req.stop);
             let is_stream = req.stream.unwrap_or(false);
             let req_id = format!("cmpl-st-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -2982,6 +3016,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                     single_tool_call: false,
                     max_tokens,
                     sampling,
+                    thinking_temperature,
                     stop_strings,
                     cache_prompt: req.cache_prompt.unwrap_or(true),
                     learn_routing: req.learn_routing.unwrap_or(true),
