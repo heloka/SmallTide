@@ -13,6 +13,7 @@ use crate::config::Qwen4Config;
 use crate::ple::{PleNgramMeta, PleRowFormat, PLE_HEADER_BYTES};
 use serde::Deserialize;
 use smalltide_core::{DType, Result, SmallTideError};
+use smalltide_io::quant::{bf16_to_f32, decode_fp8_e4m3fn, f32_to_fp8_e4m3fn, FP8_E4M3FN_MAX};
 use smalltide_io::safetensors::{inspect_safetensors_header, SafetensorsHeader};
 use smalltide_io::stide_pack::{ExpertSlabHeader, ExpertSlabLayout, STIDE_MAGIC};
 use smalltide_io::win_direct_io::{align_up, SECTOR_ALIGN};
@@ -219,14 +220,31 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 /// Auto-detects the routed MoE expert quantization format of a Qwen4 model directory:
-/// - `DType::FP8B128` for `[128, 128]` block-scaled FP8 checkpoints (`Qwen/Qwen4-35B-A3B-FP8`)
-/// - `DType::NVFP4` for NVFP4 checkpoints (`RadixArk/Qwen4-35B-A3B-NVFP4`)
+/// - `DType::FP8B128` for `[128, 128]` block-scaled FP8 checkpoints (`Qwen/Qwen4-35B-A3B-FP8`),
+///   or for 3D BF16 checkpoints when `SMALLTIDE_QWEN4_BF16_EXPERTS=fp8` (or only `experts_fp8.stide` exists)
+/// - `DType::NVFP4` for NVFP4 checkpoints (`RadixArk/Qwen4-35B-A3B-NVFP4`) and 3D BF16
+///   checkpoints (`Qwen/Qwen4-35B-A3B`, `nokeepai/Qwen4-35B-A3B-Unbound`) by default
 pub fn detect_qwen4_expert_dtype(model_dir: &Path) -> Result<DType> {
     if let Ok(st) = ShardedSafetensors::open(model_dir) {
         if st.has_tensor("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv") {
             return Ok(DType::FP8B128);
         }
         if st.has_tensor("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2") {
+            return Ok(DType::NVFP4);
+        }
+        if st.has_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj") {
+            if let Ok(pref) = std::env::var("SMALLTIDE_QWEN4_BF16_EXPERTS") {
+                match pref.trim().to_ascii_lowercase().as_str() {
+                    "nvfp4" | "fp4" => return Ok(DType::NVFP4),
+                    "fp8" | "fp8_b128" | "fp8b128" => return Ok(DType::FP8B128),
+                    _ => {}
+                }
+            }
+            if model_dir.join("experts_fp8.stide").exists()
+                && !model_dir.join("experts_nvfp4.stide").exists()
+            {
+                return Ok(DType::FP8B128);
+            }
             return Ok(DType::NVFP4);
         }
     }
@@ -267,18 +285,24 @@ pub fn pack_qwen4_model(model_dir: &Path, force: bool) -> Result<Qwen4PackStats>
     let total_experts = cfg.total_experts();
 
     // ---- 1. Pack Routed Experts -> experts_{nvfp4,fp8}.stide ----
+    let is_bf16_3d = st.has_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj");
     let stide_bytes = if force || !stide_path.exists() {
         eprintln!(
-            "[qwen4-pack] Packing {} {:?} experts ({} B/slab = {:.2} GiB) -> {}",
+            "[qwen4-pack] Packing {} {}{:?} experts ({} B/slab = {:.2} GiB) -> {}",
             total_experts,
+            if is_bf16_3d { "BF16 -> " } else { "" },
             expert_dtype,
             layout.aligned_slab_bytes,
             (total_experts as f64 * layout.aligned_slab_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             stide_path.display()
         );
-        match expert_dtype {
-            DType::FP8B128 => pack_fp8_b128_stide(&cfg, &mut st, &layout, &stide_path)?,
-            _ => pack_nvfp4_stide(&cfg, &mut st, &layout, &stide_path)?,
+        match (is_bf16_3d, expert_dtype) {
+            (true, DType::FP8B128) => {
+                pack_bf16_3d_to_fp8_b128_stide(&cfg, &mut st, &layout, &stide_path)?
+            }
+            (true, _) => pack_bf16_3d_to_nvfp4_stide(&cfg, &mut st, &layout, &stide_path)?,
+            (false, DType::FP8B128) => pack_fp8_b128_stide(&cfg, &mut st, &layout, &stide_path)?,
+            (false, _) => pack_nvfp4_stide(&cfg, &mut st, &layout, &stide_path)?,
         }
     } else {
         let len = std::fs::metadata(&stide_path)?.len();
@@ -701,4 +725,554 @@ fn pack_ple_bin(
     inner.flush()?;
 
     Ok((meta.num_rows, PLE_HEADER_BYTES as u64 + total_payload_bytes))
+}
+
+/// Quantizes a BF16 `[rows, cols]` (`cols % 128 == 0`) matrix into per-row `[1, 128]`
+/// group-scaled FP8 E4M3FN (`w_out: [rows * cols]`, `s_out: [rows * (cols / 128)]` f32 scales).
+///
+/// Because `STIDE001` `dtype_tag = 3` (`FP8_B128`) stores per-row `[K/128]` `f32` scales,
+/// quantizing BF16 experts with per-row `[1, 128]` scales gives 128x finer granularity than
+/// `[128, 128]` blockwise FP8 at identical memory footprint and kernel speed.
+fn quantize_bf16_to_fp8_g128(bf16_bytes: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
+    debug_assert_eq!(bf16_bytes.len(), rows * cols * 2);
+    debug_assert_eq!(cols % 128, 0);
+
+    let k_blks = cols / 128;
+    let mut w_out = vec![0u8; rows * cols];
+    let mut s_out = vec![0.0f32; rows * k_blks];
+    let mut blk_vals = [0.0f32; 128];
+
+    for r in 0..rows {
+        let row_in = &bf16_bytes[r * cols * 2..(r + 1) * cols * 2];
+        let row_w = &mut w_out[r * cols..(r + 1) * cols];
+        let row_s = &mut s_out[r * k_blks..(r + 1) * k_blks];
+
+        for kb in 0..k_blks {
+            let base = kb * 128;
+            let mut amax = 0.0f32;
+            for j in 0..128 {
+                let off = (base + j) * 2;
+                let v = bf16_to_f32(u16::from_le_bytes([row_in[off], row_in[off + 1]]));
+                blk_vals[j] = v;
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let scale = if amax > 0.0 {
+                amax / FP8_E4M3FN_MAX
+            } else {
+                1.0
+            };
+            let inv_scale = 1.0 / scale;
+            row_s[kb] = scale;
+            for j in 0..128 {
+                row_w[base + j] = f32_to_fp8_e4m3fn(blk_vals[j] * inv_scale);
+            }
+        }
+    }
+
+    (w_out, s_out)
+}
+
+/// Quantizes a BF16 `[rows, cols]` (`cols % 16 == 0`) matrix into NVFP4 packed weights
+/// (`[rows, cols/2]`), FP8 E4M3FN 16-elem scales (`[rows, cols/16]`), and tensor `outer_scale`.
+fn quantize_bf16_to_nvfp4(bf16_bytes: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>, f32) {
+    debug_assert_eq!(bf16_bytes.len(), rows * cols * 2);
+    debug_assert_eq!(cols % 16, 0);
+
+    let n = rows * cols;
+    let mut vals = vec![0.0f32; n];
+    let mut tensor_amax = 0.0f32;
+    for i in 0..n {
+        let bits = u16::from_le_bytes([bf16_bytes[2 * i], bf16_bytes[2 * i + 1]]);
+        let v = bf16_to_f32(bits);
+        vals[i] = v;
+        let a = v.abs();
+        if a > tensor_amax {
+            tensor_amax = a;
+        }
+    }
+    let outer_scale = if tensor_amax > 0.0 {
+        (tensor_amax / (6.0 * FP8_E4M3FN_MAX)).max(1e-30)
+    } else {
+        1.0
+    };
+    let inv_outer_6 = 1.0 / (6.0 * outer_scale);
+
+    let blocks_per_row = cols / 16;
+    let mut w_out = vec![0u8; rows * (cols / 2)];
+    let mut s_out = vec![0u8; rows * blocks_per_row];
+
+    #[inline(always)]
+    fn quant_e2m1(v: f32) -> u8 {
+        let sign = if v < 0.0 { 8u8 } else { 0u8 };
+        let a = v.abs();
+        let mag = if a < 0.25 {
+            0u8
+        } else if a < 0.75 {
+            1u8
+        } else if a < 1.25 {
+            2u8
+        } else if a < 1.75 {
+            3u8
+        } else if a < 2.50 {
+            4u8
+        } else if a < 3.50 {
+            5u8
+        } else if a < 5.00 {
+            6u8
+        } else {
+            7u8
+        };
+        sign | mag
+    }
+
+    for r in 0..rows {
+        let row_v = &vals[r * cols..(r + 1) * cols];
+        let row_w = &mut w_out[r * (cols / 2)..(r + 1) * (cols / 2)];
+        let row_s = &mut s_out[r * blocks_per_row..(r + 1) * blocks_per_row];
+        for b in 0..blocks_per_row {
+            let base = b * 16;
+            let mut blk_amax = 0.0f32;
+            for j in 0..16 {
+                let a = row_v[base + j].abs();
+                if a > blk_amax {
+                    blk_amax = a;
+                }
+            }
+            let s_u8 = f32_to_fp8_e4m3fn(blk_amax * inv_outer_6);
+            row_s[b] = s_u8;
+            let eff_s = decode_fp8_e4m3fn(s_u8) * outer_scale;
+            let inv_s = if eff_s > 0.0 { 1.0 / eff_s } else { 0.0 };
+            for k in 0..8 {
+                let lo = quant_e2m1(row_v[base + 2 * k] * inv_s);
+                let hi = quant_e2m1(row_v[base + 2 * k + 1] * inv_s);
+                row_w[b * 8 + k] = lo | (hi << 4);
+            }
+        }
+    }
+    (w_out, s_out, outer_scale)
+}
+
+/// Packs 3D-batched BF16 routed experts (`model.language_model.layers.{L}.mlp.experts.{gate_up_proj,down_proj}`,
+/// as shipped in `Qwen/Qwen4-35B-A3B` and `nokeepai/Qwen4-35B-A3B-Unbound`) into `STIDE001`
+/// contiguous per-row `[1, 128]` FP8 E4M3FN slabs (`dtype_tag = 3`, ~30.98 GiB).
+fn pack_bf16_3d_to_fp8_b128_stide(
+    cfg: &Qwen4Config,
+    st: &mut ShardedSafetensors,
+    layout: &ExpertSlabLayout,
+    out_path: &Path,
+) -> Result<u64> {
+    let total_experts = cfg.total_experts();
+    let n_exp = cfg.num_experts;
+    let toc_bytes = align_up(16 + total_experts * 16, SECTOR_ALIGN);
+    let mut toc = vec![0u8; toc_bytes];
+    toc[0..8].copy_from_slice(STIDE_MAGIC);
+    toc[8..12].copy_from_slice(&(total_experts as u32).to_le_bytes());
+    toc[12..16].copy_from_slice(&(n_exp as u32).to_le_bytes());
+
+    let mut cursor = toc_bytes as u64;
+    for i in 0..total_experts {
+        let off = 16 + i * 16;
+        toc[off..off + 8].copy_from_slice(&cursor.to_le_bytes());
+        toc[off + 8..off + 16].copy_from_slice(&(layout.aligned_slab_bytes as u64).to_le_bytes());
+        cursor += layout.aligned_slab_bytes as u64;
+    }
+
+    let tmp_path = out_path.with_extension("stide.tmp");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    let mut w = BufWriter::with_capacity(16 * 1024 * 1024, file);
+    w.write_all(&toc)?;
+
+    let h = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let w13_w_row = h;
+    let w13_k_blks = h / 128;
+    let w13_s_row = w13_k_blks * 4;
+    let w2_w_bytes = h * inter;
+    let w2_k_blks = inter / 128;
+    let w2_s_row = w2_k_blks * 4;
+    let gu_exp_bytes = 2 * inter * h * 2;
+    let dn_exp_bytes = h * inter * 2;
+    let slab_b = layout.aligned_slab_bytes;
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    let mut layer_slabs = vec![0u8; n_exp * slab_b];
+
+    for layer in 0..cfg.num_hidden_layers {
+        let t_layer = Instant::now();
+        let gu_key = format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj");
+        let dn_key = format!("model.language_model.layers.{layer}.mlp.experts.down_proj");
+        let (gu_dt, gu_sh, gu_raw) = st.read_tensor_bytes(&gu_key)?;
+        let (dn_dt, dn_sh, dn_raw) = st.read_tensor_bytes(&dn_key)?;
+
+        if gu_dt != "BF16"
+            || dn_dt != "BF16"
+            || gu_sh != [n_exp, 2 * inter, h]
+            || dn_sh != [n_exp, h, inter]
+        {
+            return Err(SmallTideError::InvalidModel(format!(
+                "unexpected 3D BF16 expert tensor formats at layer {layer}: \
+                 gate_up={gu_dt}{gu_sh:?}, down={dn_dt}{dn_sh:?}"
+            )));
+        }
+
+        layer_slabs.fill(0);
+        let chunk_exps = n_exp.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let mut rem = layer_slabs.as_mut_slice();
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let take = (n_exp - e0).min(chunk_exps);
+                let (chunk_out, rest) = rem.split_at_mut(take * slab_b);
+                rem = rest;
+                let gu_ref = &gu_raw;
+                let dn_ref = &dn_raw;
+                let start_e = e0;
+                s.spawn(move || {
+                    for local in 0..take {
+                        let e = start_e + local;
+                        let slab = &mut chunk_out[local * slab_b..(local + 1) * slab_b];
+                        let gu_slice = &gu_ref[e * gu_exp_bytes..(e + 1) * gu_exp_bytes];
+                        let gate_bf16 = &gu_slice[..inter * h * 2];
+                        let up_bf16 = &gu_slice[inter * h * 2..];
+                        let dn_bf16 = &dn_ref[e * dn_exp_bytes..(e + 1) * dn_exp_bytes];
+
+                        let (gate_w, gate_s) = quantize_bf16_to_fp8_g128(gate_bf16, inter, h);
+                        let (up_w, up_s) = quantize_bf16_to_fp8_g128(up_bf16, inter, h);
+                        let (down_w, down_s) = quantize_bf16_to_fp8_g128(dn_bf16, h, inter);
+
+                        let mut reserved = [0u32; 9];
+                        reserved[1] = 1u32; // bit 0 = plain SwiGLU (no SiTU softcap)
+
+                        let hdr = ExpertSlabHeader {
+                            w13_outer_scale: 1.0,
+                            w2_outer_scale: 1.0,
+                            w13_weight_offset: layout.w13_weight_offset as u32,
+                            w13_scale_offset: layout.w13_scale_offset as u32,
+                            w2_weight_offset: layout.w2_weight_offset as u32,
+                            w2_scale_offset: layout.w2_scale_offset as u32,
+                            dtype_tag: 3, // FP8_B128 (per-row [K/128] f32 scales)
+                            _reserved: reserved,
+                        };
+                        let hdr_bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(
+                                (&hdr as *const ExpertSlabHeader) as *const u8,
+                                std::mem::size_of::<ExpertSlabHeader>(),
+                            )
+                        };
+                        slab[..64].copy_from_slice(hdr_bytes);
+
+                        {
+                            let w13_w_dst = &mut slab[layout.w13_weight_offset
+                                ..layout.w13_weight_offset + layout.w13_weight_bytes];
+                            for r in 0..inter {
+                                w13_w_dst[(2 * r) * w13_w_row..(2 * r + 1) * w13_w_row]
+                                    .copy_from_slice(&gate_w[r * w13_w_row..(r + 1) * w13_w_row]);
+                                w13_w_dst[(2 * r + 1) * w13_w_row..(2 * r + 2) * w13_w_row]
+                                    .copy_from_slice(&up_w[r * w13_w_row..(r + 1) * w13_w_row]);
+                            }
+                        }
+                        {
+                            let w13_s_dst = &mut slab[layout.w13_scale_offset
+                                ..layout.w13_scale_offset + layout.w13_scale_bytes];
+                            for r in 0..inter {
+                                let gs = &gate_s[r * w13_k_blks..(r + 1) * w13_k_blks];
+                                let us = &up_s[r * w13_k_blks..(r + 1) * w13_k_blks];
+                                let gs_bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(gs.as_ptr() as *const u8, w13_s_row)
+                                };
+                                let us_bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(us.as_ptr() as *const u8, w13_s_row)
+                                };
+                                w13_s_dst[(2 * r) * w13_s_row..(2 * r + 1) * w13_s_row]
+                                    .copy_from_slice(gs_bytes);
+                                w13_s_dst[(2 * r + 1) * w13_s_row..(2 * r + 2) * w13_s_row]
+                                    .copy_from_slice(us_bytes);
+                            }
+                        }
+
+                        slab[layout.w2_weight_offset..layout.w2_weight_offset + w2_w_bytes]
+                            .copy_from_slice(&down_w);
+                        {
+                            let w2_s_dst = &mut slab[layout.w2_scale_offset
+                                ..layout.w2_scale_offset + layout.w2_scale_bytes];
+                            for row in 0..h {
+                                let ds = &down_s[row * w2_k_blks..(row + 1) * w2_k_blks];
+                                let ds_bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(ds.as_ptr() as *const u8, w2_s_row)
+                                };
+                                w2_s_dst[row * w2_s_row..(row + 1) * w2_s_row]
+                                    .copy_from_slice(ds_bytes);
+                            }
+                        }
+                    }
+                });
+                e0 += take;
+            }
+        });
+
+        w.write_all(&layer_slabs)?;
+        if layer % 5 == 0 || layer + 1 == cfg.num_hidden_layers {
+            eprintln!(
+                "  [qwen4-pack] layer {:2}/{} BF16->FP8 packed ({:.2}s)",
+                layer + 1,
+                cfg.num_hidden_layers,
+                t_layer.elapsed().as_secs_f64()
+            );
+        }
+    }
+    w.flush()?;
+    drop(w);
+    if out_path.exists() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    std::fs::rename(&tmp_path, out_path)?;
+    Ok(cursor)
+}
+
+/// Packs 3D-batched BF16 routed experts into `STIDE001` contiguous NVFP4 slabs (`dtype_tag = 0`,
+/// ~16.91 GiB), enabled via `SMALLTIDE_QWEN4_BF16_EXPERTS=nvfp4` for 16-24 GB GPUs.
+fn pack_bf16_3d_to_nvfp4_stide(
+    cfg: &Qwen4Config,
+    st: &mut ShardedSafetensors,
+    layout: &ExpertSlabLayout,
+    out_path: &Path,
+) -> Result<u64> {
+    let total_experts = cfg.total_experts();
+    let n_exp = cfg.num_experts;
+    let toc_bytes = align_up(16 + total_experts * 16, SECTOR_ALIGN);
+    let mut toc = vec![0u8; toc_bytes];
+    toc[0..8].copy_from_slice(STIDE_MAGIC);
+    toc[8..12].copy_from_slice(&(total_experts as u32).to_le_bytes());
+    toc[12..16].copy_from_slice(&(n_exp as u32).to_le_bytes());
+
+    let mut cursor = toc_bytes as u64;
+    for i in 0..total_experts {
+        let off = 16 + i * 16;
+        toc[off..off + 8].copy_from_slice(&cursor.to_le_bytes());
+        toc[off + 8..off + 16].copy_from_slice(&(layout.aligned_slab_bytes as u64).to_le_bytes());
+        cursor += layout.aligned_slab_bytes as u64;
+    }
+
+    let tmp_path = out_path.with_extension("stide.tmp");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    let mut w = BufWriter::with_capacity(16 * 1024 * 1024, file);
+    w.write_all(&toc)?;
+
+    let h = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let w13_w_row = h / 2;
+    let w13_s_row = h / 16;
+    let gu_exp_bytes = 2 * inter * h * 2;
+    let dn_exp_bytes = h * inter * 2;
+    let slab_b = layout.aligned_slab_bytes;
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    let mut layer_slabs = vec![0u8; n_exp * slab_b];
+
+    for layer in 0..cfg.num_hidden_layers {
+        let t_layer = Instant::now();
+        let gu_key = format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj");
+        let dn_key = format!("model.language_model.layers.{layer}.mlp.experts.down_proj");
+        let (gu_dt, gu_sh, gu_raw) = st.read_tensor_bytes(&gu_key)?;
+        let (dn_dt, dn_sh, dn_raw) = st.read_tensor_bytes(&dn_key)?;
+
+        if gu_dt != "BF16"
+            || dn_dt != "BF16"
+            || gu_sh != [n_exp, 2 * inter, h]
+            || dn_sh != [n_exp, h, inter]
+        {
+            return Err(SmallTideError::InvalidModel(format!(
+                "unexpected 3D BF16 expert tensor formats at layer {layer}: \
+                 gate_up={gu_dt}{gu_sh:?}, down={dn_dt}{dn_sh:?}"
+            )));
+        }
+
+        layer_slabs.fill(0);
+        let chunk_exps = n_exp.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let mut rem = layer_slabs.as_mut_slice();
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let take = (n_exp - e0).min(chunk_exps);
+                let (chunk_out, rest) = rem.split_at_mut(take * slab_b);
+                rem = rest;
+                let gu_ref = &gu_raw;
+                let dn_ref = &dn_raw;
+                let start_e = e0;
+                s.spawn(move || {
+                    for local in 0..take {
+                        let e = start_e + local;
+                        let slab = &mut chunk_out[local * slab_b..(local + 1) * slab_b];
+                        let gu_slice = &gu_ref[e * gu_exp_bytes..(e + 1) * gu_exp_bytes];
+                        let gate_bf16 = &gu_slice[..inter * h * 2];
+                        let up_bf16 = &gu_slice[inter * h * 2..];
+                        let dn_bf16 = &dn_ref[e * dn_exp_bytes..(e + 1) * dn_exp_bytes];
+
+                        let (gate_w, gate_s, gate_s2) = quantize_bf16_to_nvfp4(gate_bf16, inter, h);
+                        let (up_w, up_s, up_s2) = quantize_bf16_to_nvfp4(up_bf16, inter, h);
+                        let (down_w, down_s, down_s2) = quantize_bf16_to_nvfp4(dn_bf16, h, inter);
+
+                        let mut reserved = [0u32; 9];
+                        reserved[0] = up_s2.to_bits();
+                        reserved[1] = 1u32; // plain SwiGLU
+
+                        let hdr = ExpertSlabHeader {
+                            w13_outer_scale: gate_s2,
+                            w2_outer_scale: down_s2,
+                            w13_weight_offset: layout.w13_weight_offset as u32,
+                            w13_scale_offset: layout.w13_scale_offset as u32,
+                            w2_weight_offset: layout.w2_weight_offset as u32,
+                            w2_scale_offset: layout.w2_scale_offset as u32,
+                            dtype_tag: 0, // NVFP4
+                            _reserved: reserved,
+                        };
+                        let hdr_bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(
+                                (&hdr as *const ExpertSlabHeader) as *const u8,
+                                std::mem::size_of::<ExpertSlabHeader>(),
+                            )
+                        };
+                        slab[..64].copy_from_slice(hdr_bytes);
+
+                        {
+                            let dst = &mut slab[layout.w13_weight_offset
+                                ..layout.w13_weight_offset + layout.w13_weight_bytes];
+                            for r in 0..inter {
+                                dst[(2 * r) * w13_w_row..(2 * r + 1) * w13_w_row]
+                                    .copy_from_slice(&gate_w[r * w13_w_row..(r + 1) * w13_w_row]);
+                                dst[(2 * r + 1) * w13_w_row..(2 * r + 2) * w13_w_row]
+                                    .copy_from_slice(&up_w[r * w13_w_row..(r + 1) * w13_w_row]);
+                            }
+                        }
+                        {
+                            let dst = &mut slab[layout.w13_scale_offset
+                                ..layout.w13_scale_offset + layout.w13_scale_bytes];
+                            for r in 0..inter {
+                                dst[(2 * r) * w13_s_row..(2 * r + 1) * w13_s_row]
+                                    .copy_from_slice(&gate_s[r * w13_s_row..(r + 1) * w13_s_row]);
+                                dst[(2 * r + 1) * w13_s_row..(2 * r + 2) * w13_s_row]
+                                    .copy_from_slice(&up_s[r * w13_s_row..(r + 1) * w13_s_row]);
+                            }
+                        }
+                        slab[layout.w2_weight_offset
+                            ..layout.w2_weight_offset + layout.w2_weight_bytes]
+                            .copy_from_slice(&down_w);
+                        slab[layout.w2_scale_offset
+                            ..layout.w2_scale_offset + layout.w2_scale_bytes]
+                            .copy_from_slice(&down_s);
+                    }
+                });
+                e0 += take;
+            }
+        });
+
+        w.write_all(&layer_slabs)?;
+        if layer % 5 == 0 || layer + 1 == cfg.num_hidden_layers {
+            eprintln!(
+                "  [qwen4-pack] layer {:2}/{} BF16->NVFP4 packed ({:.2}s)",
+                layer + 1,
+                cfg.num_hidden_layers,
+                t_layer.elapsed().as_secs_f64()
+            );
+        }
+    }
+    w.flush()?;
+    drop(w);
+    if out_path.exists() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    std::fs::rename(&tmp_path, out_path)?;
+    Ok(cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smalltide_io::quant::f32_to_bf16;
+
+    #[test]
+    fn test_quantize_bf16_to_fp8_g128_roundtrip() {
+        let rows = 4;
+        let cols = 256;
+        let mut src = Vec::with_capacity(rows * cols);
+        let mut bf16_bytes = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                // Mix magnitudes across blocks to verify per-[1,128] block scaling.
+                let blk_gain = if c < 128 { 0.05 } else { 2.5 };
+                let v = ((r * 31 + c) as f32 * 0.17).sin() * blk_gain * (r + 1) as f32;
+                let b = f32_to_bf16(v);
+                src.push(bf16_to_f32(b));
+                bf16_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        let (fp8, scales) = quantize_bf16_to_fp8_g128(&bf16_bytes, rows, cols);
+        assert_eq!(fp8.len(), rows * cols);
+        assert_eq!(scales.len(), rows * (cols / 128));
+        for r in 0..rows {
+            for c in 0..cols {
+                let kb = c / 128;
+                let orig = src[r * cols + c];
+                let sc = scales[r * (cols / 128) + kb];
+                let rec = decode_fp8_e4m3fn(fp8[r * cols + c]) * sc;
+                let tol = (orig.abs() * 0.075).max(sc * 0.01);
+                assert!(
+                    (orig - rec).abs() <= tol,
+                    "r={r} c={c} orig={orig} rec={rec} sc={sc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_quantize_bf16_to_nvfp4_roundtrip() {
+        const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let rows = 4;
+        let cols = 128;
+        let mut src = Vec::with_capacity(rows * cols);
+        let mut bf16_bytes = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = ((r * 23 + c) as f32 * 0.19).sin() * ((r + 1) as f32 * 0.35);
+                let b = f32_to_bf16(v);
+                src.push(bf16_to_f32(b));
+                bf16_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        let (w_packed, s_fp8, outer) = quantize_bf16_to_nvfp4(&bf16_bytes, rows, cols);
+        assert_eq!(w_packed.len(), rows * (cols / 2));
+        assert_eq!(s_fp8.len(), rows * (cols / 16));
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for r in 0..rows {
+            for c in 0..cols {
+                let byte = w_packed[r * (cols / 2) + (c / 2)];
+                let nib = if c % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+                let mag = E2M1[(nib & 7) as usize];
+                let q = if (nib & 8) != 0 { -mag } else { mag };
+                let s = decode_fp8_e4m3fn(s_fp8[r * (cols / 16) + (c / 16)]) * outer;
+                let rec = q * s;
+                let orig = src[r * cols + c];
+                sq_err += ((orig - rec) as f64).powi(2);
+                sq_ref += (orig as f64).powi(2);
+            }
+        }
+        let rel_rmse = (sq_err / sq_ref).sqrt();
+        assert!(rel_rmse < 0.14, "NVFP4 relative RMSE too high: {rel_rmse}");
+    }
 }

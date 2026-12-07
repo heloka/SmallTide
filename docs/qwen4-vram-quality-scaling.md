@@ -5,6 +5,8 @@ This document measures exact token-level fidelity (**Top-1 / Top-5 agreement**, 
 **All numbers in this document use a single un-normalized ground-truth reference:**
 > **Reference = official `Qwen/Qwen4-35B-A3B-FP8` with native BF16 dense layers + native BF16 `lm_head`, 100% VRAM resident (`36.92 GiB`, `10,240/10,240` experts).**
 
+![SmallTide Qwen4-35B-A3B 12 GB Precision & VRAM Scaling](qwen4-vram-quality-scaling-12gb.png)
+
 ---
 
 ## Key Findings
@@ -53,19 +55,22 @@ This document measures exact token-level fidelity (**Top-1 / Top-5 agreement**, 
 
 ---
 
-## 2. Scaling Down to 12 GB GPUs with Tier-1 Pinned RAM (24–32 GB+ System RAM)
+## 2. Scaling Down to 8–12 GB GPUs with Tier-1 Pinned RAM & 2-Pass DMA Overlap (24–32 GB+ System RAM)
 
-Whenever `VRAM + Tier-1 Pinned RAM ≥ 17.5 GiB` (`0` experts on NVMe, `0.00%` skipped routing weight), output logits are bit-identical to `23.19 GiB` 100%-resident `NVFP4 + FP8 dense` — preserving **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** vs the `FP8 + BF16 dense` reference all the way down to a **12 GB GPU**:
+Whenever `VRAM + Tier-1 Pinned RAM ≥ 17.5 GiB` (`0` experts on NVMe, `0.00%` skipped routing weight), output logits are bit-identical to `23.19 GiB` 100%-resident `NVFP4 + FP8 dense` — preserving **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** vs the `FP8 + BF16 dense` reference all the way down to **`7.78 GiB` real VRAM** (with Hit/Rescue 2-Pass compute-DMA overlap hiding Tier-1 PCIe transfers behind VRAM-hit MoE compute):
 
-| GPU Class | Real VRAM | Tier-1 Pinned RAM | VRAM Resident | Top-1 (vs FP8+BF16 Ref) | KL | PPL | NVMe Reads | DFlash 2 Speed |
+| **GPU Class** | Real VRAM | Tier-1 Pinned DRAM | VRAM Resident (Live Hit) | Top-1 (Full DRAM) | Top-1 (11G DRAM Cap / NVMe) | KL (Full) | PPL (Full) | DFlash 2 Speed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Ref (`FP8 + BF16 dense`)** | **36.92 GiB** | `0 GiB` | `10,240/10,240` (100%) | **100.00%** | `0.00000` | 3.265 | 0 | 155.7 tok/s |
-| **24 GB+ (`NVFP4 + FP8 dense`)** | **23.19 GiB** | `0 GiB` | `10,240/10,240` (100%) | **92.30%** | `0.04638` | 3.267 | 0 | **251.3 tok/s** |
-| **16 GB Headless** | **15.47 GiB** | `6 GiB` | `6,928/10,240` (67.7%) | **92.30%** | `0.04638` | 3.267 | 0 | **168.8 tok/s** |
-| **16 GB Headless Safe** | **15.00 GiB** | `6 GiB` | `6,632/10,240` (64.8%) | **92.30%** | `0.04638` | 3.267 | 0 | **170.5 tok/s** |
-| **16 GB Monitor / DWM** | **14.27 GiB** | `7 GiB` | `6,100/10,240` (59.6%) | **92.30%** | `0.04638` | 3.267 | 0 | **153.3 tok/s** |
-| **14 GB Budget** | **12.13 GiB** | `9 GiB` | `4,889/10,240` (47.7%) | **92.30%** | `0.04638` | 3.267 | 0 | **140.4 tok/s** |
-| **12 GB GPU (WDDM)** | **10.19 GiB** | `11 GiB` | `3,679/10,240` (35.9%) | **92.30%** | `0.04638` | 3.267 | 0 | **115.5 tok/s** |
+| **Ref (`FP8 + BF16 dense`)** | **36.92 GiB** | `0 GiB` | `10,240/10,240` (100%) | **100.00%** | — | `0.00000` | 3.265 | 155.7 tok/s |
+| **24 GB+ (`NVFP4 + FP8 dense`)** | **23.19 GiB** | `0 GiB` | `10,240/10,240` (100%) | **92.30%** | — | `0.04638` | 3.267 | **251.3 tok/s** |
+| **16 GB Headless** | **15.12 GiB** | `6 GiB` | `6,691/10,240` (65.3% / 76.9%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **175.5 tok/s** |
+| **16 GB Monitor / DWM** | **14.11 GiB** | `7 GiB` | `6,100/10,240` (59.6% / 72.2%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **176.4 tok/s** |
+| **12 GB Headless** | **11.71 GiB** | `9 GiB` | `4,918/10,240` (48.0% / 62.0%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **139.5 tok/s** |
+| **12 GB Monitor / WDDM** | **10.15 GiB** | `11 GiB` | `3,972/10,240` (38.8% / 53.5%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **114.9 tok/s** |
+| **10 GB Class** | **8.75 GiB** | `12 GiB` | `3,144/10,240` (30.7% / 45.6%) | **92.30%** | `91.59%` (`1.1%` skip) | `0.04638` | 3.267 | **100.9 tok/s** |
+| **8 GB Class** | **7.78 GiB** | `14 GiB` | `2,316/10,240` (22.6% / 37.6%) | **92.30%** | `87.23%` (`5.5%` skip) | `0.04638` | 3.267 | **91.6 tok/s** |
+
+*(Measured on RTX PRO 6000 PCIe Gen5 x16 with VRAM/RAM caps; consumer PCIe Gen4 x8–x16 cards retain the exact same 0.00% skipped-weight fidelity with proportionally lower rescue-DMA bandwidth.)*
 
 ---
 

@@ -592,7 +592,7 @@ pub fn plan_qwen4_profile(
             expert_ram_mb,
             ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
         }
-    } else {
+    } else if usable_gib >= 12.0 && hw.total_vram_bytes > (13.0 * GIB) as u64 {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
         // Allow up to 10 GB Tier-1 Pinned RAM on 24-32 GB+ hosts so 100% of remaining experts stay off NVMe.
         let est_pool_mb = ((usable_gib - 3.9).max(7.5) * 1024.0) as usize;
@@ -619,6 +619,34 @@ pub fn plan_qwen4_profile(
             expert_vram_mb,
             expert_ram_mb,
             ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
+        }
+    } else {
+        // 12 GB GPU class (RTX 3060 12GB / 4070 / 4070S / 5070 / RX 6700 XT, ~10-11.5 GiB usable VRAM):
+        // ~3.5 GiB fixed (FP8 dense + lm_head + DFlash2 + elastic 16K->128K KV + 1 lane) + 5.4-7.4 GiB NVFP4
+        // expert pool (~32-42% VRAM) + up to 12 GB Tier-1 Pinned RAM (zero NVMe on 24-32 GB+ hosts, 100% lossless NVFP4!).
+        let est_pool_mb = ((usable_gib - 3.6).max(5.4) * 1024.0) as usize;
+        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(5_400, 7_400);
+        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 4, 12) * 1024;
+        Qwen4Profile {
+            tier_label: "12 GB class (TideLM 2-pass DMA overlap, NVFP4 + Pinned RAM, elastic 16K->128K KV)",
+            backend: hw.backend,
+            model_dir,
+            dflash2_dir,
+            drafter,
+            max_seq: 131_072,
+            kv_initial_tokens: 16_384,
+            max_tokens: 131_072,
+            lanes: 1,
+            prefill_chunk: 256,
+            moe_native: false,
+            vision_max_tokens: 768,
+            prefix_cache_mib: 256,
+            prefix_cache_convs: 2,
+            dense_prec: "fp8",
+            lm_head_prec: "fp8",
+            expert_vram_mb,
+            expert_ram_mb,
+            ple_ram_mb: if avail_ram_gib >= 16.0 { 256 } else { 64 },
         }
     }
 }
@@ -1067,5 +1095,27 @@ mod tests {
 
         let qwen_env = render_qwen4_dotenv(&spark_hw, &ps_qwen);
         assert!(qwen_env.contains("SMALLTIDE_VRAM_PRESSURE=0"));
+
+        // 12 GB display-attached GPU (e.g. RTX 4070 / 5070 12GB + 32 GB RAM): ~6.8 GB VRAM + 12 GB Pinned RAM
+        let p_12g = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "NVIDIA GeForce RTX 5070".into(),
+                total_vram_bytes: gb(12.0),
+                usable_vram_bytes: gb(10.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(24.0),
+            },
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert!(p_12g.tier_label.contains("12 GB"));
+        assert_eq!(p_12g.lanes, 1);
+        assert_eq!(p_12g.max_seq, 131_072);
+        assert_eq!(p_12g.kv_initial_tokens, 16_384);
+        assert!(p_12g.expert_vram_mb >= 6_000 && p_12g.expert_vram_mb <= 7_200);
+        assert_eq!(p_12g.expert_ram_mb, 12_288);
+        assert_eq!(p_12g.ple_ram_mb, 256);
     }
 }

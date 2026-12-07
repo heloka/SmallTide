@@ -178,6 +178,15 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     pub slot_tables_gpu: Vec<DeviceBuf>,
     /// Mirror of GPU slot tables on host (`[layer][expert] -> slot or MISSING_SLOT`).
     slot_tables_host: Vec<Vec<u32>>,
+    /// Dedicated 1 KB GPU slot tables for 2-Pass Hit/Rescue compute-DMA overlap:
+    /// - `rescue_only_st_gpu`: maps ONLY rescued misses -> rescue ring slots (`MISSING_SLOT` elsewhere)
+    /// - `merged_st_gpu`: union of `slot_tables_gpu[layer]` + rescued misses (passed to `moe_post_rows`)
+    /// Because `slot_tables_gpu[layer]` is never mutated during rescues, Pass 1 (VRAM hits) runs on
+    /// `compute_stream` completely in parallel with `copy_stream` rescue DMAs, with zero `clear_rescues`!
+    pub rescue_only_st_gpu: DeviceBuf,
+    pub merged_st_gpu: DeviceBuf,
+    rescue_only_st_host: Vec<u32>,
+    merged_st_host: Vec<u32>,
     /// Reverse map of Tier-0a resident slots (`slot -> (layer, expert)`).
     vram_slot_owner: Vec<Option<(usize, usize)>>,
     /// Tier-1 Host RAM warm slabs: pinned chunks (zero-copy PCIe DMA!) + optional pageable overflow.
@@ -277,6 +286,11 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             slot_tables_gpu.push(backend.alloc_device(num_experts * 4)?);
             vram_bytes += num_experts * 4;
         }
+        let rescue_only_st_gpu = backend.alloc_device(num_experts * 4)?;
+        let merged_st_gpu = backend.alloc_device(num_experts * 4)?;
+        vram_bytes += 2 * num_experts * 4;
+        let rescue_only_st_host = vec![MISSING_SLOT; num_experts];
+        let merged_st_host = vec![MISSING_SLOT; num_experts];
 
         // Tier-1 RAM warm pool: allocate pinned 128-slab chunks (~216 MiB each) for zero-copy PCIe DMA,
         // falling back to pageable RAM only if the OS pinned-memory cap is reached.
@@ -623,6 +637,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             ring_cap,
             slot_tables_gpu,
             slot_tables_host,
+            rescue_only_st_gpu,
+            merged_st_gpu,
+            rescue_only_st_host,
+            merged_st_host,
             vram_slot_owner,
             ram_pinned_chunks,
             ram_pinned_cap,
@@ -816,23 +834,27 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
     }
 
-    /// Tries to stage missed experts across `rows` rows (`route_host[r*16..r*16+16]`: 8 ids + 8 f32 weights)
-    /// into the Tier-0b Rescue Ring in a single pass using the active TideLM rescue policy
-    /// (`Threshold` + `MUST_THRESHOLD` + `rescue_budget`, `Exact`, or `Disabled`).
+    /// Stages missed experts across `rows` rows (`route_host[r*16..r*16+16]`: 8 ids + 8 f32 weights)
+    /// into the Tier-0b Rescue Ring on `stream` (`copy_stream`) WITHOUT mutating `slot_tables_gpu[layer]`,
+    /// uploading:
+    /// - `self.rescue_only_st_gpu` (ONLY rescued misses -> rescue ring slots) for Pass-2 Rescue MoE
+    /// - `self.merged_st_gpu` (union of resident VRAM hits + rescued misses) for `moe_post_rows`
     ///
-    /// Returns `Ok(Some(temp_mapped))` if all selected rescues fit in `ring_cap` (fast single-launch
-    /// GPU MoE path where `moe_post_rows` / `moe_decode_post` automatically renormalizes skipped slots!),
-    /// or `Ok(None)` without mutating slot tables if misses overflow `ring_cap`.
-    pub fn try_ensure_routed_in_vram(
+    /// Because `slot_tables_gpu[layer]` stays immutable, `compute_stream` can run Pass-1 VRAM-Hit MoE
+    /// completely in parallel with `copy_stream` rescue DMAs, and zero `clear_rescues` H2D is needed!
+    ///
+    /// Returns `Ok(Some(n_rescued))` when all selected rescues fit in `ring_cap`, or `Ok(None)` if
+    /// misses overflow `ring_cap` in `Exact` mode.
+    pub fn try_stage_rescues_split(
         &mut self,
         layer: usize,
         route_host: &[u32],
         rows: usize,
         stream: Stream,
-    ) -> Result<Option<Vec<usize>>> {
+    ) -> Result<Option<usize>> {
         if self.all_resident {
             self.stats.vram_hits += (rows * 8) as u64;
-            return Ok(Some(Vec::new()));
+            return Ok(Some(0));
         }
 
         // First pass: gather unique missed experts with their max routing weight across rows,
@@ -962,10 +984,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         self.step_rescues_used += selected.len();
 
         if selected.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(0));
         }
 
-        let mut temp_mapped = Vec::with_capacity(selected.len());
+        self.rescue_only_st_host.fill(MISSING_SLOT);
+        self.merged_st_host
+            .copy_from_slice(&self.slot_tables_host[layer]);
+
+        let mut n_mapped = 0usize;
         let mut dma_used = 0usize;
         for (k, &(e, wt)) in selected.iter().enumerate() {
             let ring_slot = (self.vram_cap + k) as u32;
@@ -999,30 +1025,48 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 }
                 ExpertTier::VramResident(_) => continue,
             }
-            self.slot_tables_host[layer][e] = ring_slot;
+            self.rescue_only_st_host[e] = ring_slot;
+            self.merged_st_host[e] = ring_slot;
             self.events.push(layer, e, EV_RESCUE, wt, None);
-            temp_mapped.push(e);
+            n_mapped += 1;
         }
 
-        // Upload updated slot table from slot 0 (`off = 0`) of `slot_update_pinned`.
+        if n_mapped == 0 {
+            return Ok(Some(0));
+        }
+
+        // Upload `rescue_only_st_gpu` (slot 0) and `merged_st_gpu` (slot 1) on `copy_stream`.
         let st_bytes = self.num_experts * 4;
         unsafe {
             let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
-            let src = std::slice::from_raw_parts(
-                self.slot_tables_host[layer].as_ptr() as *const u8,
+            let r_src = std::slice::from_raw_parts(
+                self.rescue_only_st_host.as_ptr() as *const u8,
                 st_bytes,
             );
-            dst[..st_bytes].copy_from_slice(src);
+            let m_src = std::slice::from_raw_parts(
+                self.merged_st_host.as_ptr() as *const u8,
+                st_bytes,
+            );
+            dst[..st_bytes].copy_from_slice(r_src);
+            dst[st_bytes..2 * st_bytes].copy_from_slice(m_src);
         }
         self.backend.memcpy_h2d_async(
-            self.slot_tables_gpu[layer],
+            self.rescue_only_st_gpu,
             0,
             self.slot_update_pinned,
             0,
             st_bytes,
             stream,
         )?;
-        Ok(Some(temp_mapped))
+        self.backend.memcpy_h2d_async(
+            self.merged_st_gpu,
+            0,
+            self.slot_update_pinned,
+            st_bytes,
+            st_bytes,
+            stream,
+        )?;
+        Ok(Some(n_mapped))
     }
 
     /// Records routing heat and ensures every unique routed expert in `expert_ids` is mapped in
@@ -1996,6 +2040,8 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         for &b in &self.slot_tables_gpu {
             let _ = self.backend.free_device(b);
         }
+        let _ = self.backend.free_device(self.rescue_only_st_gpu);
+        let _ = self.backend.free_device(self.merged_st_gpu);
         for &(pb, _) in &self.ram_pinned_chunks {
             let _ = self.backend.free_pinned(pb);
         }

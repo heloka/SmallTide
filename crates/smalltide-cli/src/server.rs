@@ -528,6 +528,25 @@ fn max_thinking_tokens() -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
+/// Default thinking-phase temperature for Inkling-2-Mini when the client omits both
+/// `thinking_temperature` and `temperature` (answer phase defaults to `0.6`):
+/// - `SMALLTIDE_THINKING_TEMPERATURE` env override if set
+/// - `1.1` for `*-noloop` variants (GPQA 16K peak plateau `1.1-1.3`, 0 loops)
+/// - `0.9` for stock `Inkling-2-Mini` (GPQA 16K peak `+6.1 pp`, 12x fewer loops)
+fn default_inkling_thinking_temperature() -> f32 {
+    if let Ok(v) = std::env::var("SMALLTIDE_THINKING_TEMPERATURE") {
+        if let Ok(parsed) = v.trim().parse::<f32>() {
+            if parsed.is_finite() && parsed >= 0.0 {
+                return parsed;
+            }
+        }
+    }
+    let is_noloop = std::env::var("SMALLTIDE_MODEL_DIR")
+        .map(|d| d.to_ascii_lowercase().contains("noloop"))
+        .unwrap_or(false);
+    if is_noloop { 1.1 } else { 0.9 }
+}
+
 #[inline]
 fn hash_ngram(w: &[u32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -2703,15 +2722,11 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
-            let env_think_temp = std::env::var("SMALLTIDE_THINKING_TEMPERATURE")
-                .ok()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0);
             let thinking_temperature = req.thinking_temperature.or_else(|| {
                 if req.temperature.is_some() {
                     req.temperature
                 } else {
-                    env_think_temp
+                    Some(default_inkling_thinking_temperature())
                 }
             });
             let stop_strings = parse_stop_strings(&req.stop);

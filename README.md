@@ -56,7 +56,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.3-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.3-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.4-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.4-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
@@ -136,7 +136,7 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 
 - **Prefill & TTFT:** `qwen4` reaches **10,500–11,800 tok/s** HTTP TTFT on RTX PRO 6000 (`49–130 ms` short, `0.79 s` 8K `random`, `12,969 tok/s` warm CLI), **`203–248 ms` short / `4.47–4.76 s` 8K (`~1.8K tok/s`)** on RTX 5070 Ti 16 GB (`14.05 GiB` VRAM, 32 GB RAM, `1.2–5.6%` skipped weight), and **`215–631 ms` short / `6.78–7.66 s` 8K (`~1.2K tok/s`)** on RX 9070 XT 16 GB (Windows 10, 16 GB RAM, monitor on GPU). `inkling2` reaches `74–199 ms` / `0.93 s` (8K) on RTX PRO 6000 and **~1,900 tok/s** (`~1,450+` at 58K) on RX 9070 XT.
 - **Drafters & concurrency:** `qwen4` built-in MTP (`SMALLTIDE_DRAFTER=mtp`, 0 extra download) runs `188–295 tok/s` and batched `c=4` reaches **351.4 tok/s** aggregate at 1M context on RTX PRO 6000. On `inkling2`, †DSpark (`SMALLTIDE_DRAFTER=dspark`) wins on synthetic 8K `random` (`95.0 tok/s` on RX 9070 XT); RTX PRO 6000 multi-lane throughput scales from **160.8 tok/s** (`c=1`) to **527.7 tok/s** (`c=16`).
-- **16 GB adaptive fidelity & community credits:** 16 GB GPUs (NVIDIA RTX 50/40 16 GB & AMD RX 9070 XT / 9060 XT) use TideLM adaptive residency (`qwen4`: Elastic 32K→256K KV — **`92.3%` Top-1 / `99.6%` Top-5 / `0.046` KL / `+0.002` PPL** vs official `36.9 GiB` **FP8 + BF16 dense** reference at `15.0–15.5 GiB` headless [`169–171 tok/s`], identical to `23.2 GiB` 100%-resident NVFP4 with zero paging loss down to `10.2 GiB` / 12 GB via Tier-1 Pinned RAM — see [Qwen4 Quality & VRAM Scaling Study](docs/qwen4-vram-quality-scaling.md) and [Qwen4 Reasoning Benchmarks](docs/qwen4-benchmarks.md); `inkling2`: elastic 32K→192K/128K, **95.9%** verify / **96.2%** single-step top-1 agreement with the exact model). RTX 3090 and DGX Spark / GB10 (`inkling2`) *community* runs courtesy of [@limegreenpeper1](https://x.com/limegreenpeper1) (100% resident; GB10 port via PR #6); RX 9060 XT *community* run measured on Windows 11 with monitor on GPU (`97.3–98.3%` VRAM hit rate, `0.62–2.47%` skipped weight).
+- **12–16 GB adaptive fidelity & community credits:** 12–16 GB GPUs (NVIDIA RTX 50/40/30 12–16 GB & AMD RX 9070 XT / 9060 XT) use TideLM adaptive residency with Hit/Rescue 2-Pass async DMA overlap (`qwen4`: Elastic 16K→128K / 32K→256K KV — **`92.3%` Top-1 / `99.6%` Top-5 / `0.046` KL / `+0.002` PPL** vs official `36.9 GiB` **FP8 + BF16 dense** reference at `15.1 GiB` headless [`175.5 tok/s`], `14.1 GiB` monitor [`176.4 tok/s`], and **`10.2 GiB` / 12 GB [`114.9 tok/s`]** via Tier-1 Pinned DRAM with `0.00%` skipped weight, matching `23.2 GiB` 100%-resident NVFP4 bit-for-bit — see [Qwen4 Quality & VRAM Scaling Study](docs/qwen4-vram-quality-scaling.md) and [Qwen4 Reasoning Benchmarks](docs/qwen4-benchmarks.md); also supports native 3D BF16 Qwen4 checkpoints such as `Qwen/Qwen4-35B-A3B` and `nokeepai/Qwen4-35B-A3B-Unbound` with automatic NVFP4 packing, or `[1, 128]` FP8 via `SMALLTIDE_QWEN4_BF16_EXPERTS=fp8`; `inkling2`: elastic 32K→192K/128K, **95.9%** verify / **96.2%** single-step top-1 agreement with the exact model). RTX 3090 and DGX Spark / GB10 (`inkling2`) *community* runs courtesy of [@limegreenpeper1](https://x.com/limegreenpeper1) (100% resident; GB10 port via PR #6); RX 9060 XT *community* run measured on Windows 11 with monitor on GPU (`97.3–98.3%` VRAM hit rate, `0.62–2.47%` skipped weight).
 
 <details>
 <summary><strong>Details: Multi-Lane Scaling &amp; 16 GB Top-1 Agreement</strong></summary>
@@ -166,8 +166,8 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 
 ## Requirements
 
-- **GPU (16 GB+ VRAM recommended):**
-  - **NVIDIA CUDA:** RTX 50-series / RTX PRO Blackwell (`sm_120`: RTX 5060 Ti 16 GB, 5070 Ti, 5080, 5090, RTX PRO 4000/4500/6000), **DGX Spark / GB10** (`sm_121`, `aarch64` Linux, 128 GB unified memory), RTX 40-series Ada (`sm_89`: RTX 4060 Ti 16 GB, 4070 Ti SUPER, 4080, 4080 SUPER, 4090), or RTX 30-series / Ampere (`sm_86` / `sm_80`: RTX 3090, 3090 Ti, RTX A4000, A5000, A100).
+- **GPU (12–16 GB+ VRAM; 24–32 GB+ system RAM recommended for 12 GB GPUs):**
+  - **NVIDIA CUDA:** RTX 50-series / RTX PRO Blackwell (`sm_120`: RTX 5070 12 GB, 5060 Ti 16 GB, 5070 Ti, 5080, 5090, RTX PRO 4000/4500/6000), **DGX Spark / GB10** (`sm_121`, `aarch64` Linux, 128 GB unified memory), RTX 40-series Ada (`sm_89`: RTX 4070 / 4070 SUPER / 4070 Ti 12 GB, 4060 Ti 16 GB, 4070 Ti SUPER, 4080, 4080 SUPER, 4090), or RTX 30-series / Ampere (`sm_86` / `sm_80`: RTX 3060 12 GB, 3090, 3090 Ti, RTX A4000, A5000, A100).
   - **AMD Radeon RDNA 4:** **RX 9070 XT** (developed & measured here), **RX 9060 XT 16 GB** (verified by community), or **RX 9070 / Radeon AI PRO R9700 32 GB**. See [Supported cards](#supported-cards).
 - **OS:** Windows 11 (64-bit) or Linux (`x86-64` / `aarch64`)
 - **Driver / Runtime:**
