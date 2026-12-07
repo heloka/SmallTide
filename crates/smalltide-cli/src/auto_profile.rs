@@ -379,10 +379,17 @@ pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
     let _ = writeln!(s, "SMALLTIDE_LANES={}", p.lanes);
     let _ = writeln!(s);
     let _ = writeln!(s, "# --- Expert residency (TideLM) ----------------------------------------------------------------");
-    let _ = writeln!(s, "SMALLTIDE_NVFP4_SLOTS=auto");
-    let _ = writeln!(s, "SMALLTIDE_MXFP8_SLOTS=auto");
-    let _ = writeln!(s, "SMALLTIDE_MXFP8_HOST=off");
-    let _ = writeln!(s, "SMALLTIDE_POOL_BUDGET=resident");
+    if is_dgx_spark(hw) {
+        let _ = writeln!(s, "SMALLTIDE_NVFP4_SLOTS=2560");
+        let _ = writeln!(s, "SMALLTIDE_MXFP8_SLOTS=512");
+        let _ = writeln!(s, "SMALLTIDE_MXFP8_HOST=off");
+        let _ = writeln!(s, "SMALLTIDE_POOL_BUDGET=device");
+    } else {
+        let _ = writeln!(s, "SMALLTIDE_NVFP4_SLOTS=auto");
+        let _ = writeln!(s, "SMALLTIDE_MXFP8_SLOTS=auto");
+        let _ = writeln!(s, "SMALLTIDE_MXFP8_HOST=off");
+        let _ = writeln!(s, "SMALLTIDE_POOL_BUDGET=resident");
+    }
     let _ = writeln!(s, "SMALLTIDE_RESIDENT_MARGIN_MB=768");
     let _ = writeln!(s, "SMALLTIDE_RESIDENT_TAIL_MB=512");
     let _ = writeln!(s, "SMALLTIDE_RAM_GB={}", p.ram_gb);
@@ -660,6 +667,10 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
     let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
     let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
+    if is_dgx_spark(hw) {
+        let _ = writeln!(s, "# Avoid false OS pressure evictions from Linux reclaimable page cache on GB10 unified memory.");
+        let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE=0");
+    }
     if p.expert_vram_mb > 0 || p.expert_ram_mb > 0 {
         let _ = writeln!(s, "# TideLM adaptive inline rescue: threshold (recommended) | exact | disabled");
         let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
@@ -1048,5 +1059,13 @@ mod tests {
         assert_eq!(ps_ink.kv_initial_tokens, 524_288);
         assert_eq!(ps_ink.lanes, 8);
         assert_eq!(ps_ink.ram_gb, 2);
+
+        let ink_env = render_dotenv(&spark_hw, &ps_ink);
+        assert!(ink_env.contains("SMALLTIDE_NVFP4_SLOTS=2560"));
+        assert!(ink_env.contains("SMALLTIDE_MXFP8_SLOTS=512"));
+        assert!(ink_env.contains("SMALLTIDE_POOL_BUDGET=device"));
+
+        let qwen_env = render_qwen4_dotenv(&spark_hw, &ps_qwen);
+        assert!(qwen_env.contains("SMALLTIDE_VRAM_PRESSURE=0"));
     }
 }
