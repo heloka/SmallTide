@@ -70,6 +70,9 @@ COPY bench/cloud_bench.sh /opt/smalltide/bench/cloud_bench.sh
 RUN chmod 755 /opt/smalltide/bench/cloud_bench.sh
 COPY docker/entrypoint.sh /usr/local/bin/smalltide-entrypoint
 
+# Include /usr/lib/wsl/lib so WSL2 / SaladCloud hosts exposing /dev/dxg + libdxcore.so work.
+ENV LD_LIBRARY_PATH=/opt/rocm/core-${ROCM}/lib:/usr/lib/wsl/lib
+
 # /data holds .env, the model weights, experts.stide and the learned routing priors.
 WORKDIR /data
 VOLUME /data

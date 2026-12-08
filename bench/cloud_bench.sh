@@ -61,6 +61,17 @@ cd "$DATA_DIR"
 
 log() { echo "[cloud-bench $(date -u +%H:%M:%S)] $*"; }
 
+# On WSL2 / SaladCloud AMD nodes, /dev/kfd is absent and ROCm routes via /dev/dxg + /usr/lib/wsl/lib.
+if [[ ! -e /dev/kfd && -e /dev/dxg ]]; then
+    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
+        export HSA_ENABLE_DXG_DETECTION="${HSA_ENABLE_DXG_DETECTION:-1}"
+        if [[ -d /usr/lib/wsl/lib && ":${LD_LIBRARY_PATH:-}:" != *":/usr/lib/wsl/lib:"* ]]; then
+            export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        log "WSL2 /dev/dxg detected for AMD HIP; enabled HSA_ENABLE_DXG_DETECTION=$HSA_ENABLE_DXG_DETECTION"
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # 1. Hardware Fingerprint (NVIDIA CUDA or AMD ROCm HIP)
 # ---------------------------------------------------------------------------
@@ -367,7 +378,7 @@ cleanup
 if [[ "$KEEP_ALIVE" == "1" ]]; then
     log "Benchmark complete! Serving $REPORT_TXT and $REPORT_JSON on 0.0.0.0:$STATUS_PORT (stop container in SaladCloud when done)."
     exec python3 - "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" <<'PYEOF'
-import http.server, socketserver, sys
+import http.server, socket, socketserver, sys
 txt_path, json_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -381,10 +392,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(data)
     def log_message(self, *args): pass
 
-class ReuseTCPServer(socketserver.TCPServer):
+class ReuseTCPServerV6(socketserver.TCPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+        super().server_bind()
+
+class ReuseTCPServerV4(socketserver.TCPServer):
     allow_reuse_address = True
 
-with ReuseTCPServer(("0.0.0.0", port), Handler) as httpd:
+try:
+    httpd = ReuseTCPServerV6(("::", port), Handler)
+except OSError:
+    httpd = ReuseTCPServerV4(("0.0.0.0", port), Handler)
+
+with httpd:
     httpd.serve_forever()
 PYEOF
 fi

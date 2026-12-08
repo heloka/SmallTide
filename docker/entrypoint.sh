@@ -39,8 +39,25 @@ ensure_env() {
     log "Created $DATA/.env from $(basename "$tpl"); edit it to tune, then restart."
 }
 
+configure_wsl_dxg() {
+    if [[ ! -e /dev/kfd && -e /dev/dxg ]]; then
+        export HSA_ENABLE_DXG_DETECTION="${HSA_ENABLE_DXG_DETECTION:-1}"
+        if [[ -d /usr/lib/wsl/lib && ":${LD_LIBRARY_PATH:-}:" != *":/usr/lib/wsl/lib:"* ]]; then
+            export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        log "WSL2 /dev/dxg detected (no /dev/kfd); using HSA_ENABLE_DXG_DETECTION=$HSA_ENABLE_DXG_DETECTION"
+    fi
+}
+
 check_devices() {
-    [[ -e /dev/kfd ]] || die "/dev/kfd is missing: start the container with --device /dev/kfd --device /dev/dri"
+    if [[ -e /dev/kfd && -d /dev/dri ]]; then
+        return 0
+    fi
+    if [[ -e /dev/dxg ]]; then
+        configure_wsl_dxg
+        return 0
+    fi
+    [[ -e /dev/kfd ]] || die "/dev/kfd (and WSL2 /dev/dxg) is missing: start with --device /dev/kfd --device /dev/dri (Linux) or --device /dev/dxg (WSL2)"
     [[ -d /dev/dri ]] || die "/dev/dri is missing: start the container with --device /dev/kfd --device /dev/dri"
 }
 
@@ -88,6 +105,7 @@ fi
 
 case "$command" in
     cloud-bench)
+        configure_wsl_dxg
         export SMALLTIDE_APP_DIR="$APP"
         export BENCH_DATA_DIR="${BENCH_DATA_DIR:-$DATA}"
         export BENCH_KEEP_ALIVE="${BENCH_KEEP_ALIVE:-1}"
