@@ -28,8 +28,11 @@ pub struct Qwen4EngineConfig {
     pub dflash2_dir: Option<PathBuf>,
     /// Enable Qwen4's built-in 1-layer QSA+MoE MTP drafter (uses `mtp.*` inside `model_dir`).
     pub enable_mtp: bool,
-    /// Number of speculative tokens drafted per step by MTP (`1..=7`, default `3`).
+    /// Maximum number of speculative tokens drafted per step by MTP (`1..=7`, default `5`).
     pub mtp_k: usize,
+    /// Cumulative probability floor for Adaptive-K MTP early stopping (`0.0` = fixed `mtp_k`,
+    /// e.g. `0.40` stops drafting early when `prod(p_draft) < 0.40`).
+    pub mtp_conf: f32,
     pub max_seq: usize,
     /// Initial shared KV pool capacity in tokens for Elastic KV (`0` = static full `max_seq`).
     /// When `< max_seq` and VRAM cannot hold 100% experts + full `max_seq` KV simultaneously,
@@ -50,7 +53,8 @@ impl Qwen4EngineConfig {
             model_dir: model_dir.into(),
             dflash2_dir: None,
             enable_mtp: false,
-            mtp_k: 3,
+            mtp_k: 6,
+            mtp_conf: 0.35,
             max_seq: 32_768,
             kv_initial_tokens: 32_768,
             lanes: 1,
@@ -309,6 +313,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 ecfg.prefill_chunk.max(16),
                 ecfg.dense_precision,
                 ecfg.mtp_k,
+                ecfg.mtp_conf,
                 compute_stream,
             )?)
         } else {
@@ -1760,12 +1765,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         &mut self,
         lane: usize,
         anchor: u32,
-        n_draft: usize,
+        max_draft: usize,
     ) -> Result<Vec<u32>> {
         let pos0 = self.lanes[lane].pos;
-        let m = n_draft + 1;
         let hc_h = self.cfg.hc_hidden_size();
-        self.ensure_kv_pages_for(lane, pos0 + m)?;
+        self.ensure_kv_pages_for(lane, pos0 + max_draft + 1)?;
 
         let t_draft = std::time::Instant::now();
         let drafts = self.mtp.as_mut().unwrap().draft_greedy_lane(
@@ -1774,11 +1778,13 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &self.sc,
             lane,
             anchor,
-            n_draft,
+            max_draft,
             self.compute_stream,
         )?;
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
+        let n_draft = drafts.len();
+        let m = n_draft + 1;
         let t_ver = std::time::Instant::now();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);
@@ -1868,17 +1874,16 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         &mut self,
         lane: usize,
         anchor: u32,
-        n_draft: usize,
+        max_draft: usize,
         temperature: f32,
         top_p: f32,
         top_k: usize,
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
         let pos0 = self.lanes[lane].pos;
-        let m = n_draft + 1;
         let hc_h = self.cfg.hc_hidden_size();
         let vocab = self.cfg.vocab_size;
-        self.ensure_kv_pages_for(lane, pos0 + m)?;
+        self.ensure_kv_pages_for(lane, pos0 + max_draft + 1)?;
 
         let t_draft = std::time::Instant::now();
         let (drafts, q_dists) = self.mtp.as_mut().unwrap().draft_sampled_lane(
@@ -1887,7 +1892,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &self.sc,
             lane,
             anchor,
-            n_draft,
+            max_draft,
             temperature,
             top_p,
             top_k,
@@ -1896,6 +1901,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         )?;
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
+        let n_draft = drafts.len();
+        let m = n_draft + 1;
         let t_ver = std::time::Instant::now();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);

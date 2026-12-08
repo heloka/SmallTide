@@ -89,7 +89,11 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
     let mut mtp_k: usize = std::env::var("SMALLTIDE_MTP_K")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(3);
+        .unwrap_or(6);
+    let mut mtp_conf: f32 = std::env::var("SMALLTIDE_MTP_CONF")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.35);
     let mut max_seq: usize = std::env::var("SMALLTIDE_MAX_SEQ")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -164,6 +168,10 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
             }
             "--mtp-k" if i + 1 < args.len() => {
                 mtp_k = args[i + 1].parse().unwrap_or(mtp_k);
+                i += 2;
+            }
+            "--mtp-conf" if i + 1 < args.len() => {
+                mtp_conf = args[i + 1].parse().unwrap_or(mtp_conf);
                 i += 2;
             }
             "--max-seq" if i + 1 < args.len() => {
@@ -262,6 +270,7 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
         }
     }
     cfg.mtp_k = mtp_k.clamp(1, 7);
+    cfg.mtp_conf = if mtp_conf.is_finite() { mtp_conf.clamp(0.0, 0.999) } else { 0.0 };
     cfg.max_seq = max_seq;
     cfg.kv_initial_tokens = kv_initial_tokens;
     cfg.lanes = lanes.max(1);

@@ -249,6 +249,12 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
     }
+    // Tag AutoGraph with `(rows, record_conv_hist)` so Adaptive-K MTP (`m = 2..8`) keeps an
+    // independent cached CuGraphExec per verify width instead of thrashing 400+ node params/step.
+    backend.tag_auto_graph(
+        stream,
+        0x5157_4E34_0000_0000u64 | (rows as u64) | ((record_conv_hist as u64) << 16),
+    );
     if record_conv_hist {
         if let Some(ref v) = sc.verify {
             // Batch all QSA ik_tail snapshots into 1 single kernel launch inside the CUDA Graph!

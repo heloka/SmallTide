@@ -372,6 +372,8 @@ pub struct Qwen4MtpDrafter<B: ComputeBackend> {
     /// Snapshot of MTP `ik_tail` right after draft step `k = 0` for exact rollback after `k >= 1`.
     ik_tail_snap: DeviceBuf,
     pub draft_k: usize,
+    /// Cumulative draft confidence floor (`0.0` = fixed `draft_k`, `> 0.0` = Adaptive-K early stop).
+    pub min_cum_prob: f32,
     pub vram_bytes: usize,
 }
 
@@ -391,6 +393,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         max_rows: usize,
         dense_prec: DensePrecision,
         draft_k: usize,
+        min_cum_prob: f32,
         stream: Stream,
     ) -> Result<Self> {
         let t0 = Instant::now();
@@ -472,12 +475,25 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             + max_rows * (cfg.hidden_size + hc_h) * 4
             + cfg.indexer_compress_ratio * cfg.indexer_head_dim * 4;
 
-        eprintln!(
-            "[qwen4-mtp] Loaded native MTP head (K={}, 1x QSA + 256 NVFP4 experts) in {:.2}s ({:.2} GiB VRAM)",
-            draft_k,
-            t0.elapsed().as_secs_f64(),
-            vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
+        let k_clamped = draft_k.clamp(1, 7);
+        let conf_clamped = if min_cum_prob.is_finite() {
+            min_cum_prob.clamp(0.0, 0.999)
+        } else {
+            0.0
+        };
+        if conf_clamped > 0.0 && k_clamped > 1 {
+            eprintln!(
+                "[qwen4-mtp] Loaded native MTP head (K=1..={k_clamped} adaptive conf={conf_clamped:.2}, 1x QSA + 256 NVFP4 experts) in {:.2}s ({:.2} GiB VRAM)",
+                t0.elapsed().as_secs_f64(),
+                vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            eprintln!(
+                "[qwen4-mtp] Loaded native MTP head (K={k_clamped}, 1x QSA + 256 NVFP4 experts) in {:.2}s ({:.2} GiB VRAM)",
+                t0.elapsed().as_secs_f64(),
+                vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
 
         Ok(Self {
             backend,
@@ -503,7 +519,8 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             tmp_emb,
             tmp_wid,
             ik_tail_snap,
-            draft_k: draft_k.clamp(1, 7),
+            draft_k: k_clamped,
+            min_cum_prob: conf_clamped,
             vram_bytes,
         })
     }
@@ -566,6 +583,10 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         }
         self.backend
             .memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+        self.backend.tag_auto_graph(
+            stream,
+            0x4D54_5034_0000_0000u64 | (rows as u64) | ((compute_logits_last as u64) << 8),
+        );
 
         // 2. `prepare_inputs`:
         //    hn = rmsnorm_1plus(widened_in, pre_fc_norm_hidden [8192]) -> [rows * 4, H]
@@ -957,7 +978,67 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         let hc_h = cfg.hc_hidden_size();
         let row_bytes = hc_h * 4;
         let vocab = cfg.vocab_size;
+        let adaptive = self.min_cum_prob > 0.0 && n_draft > 1;
         let mut drafts = Vec::with_capacity(n_draft);
+
+        let greedy_one_row = |backend: &B, sc: &Qwen4Scratch<B>| -> Result<(u32, f32)> {
+            if !adaptive {
+                backend.argmax_rows_fast(sc.argmax_ids, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+                let mut raw = [0u8; 4];
+                backend.memcpy_d2h_sync(&mut raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
+                return Ok((u32::from_le_bytes(raw), 1.0));
+            }
+            const FILTER_CAP: usize = 256;
+            let fbuf = sc.logits_filter_buf;
+            let row_max = fbuf.slice(0, 4);
+            let scratch = fbuf.slice(4, 32 * 4);
+            let d2h_base = 33 * 4;
+            let counts = fbuf.slice(d2h_base, 4);
+            let out_idx = fbuf.slice(d2h_base + 4, FILTER_CAP * 4);
+            let out_val = fbuf.slice(d2h_base + 4 + FILTER_CAP * 4, FILTER_CAP * 4);
+            backend.logits_filter_rows(
+                out_idx,
+                out_val,
+                counts,
+                row_max,
+                scratch,
+                sc.logits,
+                1,
+                vocab,
+                12.0,
+                FILTER_CAP,
+                stream,
+            )?;
+            let d2h_bytes = (1 + 2 * FILTER_CAP) * 4;
+            let mut raw = [0u8; (1 + 2 * FILTER_CAP) * 4];
+            backend.memcpy_d2h_sync(&mut raw, fbuf.slice(d2h_base, d2h_bytes), 0, stream)?;
+            let word = |w: usize| u32::from_le_bytes(raw[w * 4..(w + 1) * 4].try_into().unwrap());
+            let cnt = word(0) as usize;
+            if cnt > 0 && cnt <= FILTER_CAP {
+                let mut best_id = word(1);
+                let mut best_v = f32::from_bits(word(1 + FILTER_CAP));
+                for j in 1..cnt {
+                    let v = f32::from_bits(word(1 + FILTER_CAP + j));
+                    if v > best_v {
+                        best_v = v;
+                        best_id = word(1 + j);
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for j in 0..cnt {
+                    let v = f32::from_bits(word(1 + FILTER_CAP + j));
+                    sum_exp += (v - best_v).exp();
+                }
+                let p_max = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                Ok((best_id, p_max))
+            } else {
+                // >256 tokens within 12 nats of max => very flat/uncertain distribution, stop after this draft.
+                backend.argmax_rows_fast(sc.argmax_ids, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+                let mut id_raw = [0u8; 4];
+                backend.memcpy_d2h_sync(&mut id_raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
+                Ok((u32::from_le_bytes(id_raw), 0.0))
+            }
+        };
 
         // k = 0: exact target `pending_widened` + `anchor` -> commits exact MTP slot `pos0 - 1`!
         let pend = self.lanes[lane].pending_widened;
@@ -969,30 +1050,20 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             self.ik_tail_snap.size_bytes / 4,
             stream,
         )?;
-        self.backend
-            .argmax_rows_fast(sc.argmax_ids, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
-        let mut raw = [0u8; 4];
-        self.backend
-            .memcpy_d2h_sync(&mut raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
-        let mut cur_tok = u32::from_le_bytes(raw);
+        let (mut cur_tok, mut cum_p) = greedy_one_row(&*self.backend, sc)?;
         drafts.push(cur_tok);
 
         // k = 1..n_draft: chain MTP's own post-layer-0 `sc.hyper` -> `sc.ple_gv`
         for _k in 1..n_draft {
+            if adaptive && cum_p < self.min_cum_prob {
+                break;
+            }
             self.backend
                 .vec_copy(sc.ple_gv.slice(0, row_bytes), sc.hyper.slice(0, row_bytes), hc_h, stream)?;
             self.forward_mtp_rows(cfg, weights, sc, lane, sc.ple_gv, &[cur_tok], true, stream)?;
-            self.backend.argmax_rows_fast(
-                sc.argmax_ids,
-                sc.argmax_scratch,
-                sc.logits,
-                1,
-                vocab,
-                stream,
-            )?;
-            self.backend
-                .memcpy_d2h_sync(&mut raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
-            cur_tok = u32::from_le_bytes(raw);
+            let (tok_k, p_k) = greedy_one_row(&*self.backend, sc)?;
+            cur_tok = tok_k;
+            cum_p *= p_k;
             drafts.push(cur_tok);
         }
 
@@ -1084,15 +1155,29 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             stream,
         )?;
         let (mut cur_tok, q0) = sample_one_row(&*self.backend, sc, rng_state)?;
+        let mut cum_p = q0
+            .iter()
+            .find(|&&(id, _)| id == cur_tok)
+            .map(|&(_, p)| p)
+            .unwrap_or(0.0);
         drafts.push(cur_tok);
         q_dists.push(q0);
 
         for _k in 1..n_draft {
+            if self.min_cum_prob > 0.0 && cum_p < self.min_cum_prob {
+                break;
+            }
             self.backend
                 .vec_copy(sc.ple_gv.slice(0, row_bytes), sc.hyper.slice(0, row_bytes), hc_h, stream)?;
             self.forward_mtp_rows(cfg, weights, sc, lane, sc.ple_gv, &[cur_tok], true, stream)?;
             let (tok_k, qk) = sample_one_row(&*self.backend, sc, rng_state)?;
+            let p_k = qk
+                .iter()
+                .find(|&&(id, _)| id == tok_k)
+                .map(|&(_, p)| p)
+                .unwrap_or(0.0);
             cur_tok = tok_k;
+            cum_p *= p_k;
             drafts.push(cur_tok);
             q_dists.push(qk);
         }
