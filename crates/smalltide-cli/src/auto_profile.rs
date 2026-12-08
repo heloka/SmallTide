@@ -543,7 +543,15 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: 512,
         }
     } else if usable_gib >= 19.0 {
-        let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 6, 10) * 1024;
+        // When 100% of experts fit in VRAM (`overflow == 0`), Tier-1 RAM allocates 0 bytes.
+        // If a display-attached / WSL2 24 GB GPU steps down slightly below 100% VRAM via
+        // OOM backoff or elastic KV growth on a 32 GB+ RAM host, 18 GiB budget engages
+        // zero-D2H In-Place Per-Layer LRU (>99% VRAM hit rate, 0 NVMe I/O).
+        let ram_mb = if avail_ram_gib >= 22.0 {
+            18_432
+        } else {
+            safe_ram_gb(avail_ram_gib, 4.0, 6, 10) * 1024
+        };
         let pc_mib = if avail_ram_gib >= 12.0 { 2048 } else { 1024 };
         Qwen4Profile {
             tier_label: "24 GB GPU (~100% resident at 32K, elastic 32K->1M KV)",
@@ -1178,5 +1186,23 @@ mod tests {
             false,
         );
         assert_eq!(p_12g_16ram.expert_ram_mb, 6_144);
+
+        // 24 GB GPU + 32+ GB RAM: 18 GiB In-Place LRU safety net if OOM backoff or elastic KV spills from 100% VRAM
+        let p_24g = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "NVIDIA GeForce RTX 3090".into(),
+                total_vram_bytes: gb(24.0),
+                usable_vram_bytes: gb(22.75),
+                total_ram_bytes: gb(64.0),
+                avail_ram_bytes: gb(55.0),
+            },
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert_eq!(p_24g.expert_vram_mb, 0);
+        assert_eq!(p_24g.expert_ram_mb, 18_432);
+        assert_eq!(p_24g.max_seq, 1_048_576);
     }
 }

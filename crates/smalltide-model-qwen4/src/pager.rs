@@ -281,21 +281,49 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             info.free_vram_bytes.saturating_sub(headroom)
         };
 
+        // Determine VRAM capacity for NVFP4 expert pool, with graceful OOM step-down backoff.
+        // On Windows WDDM / WSL2 GPU-PV or display-attached 24 GB GPUs (e.g. RTX 3090/4090),
+        // `cuMemGetInfo` can report enough free VRAM for a single 16.91 GiB contiguous pool
+        // while `cuMemAlloc` fails with `CUDA_ERROR_OUT_OF_MEMORY` (`CUresult=2`) due to
+        // host display/WDDM contiguous allocation limits or fragmentation. Stepping down by
+        // 512 MiB per retry falls back smoothly to ~90-97% VRAM + Tier-1 In-Place LRU instead
+        // of panicking at startup!
         let all_bytes = total_experts * slab_bytes;
-        let all_resident = vram_budget_bytes >= all_bytes;
-        let (vram_cap, ring_cap) = if all_resident {
-            (total_experts, 0usize)
-        } else {
-            let ring = pager_cfg.rescue_ring_slots.max(16);
-            let ring_bytes = ring * slab_bytes;
-            let avail_for_res = vram_budget_bytes.saturating_sub(ring_bytes);
-            let cap = (avail_for_res / slab_bytes).min(total_experts).max(num_layers * 8);
-            (cap, ring)
+        let min_vram_cap = num_layers * 8;
+        let backoff_step_bytes: usize = 512 * 1024 * 1024;
+        let mut budget_bytes = vram_budget_bytes;
+        let (expert_pool, all_resident, vram_cap, ring_cap, pool_bytes) = loop {
+            let all_res = budget_bytes >= all_bytes;
+            let (cap, ring) = if all_res {
+                (total_experts, 0usize)
+            } else {
+                let ring = pager_cfg.rescue_ring_slots.max(16);
+                let ring_bytes = ring * slab_bytes;
+                let avail_for_res = budget_bytes.saturating_sub(ring_bytes);
+                let cap = (avail_for_res / slab_bytes)
+                    .min(total_experts)
+                    .max(min_vram_cap);
+                (cap, ring)
+            };
+            let pool_slots = cap + ring;
+            let pool_bytes = pool_slots * slab_bytes;
+            match backend.alloc_device(pool_bytes) {
+                Ok(buf) => break (buf, all_res, cap, ring, pool_bytes),
+                Err(err) => {
+                    if cap <= min_vram_cap {
+                        return Err(err);
+                    }
+                    let next_budget = pool_bytes.saturating_sub(backoff_step_bytes);
+                    eprintln!(
+                        "[qwen4-tide] VRAM pool alloc ({:.2} GiB, {} slots) failed ({err}); stepping down to {:.2} GiB and retrying...",
+                        pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        pool_slots,
+                        next_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                    );
+                    budget_bytes = next_budget;
+                }
+            }
         };
-
-        let pool_slots = vram_cap + ring_cap;
-        let pool_bytes = pool_slots * slab_bytes;
-        let expert_pool = backend.alloc_device(pool_bytes)?;
         let mut vram_bytes = pool_bytes;
 
         let mut slot_tables_gpu = Vec::with_capacity(num_layers);
