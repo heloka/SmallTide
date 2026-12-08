@@ -125,7 +125,7 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 | Engine (ver) | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX PRO 6000** (96 GB, CUDA, 1M ctx) | **192.0** | **402.0** | **788.7** | **416.5** | **271.3** | **495.7** | **487.5** |
-| ⚡ `qwen4` (`v0.3.4`) | **RTX 3090** (24 GB, CUDA `sm_86`, Linux, 1M ctx) | **116.7** | **231.9** | **163.0** | **220.4** | **335.5** | **312.0** | **290.5** |
+| ⚡ `qwen4` (`v0.3.4`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, 1M ctx) | **122.9** | **241.2** | **385.8** | **218.4** | **356.3** | **321.4** | **308.2** |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 32 GB RAM, 256K ctx) | **133.7** | **199.4** | **334.8** | **204.9** | **159.1** | **258.0** | **264.0** |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX 4070 Ti** (12 GB, CUDA `sm_89`, PCIe 4.0 x16, 32 GB RAM, 128K ctx) | **109.6** | **138.4** | **214.9** | **147.3** | **126.4** | **176.6** | **182.7** |
 | ⚡ `qwen4` (`v0.3.4`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, 1M ctx) | **60.6** | **120.1** | **219.1** | **101.6** | **79.8** | **161.7** | **228.8** |
@@ -188,7 +188,7 @@ The CUDA release embeds multi-arch `.cubin` kernels (`sm_120`, `sm_89`, `sm_86`,
 | **RTX 5070 / 4070 Ti / 4070 S / 4070 / 3060 (12 GB)** | CUDA `sm_120` / `sm_89` / `sm_86` | `auto-profile --qwen4` | **Measured on RTX 4070 Ti 12 GB (PCIe 4.0 x16, 32 GB RAM):** Qwen4 **110–215 tok/s** at **128K** ctx (`10.31 GiB` VRAM, In-Place LRU, `0.00%` skipped weight, `0` NVMe reads). |
 | **RTX 5080 / 5070 Ti / 5060 Ti (16 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | **Measured on RTX 5070 Ti 16 GB (PCIe 4.0 x16, 32 GB RAM):** Qwen4 **134–335 tok/s** at **256K** ctx (`12.86 GiB` VRAM, In-Place LRU, `0.00%` skipped weight, `0` NVMe reads). |
 | **RTX 4080 / 4070 Ti SUPER / 4060 Ti (16 GB)** | CUDA `sm_89` | `.env.{inkling2,qwen4}.cuda-16gb-{monitor,headless}` | Target 16 GB Ada Lovelace profile (native FP8 unpack + Tensor Core MMA; Qwen4: **256K** ctx). |
-| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | **Measured on RTX 3090 24 GB (`sm_86`):** Qwen4 **117–336 tok/s** (100% resident, `21.09 GiB` VRAM, elastic **1M** ctx); Inkling-2: 100% resident, elastic 32K→192K. |
+| **RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 (24 GB)** | CUDA `sm_89` / `sm_86` / `sm_120` | `.env.{inkling2,qwen4}.cuda-24gb` | **Measured on RTX 3090 24 GB (`sm_86`):** Qwen4 **123–386 tok/s** (100% resident, `21.09 GiB` VRAM, elastic **1M** ctx); Inkling-2: 100% resident, elastic 32K→192K. |
 | **RTX 5090 (32 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-5090` | Inkling-2: 100% resident, 256K BF16 dense; Qwen4: **1M** ctx, 2 lanes (TideLM VRAM + pinned RAM, or 256K 100% VRAM). |
 | **RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120` | `.env.{inkling2,qwen4}.rtx-pro-6000` | **Developed & measured on this card** (Inkling-2: 156–303 tok/s; Qwen4: **192–789 tok/s**). |
 | **DGX Spark / NVIDIA GB10 (128 GB unified)** | CUDA `sm_121` | `.env.{inkling2,qwen4}.dgx-spark` | **Verified on GB10** (100% resident; Qwen4: **61–229 tok/s** at **1M** ctx; Inkling-2: 46–92 tok/s). |
