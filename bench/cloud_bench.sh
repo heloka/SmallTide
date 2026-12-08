@@ -247,10 +247,14 @@ done
 # ---------------------------------------------------------------------------
 PEAK_VRAM_MIB="$(read_vram_used_mib)"
 
-python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" <<'PYEOF'
+APP_VER=""
+if [[ -f "$APP_DIR/VERSION" ]]; then
+    APP_VER="$(tr -d '[:space:]' < "$APP_DIR/VERSION")"
+fi
+python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" "$APP_VER" <<'PYEOF'
 import glob, json, os, re, sys
 
-out_dir, report_txt, report_json, engine, backend_label, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file = sys.argv[1:13]
+out_dir, report_txt, report_json, engine, backend_label, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file, app_ver = sys.argv[1:14]
 
 order = ["prose", "code", "edit", "thinking", "random", "angry-birds", "mario"]
 results = {}
@@ -281,7 +285,8 @@ if os.path.exists(log_file):
 vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() and int(vram_mib) > 0 else 0
 vram_str = f"{vram_gb_round} GB, " if vram_gb_round else ""
 setup = f"**{gpu_name}** ({vram_str}{backend_label}, {pcie}, {ram_gb} GB RAM)"
-row = f"| `{engine}` | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
+eng_cell = f"`{engine}` (`v{app_ver}`)" if app_ver else f"`{engine}`"
+row = f"| {eng_cell} | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
 
 lines = [
     "=" * 80,
