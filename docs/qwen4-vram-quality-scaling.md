@@ -15,7 +15,9 @@ This document measures exact token-level fidelity (**Top-1 / Top-5 agreement**, 
    - Matches `23.12 GiB` 100%-resident NVFP4 down to the fifth decimal place: **`92.30%` Top-1, `99.61%` Top-5, `KL = 0.04638`, `PPL = 3.267` (`+0.002` vs `3.265` FP8+BF16)** at **`230.2 tok/s`** with In-Place Per-Layer LRU (`95.7%` live VRAM hit rate, `0` NVMe reads).
 2. **Zero paging degradation down to `7.4–10.2 GiB` (8–12 GB GPUs) with In-Place Per-Layer LRU on 32 GB+ DRAM hosts:**
    - Holding the full `16.91 GiB` NVFP4 expert shadow in Tier-1 Pinned DRAM enables **In-Place Per-Layer LRU** (missed experts DMA directly into unused LRU resident slots on `copy_stream` with `0` D2H eviction and 2-Pass compute-DMA overlap), boosting live VRAM hit rates to **`88.8–92.1%` at 12 GB** (`78.4%` even at 8 GB) while preserving the exact **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** at **`230.2 → 220.0 → 199.4 → 185.4 → 158.9 → 127.2 tok/s`**!
-   - **Verified on real consumer 12 GB hardware:** an **NVIDIA GeForce RTX 4070 Ti (12 GB, PCIe Gen4 x16, 31.5 GB RAM)** runs full Qwen4-35B-A3B-NVFP4 in **`10.33 GiB` real VRAM** (`41.7%` VRAM + `100%` Pinned RAM In-Place LRU, `0` NVMe reads, `0.00%` skipped weight) at **`98.3` prose / `127.3` code / `128.6` thinking / `193.0` edit / `163.2` mario tok/s** (`90.0–96.5%` live VRAM hit rate).
+   - **Verified on real consumer 12–16 GB hardware (PCIe Gen4 x16, 31.5 GB RAM, `0` NVMe reads, `0.00%` skipped weight):**
+     - **RTX 5070 Ti (16 GB, `12.86 GiB` VRAM, `59.6%` VRAM + `100%` Pinned RAM In-Place LRU):** **`133.7` prose / `199.4` code / `204.9` thinking / `334.8` edit / `264.0` mario tok/s** (`95.5–98.7%` live VRAM hit rate).
+     - **RTX 4070 Ti (12 GB, `10.31 GiB` VRAM, `41.7%` VRAM + `100%` Pinned RAM In-Place LRU):** **`109.6` prose / `138.4` code / `147.3` thinking / `214.9` edit / `182.7` mario tok/s** (`89.5–96.4%` live VRAM hit rate).
 3. **Graceful decline on tight 16 GB system RAM hosts (`6–11 GB` RAM pool cap):**
    - Only the coldest Tier-2 NVMe tail is threshold-gated (`t=0.10`), staying **≥ 90% Top-1** (`99.2–99.7%` Top-5) against the full `36.92 GiB` FP8+BF16 reference down to **`13.6 GiB` real VRAM** (`91.91%` at `14.5 GiB`, `91.01%` at `14.2 GiB`, `90.24%` at `13.6 GiB`, `87.93%` at `13.1 GiB`).
 
@@ -71,7 +73,7 @@ When `SMALLTIDE_EXPERT_RAM_MB ≥ 18432` (auto-selected by `auto-profile` whenev
 | **10 GB Class** | **8.78 GiB** | `16.9 GiB` | `3,144/10,240` (30.7% / **84.5%**) | **92.30%** | `91.59%` (`1.1%` skip) | `0.04638` | 3.267 | **158.9 tok/s** |
 | **8 GB Class** | **7.43 GiB** | `16.9 GiB` | `2,316/10,240` (22.6% / **78.4%**) | **92.30%** | `87.23%` (`5.5%` skip) | `0.04638` | 3.267 | **127.2 tok/s** |
 
-*(Emulated sweep measured on RTX PRO 6000 PCIe Gen5 x16 with VRAM caps; real consumer **RTX 4070 Ti 12 GB** [PCIe Gen4 x16, 31.5 GB RAM, `10.33 GiB` VRAM] verified at **`98.3` prose / `127.3` code / `128.6` thinking / `193.0` edit / `163.2` mario tok/s** with `90.0–96.5%` live VRAM hit rate, `0` NVMe reads, and `0.00%` skipped weight.)*
+*(Emulated sweep measured on RTX PRO 6000 PCIe Gen5 x16 with VRAM caps; real consumer PCIe Gen4 x16 cards with 31.5 GB RAM verified at **`133.7–334.8 tok/s`** on **RTX 5070 Ti 16 GB** [`12.86 GiB` VRAM, `95.5–98.7%` hit] and **`109.6–214.9 tok/s`** on **RTX 4070 Ti 12 GB** [`10.31 GiB` VRAM, `89.5–96.4%` hit], both with `0` NVMe reads and `0.00%` skipped weight.)*
 
 ---
 
