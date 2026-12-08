@@ -403,6 +403,13 @@ struct KernelTable {
     qwen4_gdn_chunk_recur_f32: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_prefill_f32: Option<CuFunction>,
     qwen4_hc_down_inj_fp8_f32: Option<CuFunction>,
+    qwen4_hc_inject_moe_f32: Option<CuFunction>,
+    qwen4_router_topk8_group_256: Option<CuFunction>,
+    vec_copy_batch_f32: Option<CuFunction>,
+    qwen4_gdn_recurrent_rollback_batch_f32: Option<CuFunction>,
+    gemv_multi_wmma_n8_nw4: Option<CuFunction>,
+    gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
+    qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
 }
 unsafe impl Send for KernelTable {}
 unsafe impl Sync for KernelTable {}
@@ -661,6 +668,13 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_gdn_chunk_recur_f32",
     "smalltide_qwen4_gdn_conv1d_silu_prefill_f32",
     "smalltide_qwen4_hc_down_inj_fp8_f32",
+    "smalltide_qwen4_hc_inject_moe_f32",
+    "smalltide_qwen4_router_topk8_group_256",
+    "smalltide_vec_copy_batch_f32",
+    "smalltide_qwen4_gdn_recurrent_rollback_batch_f32",
+    "smalltide_gemv_multi_wmma_n8_nw4",
+    "smalltide_gemv_fp8_swiglu_xstream_kw",
+    "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
 ];
 
 struct SegTimer {
@@ -1258,6 +1272,13 @@ impl CudaBackend {
             qwen4_gdn_chunk_recur_f32: load_fn("smalltide_qwen4_gdn_chunk_recur_f32"),
             qwen4_gdn_conv1d_silu_prefill_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_prefill_f32"),
             qwen4_hc_down_inj_fp8_f32: load_fn("smalltide_qwen4_hc_down_inj_fp8_f32"),
+            qwen4_hc_inject_moe_f32: load_fn("smalltide_qwen4_hc_inject_moe_f32"),
+            qwen4_router_topk8_group_256: load_fn("smalltide_qwen4_router_topk8_group_256"),
+            vec_copy_batch_f32: load_fn("smalltide_vec_copy_batch_f32"),
+            qwen4_gdn_recurrent_rollback_batch_f32: load_fn("smalltide_qwen4_gdn_recurrent_rollback_batch_f32"),
+            gemv_multi_wmma_n8_nw4: load_fn("smalltide_gemv_multi_wmma_n8_nw4"),
+            gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
+            qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
         };
 
         // The streaming GEMV sizes its shared memory to the rows it serves (up to 96 KB; the
@@ -1925,6 +1946,12 @@ impl CudaBackend {
                         && chunk.iter().all(|sg| {
                             !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0
                         });
+                    let can_fp8_n8 = r >= 2
+                        && r <= 8
+                        && !no_wmma
+                        && self.kernels.gemv_multi_wmma_n8.is_some()
+                        && env_cached("SMALLTIDE_WMMA_N8").map_or(true, |v| v.trim() != "0")
+                        && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 8 == 0 && sg.k_cols % 64 == 0);
                     let can_wmma_bf16 = r >= 4
                         && !no_wmma
                         && chunk
@@ -1953,13 +1980,11 @@ impl CudaBackend {
                         && env_cached("SMALLTIDE_GEMV_NO_XSTREAM").is_none()
                         && chunk.iter().all(|sg| sg.is_bf16 && sg.k_cols % 32 == 0)
                         && (r as usize) * max_k * 2 <= 96 * 1024;
-                    // f32 segments, at most 8 rows: cap at <= 48 KB so we never trigger Blackwell's
-                    // >48 KB dynamic SMEM carveout flush (~50 us/call!) on rows=8, K=2048 (64 KB)!
+                    // Zero-SMEM double-buffered __ldg multi-segment F32 GEMV (`rows <= 8`, any `k_cols % 4 == 0`).
                     let can_f32_few = r <= 8
                         && stream_on
                         && self.kernels.gemv_multi_f32_few.is_some()
-                        && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_none() && sg.k_cols % 4 == 0)
-                        && (r as usize) * max_k * 4 <= 48 * 1024;
+                        && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_none() && sg.k_cols % 4 == 0);
                     // 9..64 rows over BF16 weights: weights streamed per warp, the rows' activations
                     // (rounded to BF16 into a scratch here, once per distinct input) staged span by
                     // span (kernels/stream_ops.cuh, hstream).
@@ -2032,7 +2057,7 @@ impl CudaBackend {
                     } else if can_f32_few {
                         let warps = 2u32;
                         let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
-                        self.launch_shared(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, r * max_k as u32 * 4, &mut args, stream, "gemv_multi_f32_few")?;
+                        self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
                     } else if can_xstream {
                         let target = 2 * self.summary.sm_count.max(1) as u32;
                         let mut warps = 16u32;
@@ -2122,6 +2147,39 @@ impl CudaBackend {
                         self.launch(self.kernels.gemv_multi_bf16_mstream, (a.total_rows.div_ceil(32), 1, 1), 128, &mut args, stream, "gemv_multi_bf16_mstream")?;
                     } else if can_stream {
                         self.launch(self.kernels.gemv_multi_bf16_stream, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "gemv_multi_bf16_stream")?;
+                    } else if can_fp8_n8 {
+                        let n_tiles8 = a.total_rows.div_ceil(8);
+                        let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(64);
+                        let target = 2 * self.summary.sm_count.max(1) as u32;
+                        if n_tiles8 >= 4 * target
+                            && self.kernels.gemv_multi_wmma_n8_nw4.is_some()
+                            && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
+                        {
+                            // Wide matrices (e.g. lm_head [248320, 2048], Gdn QKV+Z [12288, 2048]):
+                            // 4 independent warps/block = 32 rows/block, ZERO SMEM, ZERO __syncthreads(), 3-ahead __ldg!
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n8_nw4,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                128,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n8_nw4",
+                            )?;
+                        } else {
+                            let want = match env_cached("SMALLTIDE_WMMA_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                                Some(v) => v.clamp(1, 8),
+                                None => if n_tiles8 <= 128 { 8u32 } else if n_tiles8 <= 512 { 4u32 } else { 2u32 },
+                            };
+                            let kw = want.min((min_k / 64).max(1));
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n8,
+                                (n_tiles8, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n8",
+                            )?;
+                        }
                     } else if can_wmma_fp8 {
                         let kfn = if r <= 16 {
                             self.kernels.gemv_multi_wmma
@@ -3381,6 +3439,19 @@ impl ComputeBackend for CudaBackend {
         let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k)];
         if k_cols % 32 == 0 && env_cached("SMALLTIDE_GEMM_SCALAR").is_none() {
+            if rows >= 2
+                && rows <= 8
+                && n_rows % 8 == 0
+                && k_cols % 64 == 0
+                && self.kernels.gemv_multi_wmma_n8.is_some()
+                && env_cached("SMALLTIDE_WMMA_N8").map_or(true, |v| v.trim() != "0")
+            {
+                return self.gemv_multi_impl(
+                    &[GemvSegment { w: w_fp8, row_scales: Some(row_scales), x, y, n_rows, k_cols, is_bf16: false }],
+                    Some(rows as u32),
+                    stream,
+                );
+            }
             if rows <= 16 {
                 let use_n8 = rows <= 8
                     && k_cols % 64 == 0
@@ -3467,6 +3538,19 @@ impl ComputeBackend for CudaBackend {
     fn gemm_fp8_rows_decode(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
         if rows > 8 || k_cols % 16 != 0 {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
+        }
+        if rows >= 2
+            && n_rows % 8 == 0
+            && k_cols % 64 == 0
+            && self.kernels.gemv_multi_wmma_n8.is_some()
+            && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()
+            && env_cached("SMALLTIDE_WMMA_N8").map_or(true, |v| v.trim() != "0")
+        {
+            return self.gemv_multi_impl(
+                &[GemvSegment { w: w_fp8, row_scales: Some(row_scales), x, y, n_rows, k_cols, is_bf16: false }],
+                Some(rows as u32),
+                stream,
+            );
         }
         if rows >= 4 && k_cols % 32 == 0 && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none() {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
@@ -5048,16 +5132,24 @@ impl ComputeBackend for CudaBackend {
             arg(&mut pwd), arg(&mut psd), arg(&mut pwi), arg(&mut psi),
             arg(&mut r), arg(&mut nd), arg(&mut ni), arg(&mut k),
         ];
-        let use_wmma = rows >= 2 && rows <= 8 && k_cols % 64 == 0 && n_down % 8 == 0 && n_inj % 8 == 0;
-        let (gx, blk) = if use_wmma {
+        if rows >= 4
+            && rows <= 8
+            && k_cols % 64 == 0
+            && n_down % 8 == 0
+            && n_inj % 8 == 0
+        {
             let kw = (k / 64).clamp(1, 16);
-            ((nd + ni) / 8, kw * 32)
-        } else if rows == 1 {
-            (nd + ni, 128u32)
-        } else {
-            ((nd + ni).div_ceil(2), 256u32)
-        };
-        self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (gx, 1, 1), blk, &mut args, stream, "qwen4_hc_down_inj_fp8_f32")
+            return self.launch(
+                self.kernels.qwen4_hc_down_inj_fp8_f32,
+                ((nd + ni) / 8, 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "qwen4_hc_down_inj_fp8_f32",
+            );
+        }
+        // rows 1..3: 1 output row per block (272 blocks on 188 SMs -> 100% SM saturation, 512B coalesced loads!)
+        self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (nd + ni, 1, 1), 256, &mut args, stream, "qwen4_hc_down_inj_fp8_f32")
     }
 
     fn gemm_fp8_multi_rows(
@@ -5130,6 +5222,290 @@ impl ComputeBackend for CudaBackend {
             self.gemm_fp8_rows(y, x, w, sc, rows, n, k_cols, stream)?;
         }
         Ok(())
+    }
+
+    fn qwen4_router_moe_rows_grouped_256(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        num_experts: usize,
+        rows: usize,
+        norm_topk_prob: bool,
+        mp: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 16 || self.kernels.qwen4_router_topk8_group_256.is_none() {
+            self.qwen4_router_softmax_topk8(route, router_logits, num_experts, rows, 16, norm_topk_prob, stream)?;
+            return self.qwen4_moe_rows_grouped_256(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, mp, stream);
+        }
+        let (mut w, mut pr, mut rt, mut rl, mut stb) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(slot_table)?,
+        );
+        let (mut ne, mut nr, mut norm_flag) = (num_experts as u32, rows as u32, norm_topk_prob as u32);
+        let (mut xo, mut xi, mut nn) = (self.dev_ptr(xscratch)?, self.dev_ptr(x)?, (rows * mp.hidden_size) as u32);
+        let mut gargs = [
+            arg(&mut w), arg(&mut pr), arg(&mut rt), arg(&mut rl), arg(&mut stb),
+            arg(&mut ne), arg(&mut nr), arg(&mut norm_flag), arg(&mut xo), arg(&mut xi), arg(&mut nn),
+        ];
+        self.launch(self.kernels.qwen4_router_topk8_group_256, (1, 1, 1), 256, &mut gargs, stream, "qwen4_router_topk8_group_256")?;
+        let n_work = (rows * 8) as u32;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 0.0f32, 0.0f32);
+        let mut args = [arg(&mut a), arg(&mut x16), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut gc), arg(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(64), 1), 128, &mut args, stream, "moe_w13_grouped_wmma2")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, self.dev_ptr(mid)?, self.dev_ptr(pool)?, w, pr, 0u64);
+        let mut args2 = [arg(&mut a2), arg(&mut bm), arg(&mut c2), arg(&mut d2), arg(&mut e2), arg(&mut f2), arg(&mut st), arg(&mut h), arg(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(64), 1), 128, &mut args2, stream, "moe_w2_grouped_wmma2")
+    }
+
+    fn qwen4_hc_inject_moe(
+        &self,
+        hyper: DeviceBuf,
+        moe_tmp: DeviceBuf,
+        slot_table: DeviceBuf,
+        route: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        scratch_block_out: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.kernels.qwen4_hc_inject_moe_f32.is_none() {
+            self.moe_post_rows(scratch_block_out, moe_tmp, slot_table, route, rows, hidden, stream)?;
+            return self.qwen4_hc_inject(hyper, scratch_block_out, inj_raw, next_norm, shared_add, rows, hc_count, hidden, stream);
+        }
+        let (mut ph, mut pmt, mut pst, mut prt, mut pi) = (
+            self.dev_ptr(hyper)?,
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(inj_raw)?,
+        );
+        let (mut pno, mut pnw, mut ep) = match next_norm {
+            Some((no, nw, eps)) => (self.dev_ptr(no)?, self.dev_ptr(nw)?, eps),
+            None => (0u64, 0u64, 1e-6f32),
+        };
+        let (mut psho, mut pshg) = match shared_add {
+            Some((so, sg)) => (self.dev_ptr(so)?, self.dev_ptr(sg)?),
+            None => (0u64, 0u64),
+        };
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [
+            arg(&mut ph), arg(&mut pmt), arg(&mut pst), arg(&mut prt), arg(&mut pi),
+            arg(&mut pno), arg(&mut pnw), arg(&mut psho), arg(&mut pshg),
+            arg(&mut r), arg(&mut c), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(self.kernels.qwen4_hc_inject_moe_f32, (c, r, 1), 256, &mut args, stream, "qwen4_hc_inject_moe_f32")
+    }
+
+    fn vec_copy_batch(&self, items: &[(DeviceBuf, DeviceBuf, usize)], stream: Stream) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if self.kernels.vec_copy_batch_f32.is_none() || items.len() == 1 {
+            for &(dst, src, n) in items {
+                self.vec_copy(dst, src, n, stream)?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ItemC {
+            dst: CuDevicePtr,
+            src: CuDevicePtr,
+            n: u32,
+            _pad: u32,
+        }
+        #[repr(C)]
+        struct ArgsC {
+            items: [ItemC; 48],
+            count: u32,
+        }
+        let empty = ItemC { dst: 0, src: 0, n: 0, _pad: 0 };
+        for chunk in items.chunks(48) {
+            let mut a = ArgsC { items: [empty; 48], count: chunk.len() as u32 };
+            for (i, &(dst, src, n)) in chunk.iter().enumerate() {
+                a.items[i] = ItemC { dst: self.dev_ptr(dst)?, src: self.dev_ptr(src)?, n: n as u32, _pad: 0 };
+            }
+            let mut args = [arg(&mut a)];
+            self.launch(self.kernels.vec_copy_batch_f32, (a.count, 1, 1), 256, &mut args, stream, "vec_copy_batch_f32")?;
+        }
+        Ok(())
+    }
+
+    fn qwen4_gdn_recurrent_rollback_batch(
+        &self,
+        scratch_out: DeviceBuf,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if layers.is_empty() || rows == 0 {
+            return Ok(());
+        }
+        if self.kernels.qwen4_gdn_recurrent_rollback_batch_f32.is_none() {
+            for &(ssm, qkv, beta, g) in layers {
+                self.qwen4_gdn_recurrent(scratch_out, ssm, ssm, qkv, beta, g, num_k_heads, num_v_heads, rows, stream)?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdnArgsC {
+            ssm: [CuDevicePtr; 32],
+            qkv: [CuDevicePtr; 32],
+            beta: [CuDevicePtr; 32],
+            g: [CuDevicePtr; 32],
+            n_layers: u32,
+        }
+        for chunk in layers.chunks(32) {
+            let mut a = GdnArgsC { ssm: [0; 32], qkv: [0; 32], beta: [0; 32], g: [0; 32], n_layers: chunk.len() as u32 };
+            for (i, &(ssm, qkv, beta, g)) in chunk.iter().enumerate() {
+                a.ssm[i] = self.dev_ptr(ssm)?;
+                a.qkv[i] = self.dev_ptr(qkv)?;
+                a.beta[i] = self.dev_ptr(beta)?;
+                a.g[i] = self.dev_ptr(g)?;
+            }
+            let (mut nk, mut nv, mut nr) = (num_k_heads as u32, num_v_heads as u32, rows as u32);
+            let mut args = [arg(&mut a), arg(&mut nk), arg(&mut nv), arg(&mut nr)];
+            self.launch(
+                self.kernels.qwen4_gdn_recurrent_rollback_batch_f32,
+                (nv, 8, a.n_layers),
+                128,
+                &mut args,
+                stream,
+                "qwen4_gdn_recurrent_rollback_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn gemm_fp8_swiglu_rows(
+        &self,
+        y: DeviceBuf,
+        g: DeviceBuf,
+        u: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows <= 8
+            && k_cols % 64 == 0
+            && self.kernels.gemv_fp8_swiglu_xstream_kw.is_some()
+            && env_cached("SMALLTIDE_SWIGLU_FUSE").map_or(true, |v| v.trim() != "0")
+        {
+            let (mut py, mut pg, mut pu, mut pw, mut psc) = (
+                self.dev_ptr(y)?,
+                self.dev_ptr(g)?,
+                self.dev_ptr(u)?,
+                self.dev_ptr(w_fp8)?,
+                self.dev_ptr(row_scales)?,
+            );
+            let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+            let n_tiles8 = n.div_ceil(8);
+            let want = if n_tiles8 <= 64 { 8u32 } else { 4u32 };
+            let kw = want.min((k / 64).max(1));
+            let k_chunk = k.min(512);
+            let shared = (m * (k_chunk + 8) * 2).next_multiple_of(16);
+            let mut args = [arg(&mut py), arg(&mut pg), arg(&mut pu), arg(&mut pw), arg(&mut psc), arg(&mut m), arg(&mut n), arg(&mut k)];
+            return self.launch_shared(
+                self.kernels.gemv_fp8_swiglu_xstream_kw,
+                (n_tiles8, 1, 1),
+                kw * 32,
+                shared,
+                &mut args,
+                stream,
+                "gemv_fp8_swiglu_xstream_kw",
+            );
+        }
+        self.silu_mul(g, g, u, rows * k_cols, stream)?;
+        if rows == 1 {
+            self.gemv_fp8(y, g, w_fp8, row_scales, n_rows, k_cols, stream)
+        } else if rows <= 8 {
+            self.gemm_fp8_rows_decode(y, g, w_fp8, row_scales, rows, n_rows, k_cols, stream)
+        } else {
+            self.gemm_fp8_rows(y, g, w_fp8, row_scales, rows, n_rows, k_cols, stream)
+        }
+    }
+
+    fn qwen4_gdn_conv1d_silu_gate(
+        &self,
+        out: DeviceBuf,
+        state: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        hist: Option<DeviceBuf>,
+        beta_out: DeviceBuf,
+        g_out: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        dim: usize,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 || self.kernels.qwen4_gdn_conv1d_silu_gate_f32.is_none() {
+            self.qwen4_gdn_conv1d_silu(out, state, x, weight, hist, dim, rows, stream)?;
+            return self.qwen4_gdn_gate(beta_out, g_out, a_raw, b_raw, a_log, dt_bias, num_v_heads, rows, stream);
+        }
+        let (mut po, mut ps, mut px, mut pw, mut ph) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.opt_dev_ptr(hist)?,
+        );
+        let (mut pb, mut pg, mut pa, mut pbr, mut pal, mut pdt) = (
+            self.dev_ptr(beta_out)?,
+            self.dev_ptr(g_out)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut d, mut nv, mut r) = (dim as u32, num_v_heads as u32, rows as u32);
+        let mut args = [
+            arg(&mut po), arg(&mut ps), arg(&mut px), arg(&mut pw), arg(&mut ph),
+            arg(&mut pb), arg(&mut pg), arg(&mut pa), arg(&mut pbr), arg(&mut pal), arg(&mut pdt),
+            arg(&mut d), arg(&mut nv), arg(&mut r),
+        ];
+        self.launch(
+            self.kernels.qwen4_gdn_conv1d_silu_gate_f32,
+            (d.div_ceil(256) + 1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "qwen4_gdn_conv1d_silu_gate_f32",
+        )
     }
 
     fn kv_store_fp8_rows(&self, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, k_in: DeviceBuf, v_in: DeviceBuf, n_kv_heads: usize, max_seq: usize, head_dim: usize, pos0: usize, rows: usize, is_local: bool, page_table: Option<DeviceBuf>, v_q4: bool, stream: Stream) -> Result<()> {

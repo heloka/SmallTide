@@ -652,11 +652,11 @@ extern "C" __global__ void smalltide_gemm_f32_rows_few_ldg(
     }
 }
 
-// The same for up to 8 f32 segments (each with its own activations): a block serves
-// blockDim / 32 output rows of ONE segment; blocks are numbered segment after segment.
-// Grid (sum over segments of ceil(n_rows / (blockDim / 32))), shared m_rows * max k_cols * 4 bytes.
+// Zero-SMEM double-buffered __ldg multi-segment F32 GEMV for up to 8 rows (`1 <= m_rows <= 8`, any `k_cols % 4 == 0`).
+// Fuses `in_proj_a + in_proj_b` (30 launches/step) and `shared_expert_gate + router_w` (40 launches/step)
+// with ZERO shared memory, ZERO barriers, and ZERO >48 KB carveout flush!
+// Grid (sum over segments of ceil(n_rows / (blockDim / 32))), block W * 32.
 extern "C" __global__ void smalltide_gemv_multi_f32_few(GemvMultiArgs a, uint32_t m_rows) {
-    extern __shared__ __align__(16) float xs_f[];
     const uint32_t rows_per_block = blockDim.x >> 5;
     uint32_t si = a.n_seg, blk0 = 0u;
     #pragma unroll
@@ -668,28 +668,65 @@ extern "C" __global__ void smalltide_gemv_multi_f32_few(GemvMultiArgs a, uint32_
     }
     if (si >= a.n_seg) return;
     const GemvSeg sg = a.seg[si];
-    const uint32_t bm = min(8u, m_rows);
-    const uint32_t units = (bm * sg.k_cols) >> 2;
-    {
-        const uint8_t* xsrc = reinterpret_cast<const uint8_t*>(sg.x);
-        uint8_t* xdst = reinterpret_cast<uint8_t*>(xs_f);
-        for (uint32_t u = threadIdx.x; u < units; u += blockDim.x) st_cp_async16(xdst + u * 16u, xsrc + u * 16u);
-        st_cp_async_commit();
-    }
     const uint32_t n = (blockIdx.x - blk0) * rows_per_block + (threadIdx.x >> 5);
+    if (n >= sg.n_rows) return;
     const uint32_t lane = threadIdx.x & 31u;
-    const bool active = n < sg.n_rows;
-    const float4* wv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sg.w) + static_cast<size_t>(active ? n : 0u) * sg.k_cols);
+    const uint32_t bm = min(8u, m_rows);
+    const float4* wv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sg.w) + static_cast<size_t>(n) * sg.k_cols);
     const uint32_t nq = sg.k_cols >> 2;
-    float4 a0[GF_PIPE];
+    const float4 zf = make_float4(0, 0, 0, 0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float4 a0[GF_PIPE], a1[GF_PIPE];
     #pragma unroll
     for (uint32_t j = 0u; j < GF_PIPE; ++j) {
-        a0[j] = (active && lane + 32u * j < nq) ? wv[lane + 32u * j] : make_float4(0, 0, 0, 0);
+        a0[j] = (lane + 32u * j < nq) ? __ldg(wv + lane + 32u * j) : zf;
     }
-    st_cp_async_wait(0u);
-    __syncthreads();
-    if (!active) return;
-    st_gemm_f32_few_body(sg.y, xs_f, wv, a0, bm, sg.n_rows, sg.k_cols, n, lane);
+    for (uint32_t i0 = lane; i0 < nq; i0 += 2u * GF_PIPE * 32u) {
+        const uint32_t i1 = i0 + GF_PIPE * 32u;
+        if (i1 < nq) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < GF_PIPE; ++j) a1[j] = (i1 + 32u * j < nq) ? __ldg(wv + i1 + 32u * j) : zf;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+            uint32_t i = i0 + 32u * j;
+            if (i < nq) {
+                #pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (r < bm) {
+                        float4 b = __ldg(reinterpret_cast<const float4*>(sg.x + static_cast<size_t>(r) * sg.k_cols) + i);
+                        acc[r] = fmaf(a0[j].x, b.x, fmaf(a0[j].y, b.y, fmaf(a0[j].z, b.z, fmaf(a0[j].w, b.w, acc[r]))));
+                    }
+                }
+            }
+        }
+        if (i1 >= nq) break;
+        const uint32_t i2 = i0 + 2u * GF_PIPE * 32u;
+        if (i2 < nq) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < GF_PIPE; ++j) a0[j] = (i2 + 32u * j < nq) ? __ldg(wv + i2 + 32u * j) : zf;
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < GF_PIPE; ++j) {
+            uint32_t i = i1 + 32u * j;
+            if (i < nq) {
+                #pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (r < bm) {
+                        float4 b = __ldg(reinterpret_cast<const float4*>(sg.x + static_cast<size_t>(r) * sg.k_cols) + i);
+                        acc[r] = fmaf(a1[j].x, b.x, fmaf(a1[j].y, b.y, fmaf(a1[j].z, b.z, fmaf(a1[j].w, b.w, acc[r]))));
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        if (r < bm) {
+            float s = wave32_sum(acc[r]);
+            if (lane == 0u) sg.y[static_cast<size_t>(r) * sg.n_rows + n] = s;
+        }
+    }
 }
 
 // 9 to 64 rows (several streams decoding together, small prefill chunks): the weights are still
@@ -965,5 +1002,148 @@ extern "C" __global__ void smalltide_gemm_f32_rows_wide(
                 }
             }
         }
+    }
+}
+
+// =================================================================================================
+// Fused `silu(g) * u` + FP8 xstream GEMM for `shared_down_proj` (`1 <= m_rows <= 8`, `k_cols % 64 == 0`).
+// Eliminates all 40 standalone `silu_mul` launches + DRAM round-trips per step!
+// =================================================================================================
+#define FP8_X_KCHUNK 512u
+#define FP8_KW_PIPE 2u
+
+__device__ __forceinline__ void st_fp8_mma_4x(
+    float& d0, float& d1, float& d2, float& d3,
+    uint4 wv, uint4 x0, uint4 x1
+) {
+    st_mma_m16n8k16_f16(d0, d1, d2, d3, x0.x, 0u, x0.y, 0u,
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.x & 0xFFFFu)),
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.x >> 16)), d0, d1, d2, d3);
+    st_mma_m16n8k16_f16(d0, d1, d2, d3, x0.z, 0u, x0.w, 0u,
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.y & 0xFFFFu)),
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.y >> 16)), d0, d1, d2, d3);
+    st_mma_m16n8k16_f16(d0, d1, d2, d3, x1.x, 0u, x1.y, 0u,
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.z & 0xFFFFu)),
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.z >> 16)), d0, d1, d2, d3);
+    st_mma_m16n8k16_f16(d0, d1, d2, d3, x1.z, 0u, x1.w, 0u,
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.w & 0xFFFFu)),
+        decode_fp8x2_half2_bits(static_cast<uint16_t>(wv.w >> 16)), d0, d1, d2, d3);
+}
+
+// Grid: (ceil(n_rows / 8), 1, 1), Block: KW * 32 (KW <= 8),
+// Dynamic SMEM: `m_rows * (min(512, k_cols) + 8) * 2` bytes.
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_fp8_swiglu_xstream_kw(
+    float* __restrict__ y,
+    const float* __restrict__ g_in,
+    const float* __restrict__ u_in,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    extern __shared__ __align__(16) uint16_t xs[];
+    __shared__ float2 s_red[8][32];
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const uint32_t kw = blockDim.x >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const uint32_t n0 = blockIdx.x * 8u;
+    if (n0 >= n_rows) return;
+    const bool n_ok = n0 + g < n_rows;
+    const bool r_ok = g < m_rows;
+    const uint8_t* w_base = w_fp8 + static_cast<size_t>(n_ok ? n0 + g : 0u) * k_cols;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    auto silu_f32_fn = [](float x) -> float {
+        return x / (1.0f + expf(-x));
+    };
+
+    for (uint32_t kc = 0u; kc < k_cols; kc += FP8_X_KCHUNK) {
+        const uint32_t kc_len = min(FP8_X_KCHUNK, k_cols - kc);
+        const uint32_t k_stride = kc_len + 8u;
+        const uint32_t spans = kc_len >> 6;
+        const uint4* w = reinterpret_cast<const uint4*>(w_base + kc) + t;
+
+        uint4 wv0[FP8_KW_PIPE];
+        #pragma unroll
+        for (uint32_t j = 0u; j < FP8_KW_PIPE; ++j) {
+            uint32_t sp = warp + j * kw;
+            wv0[j] = (n_ok && sp < spans) ? __ldg(w + (sp << 2)) : z4;
+        }
+
+        const uint32_t units_per_row = kc_len >> 2;
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const float4* gsrc = reinterpret_cast<const float4*>(g_in + static_cast<size_t>(r) * k_cols + kc);
+            const float4* usrc = reinterpret_cast<const float4*>(u_in + static_cast<size_t>(r) * k_cols + kc);
+            uint2* xdst = reinterpret_cast<uint2*>(xs + static_cast<size_t>(r) * k_stride);
+            for (uint32_t c = tid; c < units_per_row; c += blockDim.x) {
+                float4 gv = __ldg(gsrc + c);
+                float4 uv = __ldg(usrc + c);
+                float a = silu_f32_fn(gv.x) * uv.x;
+                float b = silu_f32_fn(gv.y) * uv.y;
+                float cc = silu_f32_fn(gv.z) * uv.z;
+                float d = silu_f32_fn(gv.w) * uv.w;
+                xdst[c] = make_uint2(pack_f16x2_rn(a, b), pack_f16x2_rn(cc, d));
+            }
+        }
+        __syncthreads();
+
+        const uint4* xr = reinterpret_cast<const uint4*>(xs + static_cast<size_t>(r_ok ? g : 0u) * k_stride) + (t << 1);
+        const uint32_t step = FP8_KW_PIPE * kw;
+        uint4 wv1[FP8_KW_PIPE];
+        for (uint32_t s0 = warp; s0 < spans; s0 += 2u * step) {
+            if (s0 + step < spans) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < FP8_KW_PIPE; ++j) {
+                    uint32_t sp = s0 + step + j * kw;
+                    wv1[j] = (n_ok && sp < spans) ? __ldg(w + (sp << 2)) : z4;
+                }
+            }
+            #pragma unroll
+            for (uint32_t j = 0u; j < FP8_KW_PIPE; ++j) {
+                uint32_t sp = s0 + j * kw;
+                if (sp >= spans) break;
+                uint4 x0 = r_ok ? xr[(sp << 3) + 0u] : z4;
+                uint4 x1 = r_ok ? xr[(sp << 3) + 1u] : z4;
+                st_fp8_mma_4x(d0, d1, d2, d3, wv0[j], x0, x1);
+            }
+            if (s0 + step >= spans) break;
+            if (s0 + 2u * step < spans) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < FP8_KW_PIPE; ++j) {
+                    uint32_t sp = s0 + 2u * step + j * kw;
+                    wv0[j] = (n_ok && sp < spans) ? __ldg(w + (sp << 2)) : z4;
+                }
+            }
+            #pragma unroll
+            for (uint32_t j = 0u; j < FP8_KW_PIPE; ++j) {
+                uint32_t sp = s0 + step + j * kw;
+                if (sp >= spans) break;
+                uint4 x0 = r_ok ? xr[(sp << 3) + 0u] : z4;
+                uint4 x1 = r_ok ? xr[(sp << 3) + 1u] : z4;
+                st_fp8_mma_4x(d0, d1, d2, d3, wv1[j], x0, x1);
+            }
+        }
+        if (kc + FP8_X_KCHUNK < k_cols) __syncthreads();
+    }
+
+    if (kw > 1u) {
+        if (warp > 0u) s_red[warp][lane] = make_float2(d0, d1);
+        __syncthreads();
+        if (warp != 0u) return;
+        for (uint32_t w = 1u; w < kw; ++w) {
+            float2 r = s_red[w][lane];
+            d0 += r.x;
+            d1 += r.y;
+        }
+    }
+    if (r_ok) {
+        const uint32_t c0 = n0 + t * 2u;
+        const uint32_t c1 = c0 + 1u;
+        float* yr = y + static_cast<size_t>(g) * n_rows;
+        if (c0 < n_rows) yr[c0] = d0 * (row_scale ? __ldg(row_scale + c0) : 1.0f);
+        if (c1 < n_rows) yr[c1] = d1 * (row_scale ? __ldg(row_scale + c1) : 1.0f);
     }
 }

@@ -1564,4 +1564,123 @@ pub trait ComputeBackend: Send + Sync {
         }
         Ok(())
     }
+
+    /// Fused 256-expert router softmax+top-8 + `x -> x16` + grouped MoE (`2 <= rows <= 16`).
+    /// Eliminates 40 router launches/step on full-resident GPUs!
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_moe_rows_grouped_256(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        num_experts: usize,
+        rows: usize,
+        norm_topk_prob: bool,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.qwen4_router_softmax_topk8(route, router_logits, num_experts, rows, 16, norm_topk_prob, stream)?;
+        self.qwen4_moe_rows_grouped_256(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, params, stream)
+    }
+
+    /// Fused `moe_post_rows` + gated `shared_out` + `qwen4_hc_inject` + `next_norm` in ONE kernel!
+    /// Eliminates 40 `moe_post_rows` launches + 40 `block_out` DRAM round-trips per step!
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_moe(
+        &self,
+        hyper: DeviceBuf,
+        moe_tmp: DeviceBuf,
+        slot_table: DeviceBuf,
+        route: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        scratch_block_out: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.moe_post_rows(scratch_block_out, moe_tmp, slot_table, route, rows, hidden, stream)?;
+        self.qwen4_hc_inject(hyper, scratch_block_out, inj_raw, next_norm, shared_add, rows, hc_count, hidden, stream)
+    }
+
+    /// Batched `vec_copy` for up to 48 small float buffers in ONE launch (eliminates 50+ rollback/snapshot launches/step!).
+    fn vec_copy_batch(&self, items: &[(DeviceBuf, DeviceBuf, usize)], stream: Stream) -> Result<()> {
+        for &(dst, src, n) in items {
+            self.vec_copy(dst, src, n, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Batched GDN recurrent rollback across all 30 layers in ONE launch (`state_in == state_out`, skips `q` & `out`!).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_recurrent_rollback_batch(
+        &self,
+        scratch_out: DeviceBuf,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], // (ssm, qkv, beta, g)
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        for &(ssm, qkv, beta, g) in layers {
+            self.qwen4_gdn_recurrent(scratch_out, ssm, ssm, qkv, beta, g, num_k_heads, num_v_heads, rows, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Fused `silu(g) * u` + FP8 GEMM (`y = W_fp8 @ (silu(g) * u)`), eliminating standalone `silu_mul`!
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_swiglu_rows(
+        &self,
+        y: DeviceBuf,
+        g: DeviceBuf,
+        u: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.silu_mul(g, g, u, rows * k_cols, stream)?;
+        if rows == 1 {
+            self.gemv_fp8(y, g, w_fp8, row_scales, n_rows, k_cols, stream)
+        } else if rows <= 8 {
+            self.gemm_fp8_rows_decode(y, g, w_fp8, row_scales, rows, n_rows, k_cols, stream)
+        } else {
+            self.gemm_fp8_rows(y, g, w_fp8, row_scales, rows, n_rows, k_cols, stream)
+        }
+    }
+
+    /// Fused GDN `conv1d_silu` + `gdn_gate` in ONE launch (`rows <= 16`, kills 30 launches/step!).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu_gate(
+        &self,
+        out: DeviceBuf,
+        state: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        hist: Option<DeviceBuf>,
+        beta_out: DeviceBuf,
+        g_out: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        dim: usize,
+        num_v_heads: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.qwen4_gdn_conv1d_silu(out, state, x, weight, hist, dim, rows, stream)?;
+        self.qwen4_gdn_gate(beta_out, g_out, a_raw, b_raw, a_log, dt_bias, num_v_heads, rows, stream)
+    }
 }

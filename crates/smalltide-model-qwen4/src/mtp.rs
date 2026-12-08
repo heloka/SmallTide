@@ -730,25 +730,8 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             rows,
             stream,
         )?;
-        self.backend.silu_mul(
-            sc.shared_g,
-            sc.shared_g,
-            sc.shared_u,
-            rows * cfg.shared_expert_intermediate_size,
-            stream,
-        )?;
         self.shared_down_proj
-            .matmul_rows(&*self.backend, sc.shared_out, sc.shared_g, rows, stream)?;
-        self.backend.qwen4_router_softmax_topk8(
-            sc.route,
-            sc.router_logits,
-            cfg.num_experts,
-            rows,
-            16,
-            cfg.norm_topk_prob,
-            stream,
-        )?;
-
+            .matmul_swiglu_rows(&*self.backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
         let moe_params = MoeDispatchParams {
             batch_size: rows,
             hidden_size: h,
@@ -757,9 +740,18 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             weight_dtype: DType::NVFP4,
             expert_stride_bytes: self.slab_bytes,
         };
+        let mut fused_moe_inject = false;
         if rows == 1 {
+            self.backend.qwen4_router_softmax_topk8(
+                sc.route,
+                sc.router_logits,
+                cfg.num_experts,
+                rows,
+                16,
+                cfg.norm_topk_prob,
+                stream,
+            )?;
             let ids_buf = sc.route.slice(0, 32);
-            let wts_buf = sc.route.slice(32, 32);
             self.backend.moe_decode_experts(
                 sc.moe_mid,
                 sc.moe_tmp,
@@ -770,41 +762,35 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
                 moe_params,
                 stream,
             )?;
-            self.backend.moe_decode_post(
-                sc.block_out,
-                sc.moe_tmp,
-                self.slot_table_gpu,
-                ids_buf,
-                wts_buf,
-                cfg.num_experts_per_tok,
-                None,
-                h,
-                stream,
-            )?;
+            fused_moe_inject = true;
         } else if rows <= 16 {
-            self.backend.qwen4_moe_rows_grouped_256(
+            self.backend.qwen4_router_moe_rows_grouped_256(
                 sc.moe_mid,
                 sc.moe_tmp,
                 sc.x_mixed,
                 sc.moe_x16,
                 sc.route,
+                sc.router_logits,
                 self.slot_table_gpu,
                 self.expert_pool,
                 sc.moe_desc,
+                cfg.num_experts,
                 rows,
+                cfg.norm_topk_prob,
                 moe_params,
                 stream,
             )?;
-            self.backend.moe_post_rows(
-                sc.block_out,
-                sc.moe_tmp,
-                self.slot_table_gpu,
+            fused_moe_inject = true;
+        } else {
+            self.backend.qwen4_router_softmax_topk8(
                 sc.route,
+                sc.router_logits,
+                cfg.num_experts,
                 rows,
-                h,
+                16,
+                cfg.norm_topk_prob,
                 stream,
             )?;
-        } else {
             let item_pairs = self
                 .backend
                 .moe_grouped_item_pairs(DType::NVFP4)
@@ -849,17 +835,34 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         } else {
             None
         };
-        self.backend.qwen4_hc_inject(
-            sc.hyper,
-            sc.block_out,
-            sc.hc_inj,
-            next_norm,
-            Some((sc.shared_out, sc.shared_gate)),
-            rows,
-            c,
-            h,
-            stream,
-        )?;
+        if fused_moe_inject {
+            self.backend.qwen4_hc_inject_moe(
+                sc.hyper,
+                sc.moe_tmp,
+                self.slot_table_gpu,
+                sc.route,
+                sc.hc_inj,
+                next_norm,
+                Some((sc.shared_out, sc.shared_gate)),
+                sc.block_out,
+                rows,
+                c,
+                h,
+                stream,
+            )?;
+        } else {
+            self.backend.qwen4_hc_inject(
+                sc.hyper,
+                sc.block_out,
+                sc.hc_inj,
+                next_norm,
+                Some((sc.shared_out, sc.shared_gate)),
+                rows,
+                c,
+                h,
+                stream,
+            )?;
+        }
 
         if compute_logits_last {
             run_hc_pre(&*self.backend, cfg, &self.final_hc_mixer, sc, rows, true, stream)?;

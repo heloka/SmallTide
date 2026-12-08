@@ -2080,48 +2080,51 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
             st.ple.prev_tokens = prev;
             if let Some(ref v) = self.sc.verify {
+                // Batch ALL 41 rollback buffer copies (1 PLE + 30 GDN conv + 10 QSA ik_tail) into 1 launch!
+                let mut copies = Vec::with_capacity(1 + st.gdn.len() + st.qsa.len());
                 let row_bytes = self.cfg.hc_hidden_size() * 4;
                 let n_bytes = st.ple.conv.size_bytes;
-                self.backend.vec_copy(
+                copies.push((
                     st.ple.conv,
                     v.ple_conv_hist.slice(keep * row_bytes, n_bytes),
                     n_bytes / 4,
-                    self.compute_stream,
-                )?;
+                ));
 
                 let gdn_conv_row_bytes = self.cfg.gdn_conv_dim() * 4;
                 let gdn_conv_bytes = (self.cfg.linear_conv_kernel_dim - 1) * gdn_conv_row_bytes;
+                let mut gdn_layers = Vec::with_capacity(st.gdn.len());
                 for (gi, g) in st.gdn.iter().enumerate() {
-                    self.backend.vec_copy(
+                    copies.push((
                         g.conv,
                         v.gdn_conv_hist[gi].slice(keep * gdn_conv_row_bytes, gdn_conv_bytes),
                         gdn_conv_bytes / 4,
-                        self.compute_stream,
-                    )?;
-                    self.backend.qwen4_gdn_recurrent(
-                        self.sc.gdn_out,
-                        g.ssm,
+                    ));
+                    gdn_layers.push((
                         g.ssm,
                         v.gdn_verify_qkv[gi],
                         v.gdn_verify_beta[gi],
                         v.gdn_verify_g[gi],
-                        self.cfg.linear_num_key_heads,
-                        self.cfg.linear_num_value_heads,
-                        keep,
-                        self.compute_stream,
-                    )?;
+                    ));
                 }
+                for (qi, qs) in st.qsa.iter().enumerate() {
+                    copies.push((qs.ik_tail, v.qsa_ik_tail_snap[qi], qs.ik_tail.size_bytes / 4));
+                }
+                self.backend.vec_copy_batch(&copies, self.compute_stream)?;
+
+                // Batch ALL 30 GDN recurrent rollback replays into 1 launch (skips q norm + out store)!
+                self.backend.qwen4_gdn_recurrent_rollback_batch(
+                    self.sc.gdn_out,
+                    &gdn_layers,
+                    self.cfg.linear_num_key_heads,
+                    self.cfg.linear_num_value_heads,
+                    keep,
+                    self.compute_stream,
+                )?;
 
                 let mut qi = 0usize;
                 for lw in &self.weights.layers {
                     if let crate::weights::Qwen4AttnWeights::Qsa(ref qw) = lw.attn {
                         let qs = &st.qsa[qi];
-                        self.backend.vec_copy(
-                            qs.ik_tail,
-                            v.qsa_ik_tail_snap[qi],
-                            qs.ik_tail.size_bytes / 4,
-                            self.compute_stream,
-                        )?;
                         self.backend.qwen4_qsa_indexer(
                             self.sc.qsa_iq,
                             self.sc.qsa_scores,

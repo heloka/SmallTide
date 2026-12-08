@@ -124,6 +124,28 @@ impl Qwen4LinearWeight {
         }
     }
 
+    /// Fused `y = W @ (silu(g) * u)`: uses fused `gemm_fp8_swiglu_rows` on FP8 weights (`rows <= 8`)
+    /// to eliminate standalone `silu_mul` launches + DRAM round-trips!
+    pub fn matmul_swiglu_rows<B: ComputeBackend>(
+        &self,
+        backend: &B,
+        y: DeviceBuf,
+        g: DeviceBuf,
+        u: DeviceBuf,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        match *self {
+            Self::Fp8 { w, scales, n_rows, k_cols } => {
+                backend.gemm_fp8_swiglu_rows(y, g, u, w, scales, rows, n_rows, k_cols, stream)
+            }
+            Self::Bf16 { k_cols, .. } | Self::F32 { k_cols, .. } => {
+                backend.silu_mul(g, g, u, rows * k_cols, stream)?;
+                self.matmul_rows(backend, y, g, rows, stream)
+            }
+        }
+    }
+
     fn free<B: ComputeBackend>(&self, backend: &B) {
         match *self {
             Self::Fp8 { w, scales, .. } => {
@@ -207,11 +229,13 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
         backend.gemv_multi_rows(&bf16_wmma, rows, stream)?;
     }
     if !rest_items.is_empty() {
-        // Dispatch F32 projections (router_w [256,2048], in_proj_a/b [32,2048]) through `gemm_f32_rows`
-        // so `rows <= 8` hits `smalltide_gemm_f32_rows_few` (K_TILE=1024, <= 32 KB SMEM, ZERO Blackwell
-        // >48 KB carveout flush and 15x faster than scalar `gemv_multi_rows`!).
-        for (w, x, y) in rest_items {
-            w.matmul_rows(backend, y, x, rows, stream)?;
+        if rest_segs.len() > 1 && rows <= 8 && rest_segs.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_none() && sg.k_cols % 4 == 0) {
+            // Fuses F32 pairs (`in_proj_a + in_proj_b`, `shared_expert_gate + router_w`) into 1 zero-SMEM launch!
+            backend.gemv_multi_rows(&rest_segs, rows, stream)?;
+        } else {
+            for (w, x, y) in rest_items {
+                w.matmul_rows(backend, y, x, rows, stream)?;
+            }
         }
     }
     Ok(())

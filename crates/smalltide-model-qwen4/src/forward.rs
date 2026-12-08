@@ -251,10 +251,12 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     }
     if record_conv_hist {
         if let Some(ref v) = sc.verify {
-            // Copy QSA ik_tail snapshots AFTER H2D copies so they stay inside the single CUDA Graph!
+            // Batch all QSA ik_tail snapshots into 1 single kernel launch inside the CUDA Graph!
+            let mut snaps = Vec::with_capacity(state.qsa.len());
             for (q, &snap) in state.qsa.iter().zip(v.qsa_ik_tail_snap.iter()) {
-                backend.vec_copy(snap, q.ik_tail, q.ik_tail.size_bytes / 4, stream)?;
+                snaps.push((snap, q.ik_tail, q.ik_tail.size_bytes / 4));
             }
+            backend.vec_copy_batch(&snaps, stream)?;
         }
     }
     backend.qwen4_repeat_hc(sc.hyper, sc.emb_in, rows, c, h, stream)?;
@@ -367,27 +369,47 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 let beta_out = v_ref.map_or(sc.gdn_beta, |v| v.gdn_verify_beta[gi]);
                 let g_out = v_ref.map_or(sc.gdn_g, |v| v.gdn_verify_g[gi]);
                 let ssm_out = v_ref.map_or(gs.ssm, |v| v.gdn_ssm_snap[gi]);
-                backend.qwen4_gdn_conv1d_silu(
-                    qkv_out,
-                    gs.conv,
-                    sc.gdn_qkv,
-                    g.conv1d_w,
-                    hist,
-                    cfg.gdn_conv_dim(),
-                    rows,
-                    stream,
-                )?;
-                backend.qwen4_gdn_gate(
-                    beta_out,
-                    g_out,
-                    sc.gdn_a,
-                    sc.gdn_b,
-                    g.a_log,
-                    g.dt_bias,
-                    cfg.linear_num_value_heads,
-                    rows,
-                    stream,
-                )?;
+                if rows <= 16 {
+                    backend.qwen4_gdn_conv1d_silu_gate(
+                        qkv_out,
+                        gs.conv,
+                        sc.gdn_qkv,
+                        g.conv1d_w,
+                        hist,
+                        beta_out,
+                        g_out,
+                        sc.gdn_a,
+                        sc.gdn_b,
+                        g.a_log,
+                        g.dt_bias,
+                        cfg.gdn_conv_dim(),
+                        cfg.linear_num_value_heads,
+                        rows,
+                        stream,
+                    )?;
+                } else {
+                    backend.qwen4_gdn_conv1d_silu(
+                        qkv_out,
+                        gs.conv,
+                        sc.gdn_qkv,
+                        g.conv1d_w,
+                        hist,
+                        cfg.gdn_conv_dim(),
+                        rows,
+                        stream,
+                    )?;
+                    backend.qwen4_gdn_gate(
+                        beta_out,
+                        g_out,
+                        sc.gdn_a,
+                        sc.gdn_b,
+                        g.a_log,
+                        g.dt_bias,
+                        cfg.linear_num_value_heads,
+                        rows,
+                        stream,
+                    )?;
+                }
                 backend.qwen4_gdn_recurrent(
                     sc.gdn_out,
                     ssm_out,
@@ -579,16 +601,6 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        backend.qwen4_router_softmax_topk8(
-            sc.route,
-            sc.router_logits,
-            cfg.num_experts,
-            rows,
-            16,
-            cfg.norm_topk_prob,
-            stream,
-        )?;
-
         let expert_dtype = pager.expert_dtype;
         let moe_params = MoeDispatchParams {
             batch_size: rows,
@@ -606,6 +618,18 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     .map(|v| v.trim().eq_ignore_ascii_case("rows"))
                     .unwrap_or(false)
             });
+        let fuse_router_moe = pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows && !watch_this;
+        if !fuse_router_moe {
+            backend.qwen4_router_softmax_topk8(
+                sc.route,
+                sc.router_logits,
+                cfg.num_experts,
+                rows,
+                16,
+                cfg.norm_topk_prob,
+                stream,
+            )?;
+        }
         // 2-Pass Hit/Rescue Compute-DMA overlap on paged GPUs (`!all_resident && rows <= 16`):
         // 1. Record `route_ready_event` after router.
         // 2. Immediately queue `shared_mlp` AND (for `rows = 2..=16` grouped WMMA2) Pass-1 VRAM-Hit MoE
@@ -619,8 +643,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         let mut overlapped_overflow: Option<Vec<u32>> = None;
         if !pager.all_resident && rows <= 16 {
             backend.record_event(pager.route_ready_event, stream)?;
-            backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
-            lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             if use_split_overlap {
                 // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` rescue DMAs!
                 let st_gpu = pager.layer_slot_table(layer_idx);
@@ -665,8 +688,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 }
             }
         } else {
-            backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * cfg.shared_expert_intermediate_size, stream)?;
-            lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             if watch_this {
                 let mut r0 = [0u32; 16];
                 backend.memcpy_d2h_sync(
@@ -680,6 +702,9 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         }
         let tp_m0 = sync_mark(prof);
         if prof { t_shared_router += tp_sr0.elapsed().as_secs_f64() * 1000.0; }
+
+        let need_mlp_out_buf = tap_layers.is_some() && tap_mode == DFlashTapMode::MlpOut;
+        let mut fused_moe_st: Option<smalltide_core::DeviceBuf> = None;
 
         if rows == 1 {
             // Single-token decode path: zero-overhead when 100% resident; zero `clear_rescues` on paged GPUs!
@@ -706,20 +731,24 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 moe_params,
                 stream,
             )?;
-            backend.moe_decode_post(
-                sc.block_out,
-                sc.moe_tmp,
-                st_gpu,
-                ids_buf,
-                wts_buf,
-                cfg.num_experts_per_tok,
-                None,
-                h,
-                stream,
-            )?;
+            if need_mlp_out_buf {
+                backend.moe_decode_post(
+                    sc.block_out,
+                    sc.moe_tmp,
+                    st_gpu,
+                    ids_buf,
+                    wts_buf,
+                    cfg.num_experts_per_tok,
+                    None,
+                    h,
+                    stream,
+                )?;
+            } else {
+                fused_moe_st = Some(st_gpu);
+            }
             pager.commit_in_place_lru(layer_idx, staged, stream)?;
         } else if rows <= 16 {
-            // Fast low-row verify path (DFlash2 verify rows=4..8!) using 256-expert GPU grouper + WMMA2!
+            // Fast low-row verify path (DFlash2/MTP verify rows=2..16!) using 256-expert GPU grouper + WMMA2!
             let (fast_rescued, overflow_r_host) = if pager.all_resident {
                 pager.stats.vram_hits += (rows * 8) as u64;
                 (Some(crate::pager::StagedRescues::default()), None)
@@ -748,7 +777,11 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     } else {
                         pager.layer_slot_table(layer_idx)
                     };
-                    backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                    if need_mlp_out_buf {
+                        backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                    } else {
+                        fused_moe_st = Some(st_post);
+                    }
                     pager.commit_in_place_lru(layer_idx, staged, stream)?;
                 } else {
                     let st_gpu = if staged.n_mapped > 0 {
@@ -768,6 +801,23 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                             moe_params,
                             stream,
                         )?;
+                    } else if fuse_router_moe {
+                        backend.qwen4_router_moe_rows_grouped_256(
+                            sc.moe_mid,
+                            sc.moe_tmp,
+                            sc.x_mixed,
+                            sc.moe_x16,
+                            sc.route,
+                            sc.router_logits,
+                            st_gpu,
+                            pager.expert_pool,
+                            sc.moe_desc,
+                            cfg.num_experts,
+                            rows,
+                            cfg.norm_topk_prob,
+                            moe_params,
+                            stream,
+                        )?;
                     } else {
                         backend.qwen4_moe_rows_grouped_256(
                             sc.moe_mid,
@@ -783,7 +833,11 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                             stream,
                         )?;
                     }
-                    backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+                    if need_mlp_out_buf {
+                        backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+                    } else {
+                        fused_moe_st = Some(st_gpu);
+                    }
                     pager.commit_in_place_lru(layer_idx, staged, stream)?;
                 }
             } else {
@@ -922,9 +976,8 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
 
         let tp_m1 = sync_mark(prof);
         if prof { t_moe += tp_m0.elapsed().as_secs_f64() * 1000.0; }
-        // Fuse gated shared expert add directly into `qwen4_hc_inject` (+ precompute NEXT hc_norm)!
+        // Fuse moe_post_rows + gated shared expert add directly into `qwen4_hc_inject_moe` (+ precompute NEXT hc_norm)!
         // (Only materialize standalone `sc.block_out` if diagnostic `MlpOut` tap mode is active.)
-        let need_mlp_out_buf = tap_layers.is_some() && tap_mode == DFlashTapMode::MlpOut;
         let shared_add = if need_mlp_out_buf {
             backend.qwen4_shared_gate_add(sc.block_out, sc.block_out, sc.shared_out, sc.shared_gate, rows, h, stream)?;
             None
@@ -941,7 +994,11 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         } else {
             Some((sc.h_norm, weights.final_hc_mixer.hc_norm, cfg.rms_norm_eps))
         };
-        backend.qwen4_hc_inject(sc.hyper, sc.block_out, sc.hc_inj, next_norm, shared_add, rows, c, h, stream)?;
+        if let Some(st_moe) = fused_moe_st {
+            backend.qwen4_hc_inject_moe(sc.hyper, sc.moe_tmp, st_moe, sc.route, sc.hc_inj, next_norm, shared_add, sc.block_out, rows, c, h, stream)?;
+        } else {
+            backend.qwen4_hc_inject(sc.hyper, sc.block_out, sc.hc_inj, next_norm, shared_add, rows, c, h, stream)?;
+        }
         if prof { let _ = backend.sync_stream(stream); t_inject += tp_m1.elapsed().as_secs_f64() * 1000.0; }
         h_norm_ready = next_norm.is_some();
 
@@ -1381,25 +1438,20 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        backend.qwen4_router_softmax_topk8(
-            sc.route,
-            sc.router_logits,
-            cfg.num_experts,
-            rows,
-            16,
-            cfg.norm_topk_prob,
-            stream,
-        )?;
-        let (fast_mapped, overflow_r_host) = if pager.all_resident {
-            backend.silu_mul(
-                sc.shared_g,
-                sc.shared_g,
-                sc.shared_u,
-                rows * cfg.shared_expert_intermediate_size,
+        let fuse_router_moe = pager.all_resident && rows >= 2 && rows <= 16 && !watch_this;
+        if !fuse_router_moe {
+            backend.qwen4_router_softmax_topk8(
+                sc.route,
+                sc.router_logits,
+                cfg.num_experts,
+                rows,
+                16,
+                cfg.norm_topk_prob,
                 stream,
             )?;
-            lw.shared_down_proj
-                .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+        }
+        let (fast_mapped, overflow_r_host) = if pager.all_resident {
+            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             if watch_this {
                 let mut r0 = [0u32; 16];
                 backend.memcpy_d2h_sync(
@@ -1414,15 +1466,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             (Some(crate::pager::StagedRescues::default()), None)
         } else {
             backend.record_event(pager.route_ready_event, stream)?;
-            backend.silu_mul(
-                sc.shared_g,
-                sc.shared_g,
-                sc.shared_u,
-                rows * cfg.shared_expert_intermediate_size,
-                stream,
-            )?;
-            lw.shared_down_proj
-                .matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` rescue DMAs!
             let batch_moe_params = MoeDispatchParams {
                 batch_size: rows,
@@ -1482,23 +1526,43 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             weight_dtype: expert_dtype,
             expert_stride_bytes: pager.slab_bytes,
         };
+        let mut fused_moe_st: Option<smalltide_core::DeviceBuf> = None;
         if let Some(staged) = fast_mapped {
             if pager.all_resident {
                 let st_gpu = pager.layer_slot_table(layer_idx);
-                backend.qwen4_moe_rows_grouped_256(
-                    sc.moe_mid,
-                    sc.moe_tmp,
-                    sc.x_mixed,
-                    sc.moe_x16,
-                    sc.route,
-                    st_gpu,
-                    pager.expert_pool,
-                    sc.moe_desc,
-                    rows,
-                    moe_params,
-                    stream,
-                )?;
-                backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+                if fuse_router_moe {
+                    backend.qwen4_router_moe_rows_grouped_256(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.moe_x16,
+                        sc.route,
+                        sc.router_logits,
+                        st_gpu,
+                        pager.expert_pool,
+                        sc.moe_desc,
+                        cfg.num_experts,
+                        rows,
+                        cfg.norm_topk_prob,
+                        moe_params,
+                        stream,
+                    )?;
+                } else {
+                    backend.qwen4_moe_rows_grouped_256(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.moe_x16,
+                        sc.route,
+                        st_gpu,
+                        pager.expert_pool,
+                        sc.moe_desc,
+                        rows,
+                        moe_params,
+                        stream,
+                    )?;
+                }
+                fused_moe_st = Some(st_gpu);
             } else {
                 // Pass 1 (VRAM-Hit MoE) already ran concurrently with `copy_stream`!
                 let st_post = if staged.n_mapped > 0 {
@@ -1519,7 +1583,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 } else {
                     pager.layer_slot_table(layer_idx)
                 };
-                backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                fused_moe_st = Some(st_post);
                 pager.commit_in_place_lru(layer_idx, staged, stream)?;
             }
         } else {
@@ -1573,17 +1637,34 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
         } else {
             Some((sc.h_norm, weights.final_hc_mixer.hc_norm, cfg.rms_norm_eps))
         };
-        backend.qwen4_hc_inject(
-            sc.hyper,
-            sc.block_out,
-            sc.hc_inj,
-            next_norm,
-            Some((sc.shared_out, sc.shared_gate)),
-            rows,
-            c,
-            h,
-            stream,
-        )?;
+        if let Some(st_moe) = fused_moe_st {
+            backend.qwen4_hc_inject_moe(
+                sc.hyper,
+                sc.moe_tmp,
+                st_moe,
+                sc.route,
+                sc.hc_inj,
+                next_norm,
+                Some((sc.shared_out, sc.shared_gate)),
+                sc.block_out,
+                rows,
+                c,
+                h,
+                stream,
+            )?;
+        } else {
+            backend.qwen4_hc_inject(
+                sc.hyper,
+                sc.block_out,
+                sc.hc_inj,
+                next_norm,
+                Some((sc.shared_out, sc.shared_gate)),
+                rows,
+                c,
+                h,
+                stream,
+            )?;
+        }
         h_norm_ready = next_norm.is_some();
     }
 
