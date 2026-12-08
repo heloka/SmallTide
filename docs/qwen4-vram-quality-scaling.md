@@ -12,10 +12,11 @@ This document measures exact token-level fidelity (**Top-1 / Top-5 agreement**, 
 ## Key Findings
 
 1. **Zero paging degradation on 16 GB headless GPUs (`15.0–15.5 GiB` real VRAM, even with 16 GB system RAM / `6 GB` RAM pool):**
-   - Matches `23.19 GiB` 100%-resident NVFP4 down to the fifth decimal place: **`92.30%` Top-1, `99.61%` Top-5, `KL = 0.04638`, `PPL = 3.267` (`+0.002` vs `3.265` FP8+BF16)** at **`168.8–189.2 tok/s`** (`0` NVMe reads).
-2. **Zero paging degradation down to `10.2 GiB` (12 GB GPU) on 24–32 GB+ system RAM hosts:**
-   - Because fast Tier-1 Pinned RAM DMA (`~0.04 ms`/slab, overlapped with `shared_mlp`) is always rescued, sizing `SMALLTIDE_EXPERT_RAM_MB` to hold the remaining expert overflow (`7–11 GB` RAM) keeps the exact **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** of 100%-resident NVFP4 all the way down to `10.2 GiB` at **`168.8 → 153.3 → 140.4 → 115.5 tok/s`**.
-3. **Graceful decline on tight 16 GB system RAM hosts (`6 GB` RAM pool cap):**
+   - Matches `23.12 GiB` 100%-resident NVFP4 down to the fifth decimal place: **`92.30%` Top-1, `99.61%` Top-5, `KL = 0.04638`, `PPL = 3.267` (`+0.002` vs `3.265` FP8+BF16)** at **`230.2 tok/s`** with In-Place Per-Layer LRU (`95.7%` live VRAM hit rate, `0` NVMe reads).
+2. **Zero paging degradation down to `7.4–10.2 GiB` (8–12 GB GPUs) with In-Place Per-Layer LRU on 32 GB+ DRAM hosts:**
+   - Holding the full `16.91 GiB` NVFP4 expert shadow in Tier-1 Pinned DRAM enables **In-Place Per-Layer LRU** (missed experts DMA directly into unused LRU resident slots on `copy_stream` with `0` D2H eviction and 2-Pass compute-DMA overlap), boosting live VRAM hit rates to **`88.8–92.1%` at 12 GB** (`78.4%` even at 8 GB) while preserving the exact **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** at **`230.2 → 220.0 → 199.4 → 185.4 → 158.9 → 127.2 tok/s`**!
+   - **Verified on real consumer 12 GB hardware:** an **NVIDIA GeForce RTX 4070 Ti (12 GB, PCIe Gen4 x16, 31.5 GB RAM)** runs full Qwen4-35B-A3B-NVFP4 in **`10.33 GiB` real VRAM** (`41.7%` VRAM + `100%` Pinned RAM In-Place LRU, `0` NVMe reads, `0.00%` skipped weight) at **`98.3` prose / `127.3` code / `128.6` thinking / `193.0` edit / `163.2` mario tok/s** (`90.0–96.5%` live VRAM hit rate).
+3. **Graceful decline on tight 16 GB system RAM hosts (`6–11 GB` RAM pool cap):**
    - Only the coldest Tier-2 NVMe tail is threshold-gated (`t=0.10`), staying **≥ 90% Top-1** (`99.2–99.7%` Top-5) against the full `36.92 GiB` FP8+BF16 reference down to **`13.6 GiB` real VRAM** (`91.91%` at `14.5 GiB`, `91.01%` at `14.2 GiB`, `90.24%` at `13.6 GiB`, `87.93%` at `13.1 GiB`).
 
 ---
@@ -55,22 +56,22 @@ This document measures exact token-level fidelity (**Top-1 / Top-5 agreement**, 
 
 ---
 
-## 2. Scaling Down to 8–12 GB GPUs with Tier-1 Pinned RAM & 2-Pass DMA Overlap (24–32 GB+ System RAM)
+## 2. Scaling Down to 8–12 GB GPUs with In-Place Per-Layer LRU & 2-Pass DMA Overlap (32 GB+ System RAM)
 
-Whenever `VRAM + Tier-1 Pinned RAM ≥ 17.5 GiB` (`0` experts on NVMe, `0.00%` skipped routing weight), output logits are bit-identical to `23.19 GiB` 100%-resident `NVFP4 + FP8 dense` — preserving **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** vs the `FP8 + BF16 dense` reference all the way down to **`7.78 GiB` real VRAM** (with Hit/Rescue 2-Pass compute-DMA overlap hiding Tier-1 PCIe transfers behind VRAM-hit MoE compute):
+When `SMALLTIDE_EXPERT_RAM_MB ≥ 18432` (auto-selected by `auto-profile` whenever `avail_ram ≥ 22 GiB`), all `10,240` NVFP4 experts (`16.91 GiB`) live in pinned host DRAM as a permanent backing store (`all_ram_backed = true`, `0` NVMe reads). Missed experts DMA directly into unused LRU VRAM slots of that layer on `copy_stream` (zero D2H eviction, zero race with Pass-1 VRAM-hit MoE compute, `0 ns` slot-table pointer swap), preserving **`92.30%` Top-1 / `99.61%` Top-5 / `0.04638` KL / `3.267` PPL** bit-for-bit down to **`7.43 GiB` real VRAM**:
 
-| **GPU Class** | Real VRAM | Tier-1 Pinned DRAM | VRAM Resident (Live Hit) | Top-1 (Full DRAM) | Top-1 (11G DRAM Cap / NVMe) | KL (Full) | PPL (Full) | DFlash 2 Speed |
+| **GPU Class** | Real VRAM | Tier-1 Pinned DRAM | VRAM Resident (Live LRU Hit) | Top-1 (In-Place LRU) | Top-1 (11G DRAM Cap / NVMe) | KL (Full) | PPL (Full) | DFlash 2 Speed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Ref (`FP8 + BF16 dense`)** | **36.92 GiB** | `0 GiB` | `10,240/10,240` (100%) | **100.00%** | — | `0.00000` | 3.265 | 155.7 tok/s |
-| **24 GB+ (`NVFP4 + FP8 dense`)** | **23.19 GiB** | `0 GiB` | `10,240/10,240` (100%) | **92.30%** | — | `0.04638` | 3.267 | **251.3 tok/s** |
-| **16 GB Headless** | **15.12 GiB** | `6 GiB` | `6,691/10,240` (65.3% / 76.9%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **175.5 tok/s** |
-| **16 GB Monitor / DWM** | **14.11 GiB** | `7 GiB` | `6,100/10,240` (59.6% / 72.2%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **176.4 tok/s** |
-| **12 GB Headless** | **11.71 GiB** | `9 GiB` | `4,918/10,240` (48.0% / 62.0%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **139.5 tok/s** |
-| **12 GB Monitor / WDDM** | **10.15 GiB** | `11 GiB` | `3,972/10,240` (38.8% / 53.5%) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **114.9 tok/s** |
-| **10 GB Class** | **8.75 GiB** | `12 GiB` | `3,144/10,240` (30.7% / 45.6%) | **92.30%** | `91.59%` (`1.1%` skip) | `0.04638` | 3.267 | **100.9 tok/s** |
-| **8 GB Class** | **7.78 GiB** | `14 GiB` | `2,316/10,240` (22.6% / 37.6%) | **92.30%** | `87.23%` (`5.5%` skip) | `0.04638` | 3.267 | **91.6 tok/s** |
+| **Ref (`FP8 + BF16 dense`)** | **39.37 GiB** | `0 GiB` | `10,240/10,240` (100%) | **100.00%** | — | `0.00000` | 3.265 | 157.5 tok/s |
+| **24 GB+ (`NVFP4 + FP8 dense`)** | **23.12 GiB** | `0 GiB` | `10,240/10,240` (100%) | **92.30%** | — | `0.04638` | 3.267 | **309.7 tok/s** |
+| **16 GB Headless** | **15.09 GiB** | `16.9 GiB` | `6,691/10,240` (65.3% / **95.7%**) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **230.2 tok/s** |
+| **16 GB Monitor / DWM** | **14.25 GiB** | `16.9 GiB` | `6,100/10,240` (59.6% / **94.7%**) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **220.0 tok/s** |
+| **12 GB Headless** | **11.69 GiB** | `16.9 GiB` | `4,918/10,240` (48.0% / **92.1%**) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **199.4 tok/s** |
+| **12 GB Monitor / WDDM** | **10.16 GiB** | `16.9 GiB` | `3,972/10,240` (38.8% / **88.8%**) | **92.30%** | `92.30%` (`0.0%` skip) | `0.04638` | 3.267 | **185.4 tok/s** |
+| **10 GB Class** | **8.78 GiB** | `16.9 GiB` | `3,144/10,240` (30.7% / **84.5%**) | **92.30%** | `91.59%` (`1.1%` skip) | `0.04638` | 3.267 | **158.9 tok/s** |
+| **8 GB Class** | **7.43 GiB** | `16.9 GiB` | `2,316/10,240` (22.6% / **78.4%**) | **92.30%** | `87.23%` (`5.5%` skip) | `0.04638` | 3.267 | **127.2 tok/s** |
 
-*(Measured on RTX PRO 6000 PCIe Gen5 x16 with VRAM/RAM caps; consumer PCIe Gen4 x8–x16 cards retain the exact same 0.00% skipped-weight fidelity with proportionally lower rescue-DMA bandwidth.)*
+*(Emulated sweep measured on RTX PRO 6000 PCIe Gen5 x16 with VRAM caps; real consumer **RTX 4070 Ti 12 GB** [PCIe Gen4 x16, 31.5 GB RAM, `10.33 GiB` VRAM] verified at **`98.3` prose / `127.3` code / `128.6` thinking / `193.0` edit / `163.2` mario tok/s** with `90.0–96.5%` live VRAM hit rate, `0` NVMe reads, and `0.00%` skipped weight.)*
 
 ---
 
