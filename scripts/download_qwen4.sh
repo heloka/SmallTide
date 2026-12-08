@@ -2,8 +2,8 @@
 # Resumable Qwen4-35B-A3B-NVFP4 (+ DFlash 2 drafter) download for Linux.
 # Linux counterpart of download_qwen4.ps1: same sources, same layout, same env variables.
 #
-# Usage: scripts/download_qwen4.sh [--out-dir DIR] [--repo HF_REPO] [--skip-dflash2]
-#   HF_TOKEN                     optional, for higher Hugging Face rate limits
+# Usage: scripts/download_qwen4.sh [--out-dir DIR] [--repo HF_REPO] [--hf-token TOKEN] [--parallel N] [--skip-dflash2]
+#   HF_TOKEN                     optional, for higher Hugging Face rate limits and faster downloads
 #   SMALLTIDE_QWEN4_HF_REPO      Hugging Face repo (default: RadixArk/Qwen4-35B-A3B-NVFP4)
 #   SMALLTIDE_MODEL_DIR          default output directory (relative to the repository root)
 #   SMALLTIDE_DFLASH2_DIR        drafter directory (default: <out-dir>/../Qwen4-35B-A3B-Dflash2)
@@ -18,6 +18,8 @@ abs_path() { if [[ "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$
 
 OUT_DIR=""
 HF_REPO="${SMALLTIDE_QWEN4_HF_REPO:-RadixArk/Qwen4-35B-A3B-NVFP4}"
+HF_TOKEN_VAL="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+PARALLEL=4
 SKIP_DFLASH2=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -25,11 +27,16 @@ while [[ $# -gt 0 ]]; do
         --out-dir=*) OUT_DIR="${1#*=}"; shift ;;
         --repo) [[ $# -ge 2 ]] || die "--repo needs a value"; HF_REPO="$2"; shift 2 ;;
         --repo=*) HF_REPO="${1#*=}"; shift ;;
+        --hf-token) [[ $# -ge 2 ]] || die "--hf-token needs a value"; HF_TOKEN_VAL="$2"; shift 2 ;;
+        --hf-token=*) HF_TOKEN_VAL="${1#*=}"; shift ;;
+        --parallel) [[ $# -ge 2 ]] || die "--parallel needs a value"; PARALLEL="$2"; shift 2 ;;
+        --parallel=*) PARALLEL="${1#*=}"; shift ;;
         --skip-dflash2) SKIP_DFLASH2=1; shift ;;
         -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+[[ "$PARALLEL" =~ ^[0-9]+$ && "$PARALLEL" -ge 1 ]] || die "--parallel must be a positive integer"
 
 DEFAULT_LEAF="${HF_REPO##*/}"
 if [[ -z "$OUT_DIR" ]]; then
@@ -57,11 +64,48 @@ prepare_dir() {
 CURL_ARGS=(-fL -C - --retry 3 --retry-delay 2)
 
 fetch() {
-    if [[ -n "${HF_TOKEN:-}" ]]; then
-        curl "${CURL_ARGS[@]}" -H @- "$1" -o "$2" <<<"Authorization: Bearer $HF_TOKEN"
+    if [[ -n "$HF_TOKEN_VAL" ]]; then
+        curl "${CURL_ARGS[@]}" -H @- "$1" -o "$2" <<<"Authorization: Bearer $HF_TOKEN_VAL"
     else
         curl "${CURL_ARGS[@]}" "$1" -o "$2"
     fi
+}
+
+fetch_batch() {
+    local base_url="$1"
+    local dst_dir="$2"
+    local max_par="$3"
+    shift 3
+    local files=("$@")
+
+    local f out
+    for f in "${files[@]}"; do
+        mkdir -p "$(dirname "$dst_dir/$f")"
+    done
+
+    if [[ "$max_par" -gt 1 && "${#files[@]}" -gt 1 ]] && curl --help all 2>/dev/null | grep -q -- '--parallel'; then
+        local first=1
+        {
+            for f in "${files[@]}"; do
+                out="$dst_dir/$f"
+                if [[ "$first" -eq 0 ]]; then printf 'next\n'; fi
+                first=0
+                printf 'url = "%s/%s"\n' "$base_url" "$f"
+                printf 'output = "%s"\n' "${out//\"/\\\"}"
+                printf 'location\nfail\ncontinue-at = -\nretry = 3\nretry-delay = 2\n'
+                if [[ -n "$HF_TOKEN_VAL" ]]; then
+                    printf 'header = "Authorization: Bearer %s"\n' "${HF_TOKEN_VAL//\"/\\\"}"
+                fi
+            done
+        } | curl -Z --parallel-max "$max_par" -K -
+        return $?
+    fi
+
+    for f in "${files[@]}"; do
+        out="$dst_dir/$f"
+        echo "[Download] $f -> $out"
+        fetch "$base_url/$f" "$out" || return $?
+    done
 }
 
 prepare_dir "$OUT_DIR"
@@ -92,14 +136,15 @@ FILES=(
 )
 
 echo "[Download] Target directory: $OUT_DIR"
-echo "[Download] Source: https://huggingface.co/$HF_REPO (~46 GB across 11 shards, resumable)"
+echo "[Download] Source: https://huggingface.co/$HF_REPO (~46.9 GB across 11 shards, resumable, parallel=$PARALLEL)"
+if [[ -n "$HF_TOKEN_VAL" ]]; then
+    echo "[Download] Auth: using Hugging Face token (higher rate limits & faster downloads)"
+else
+    echo "[Download] Tip: no HF token set — Hugging Face throttles unauthenticated downloads."
+    echo "[Download]      Pass --hf-token hf_... (or set HF_TOKEN) and re-run to resume much faster."
+fi
 
-for f in "${FILES[@]}"; do
-    out="$OUT_DIR/$f"
-    mkdir -p "$(dirname "$out")"
-    echo "[Download] $f -> $out"
-    fetch "$BASE/$f" "$out" || die "curl failed for $f (exit $?)"
-done
+fetch_batch "$BASE" "$OUT_DIR" "$PARALLEL" "${FILES[@]}" || die "curl failed while downloading Qwen4-35B-A3B-NVFP4 (exit $?)"
 
 echo "[Download] All Qwen4-35B-A3B-NVFP4 files completed!"
 
@@ -114,12 +159,7 @@ if [[ "$SKIP_DFLASH2" -eq 0 ]]; then
     DFLASH2_BASE="https://huggingface.co/$DFLASH2_REPO/resolve/main"
     echo
     echo "[Download] DFlash 2 drafter: https://huggingface.co/$DFLASH2_REPO (~790 MB, resumable) -> $DFLASH2_DIR"
-    for f in config.json model.safetensors; do
-        out="$DFLASH2_DIR/$f"
-        echo "[Download] $f -> $out"
-        if ! fetch "$DFLASH2_BASE/$f" "$out"; then
-            echo "[Download] warning: could not download DFlash 2 ($f); SmallTide will fall back to Qwen4's built-in MTP drafter." >&2
-            break
-        fi
-    done
+    if ! fetch_batch "$DFLASH2_BASE" "$DFLASH2_DIR" 2 config.json model.safetensors; then
+        echo "[Download] warning: could not download DFlash 2; SmallTide will fall back to Qwen4's built-in MTP drafter." >&2
+    fi
 fi

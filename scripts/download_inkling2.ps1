@@ -1,11 +1,21 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$OutDir = "",
     [string]$Repo = "",
+    [string]$HfToken = "",
     [switch]$SkipDFlash2
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($HfToken)) {
+    if ($env:HF_TOKEN) {
+        $HfToken = $env:HF_TOKEN
+    } elseif ($env:HUGGING_FACE_HUB_TOKEN) {
+        $HfToken = $env:HUGGING_FACE_HUB_TOKEN
+    }
+}
+$HfToken = $HfToken.Trim()
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
     $Repo = if ($env:SMALLTIDE_HF_REPO) { $env:SMALLTIDE_HF_REPO } else { "raspy135/Inkling-2-Mini-Unbound-noloop" }
@@ -45,20 +55,43 @@ if (-not $curlCmd) {
     throw "curl.exe was not found on PATH (built into Windows 10/11)."
 }
 
-$headers = @()
-if ($env:HF_TOKEN) {
-    $headers = @("-H", "Authorization: Bearer $($env:HF_TOKEN)")
+$tokenSafe = $HfToken -replace '\\', '\\' -replace '"', '\"'
+
+function Invoke-CurlOne {
+    param([string]$Url, [string]$Out, [string]$AuthToken)
+    $urlSafe = $Url -replace '"', '\"'
+    $outSafe = ($Out -replace '\\', '/') -replace '"', '\"'
+    $lines = @(
+        "url = `"$urlSafe`"",
+        "output = `"$outSafe`"",
+        "location",
+        "fail",
+        "continue-at = -",
+        "retry = 3",
+        "retry-delay = 2"
+    )
+    if ($AuthToken -ne "") {
+        $lines += "header = `"Authorization: Bearer $AuthToken`""
+    }
+    ($lines -join "`n") | & $curlCmd.Source -K -
+    return $LASTEXITCODE
 }
 
 Write-Host "[Download] Target directory: $OutDir"
 Write-Host "[Download] Source: https://huggingface.co/$Repo (~20.2 GB total, resumable)"
+if ($tokenSafe -ne "") {
+    Write-Host "[Download] Auth: using Hugging Face token (higher rate limits & faster downloads)"
+} else {
+    Write-Host "[Download] Tip: no HF token set — Hugging Face throttles unauthenticated downloads."
+    Write-Host "[Download]      Pass -HfToken hf_... (or set `$env:HF_TOKEN) and re-run to resume much faster."
+}
 
 foreach ($f in $files) {
     $out = Join-Path $OutDir $f
     Write-Host "[Download] $f -> $out"
-    & $curlCmd.Source -fL -C - --retry 3 --retry-delay 2 @headers "$base/$f" -o $out
-    if ($LASTEXITCODE -ne 0) {
-        throw "curl.exe failed for $f with exit code $LASTEXITCODE"
+    $rc = Invoke-CurlOne -Url "$base/$f" -Out $out -AuthToken $tokenSafe
+    if ($rc -ne 0) {
+        throw "curl.exe failed for $f with exit code $rc"
     }
 }
 
@@ -77,9 +110,9 @@ if (-not $SkipDFlash2) {
     foreach ($f in @("config.json", "model.safetensors")) {
         $out = Join-Path $dflash2Dir $f
         Write-Host "[Download] $f -> $out"
-        & $curlCmd.Source -fL -C - --retry 3 --retry-delay 2 @headers "$dflash2Base/$f" -o $out
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[Download] Could not download DFlash 2 ($f, exit $LASTEXITCODE); SmallTide will fall back to built-in DSpark (mtp.safetensors)."
+        $rc = Invoke-CurlOne -Url "$dflash2Base/$f" -Out $out -AuthToken $tokenSafe
+        if ($rc -ne 0) {
+            Write-Warning "[Download] Could not download DFlash 2 ($f, exit $rc); SmallTide will fall back to built-in DSpark (mtp.safetensors)."
             break
         }
     }

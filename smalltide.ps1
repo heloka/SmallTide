@@ -97,8 +97,8 @@ function Show-Help {
     Write-Host "Usage: .\smalltide.cmd <command> [args...]"
     Write-Host ""
     Write-Host "Commands:"
-    Write-Host "  setup [--serve] [--force] [--stock]          Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
-    Write-Host "  setup-qwen4 [--serve] [--force] [--skip-dflash2] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)"
+    Write-Host "  setup [--serve] [--force] [--stock] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
+    Write-Host "  setup-qwen4 [--serve] [--force] [--skip-dflash2] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)"
     Write-Host "  auto-profile [--qwen4] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
     Write-Host "  serve [env-file]                             Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
@@ -137,15 +137,19 @@ try {
             $forceProfile = $false
             $useStock = $false
             $customRepo = ""
+            $hfToken = ""
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
-                    "--serve" { $serveAfter = $true }
-                    "-serve"  { $serveAfter = $true }
-                    "--force" { $forceProfile = $true }
-                    "-force"  { $forceProfile = $true }
-                    "--stock" { $useStock = $true }
-                    "--repo"  { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
-                    "-repo"   { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    "--serve"    { $serveAfter = $true }
+                    "-serve"     { $serveAfter = $true }
+                    "--force"    { $forceProfile = $true }
+                    "-force"     { $forceProfile = $true }
+                    "--stock"    { $useStock = $true }
+                    "--repo"     { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    "-repo"      { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    "--hf-token" { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "-hftoken"   { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "-hf-token"  { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                 }
             }
 
@@ -182,11 +186,10 @@ try {
                 $repoArg = if ($customRepo -ne "") { $customRepo } elseif ($useStock) { "thinkingmachines/Inkling-2-Mini" } else { "" }
                 Write-Host "[setup] 2/3 Downloading Inkling-2-Mini weights into $modelDir ..."
                 $dlScript = Join-Path $Root "scripts\download_inkling2.ps1"
-                if ($repoArg -ne "") {
-                    & $dlScript -OutDir $modelDir -Repo $repoArg
-                } else {
-                    & $dlScript -OutDir $modelDir
-                }
+                $dlParams = @{ OutDir = $modelDir }
+                if ($repoArg -ne "") { $dlParams["Repo"] = $repoArg }
+                if ($hfToken -ne "") { $dlParams["HfToken"] = $hfToken }
+                & $dlScript @dlParams
                 if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
             }
 
@@ -219,6 +222,7 @@ try {
             $forceProfile = $false
             $skipDFlash2 = $false
             $customRepo = ""
+            $hfToken = ""
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     "--serve"        { $serveAfter = $true }
@@ -229,6 +233,9 @@ try {
                     "-skip-dflash2"  { $skipDFlash2 = $true }
                     "--repo"         { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     "-repo"          { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    "--hf-token"     { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "-hftoken"       { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "-hf-token"      { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                 }
             }
 
@@ -277,6 +284,7 @@ try {
                 $dlScript = Join-Path $Root "scripts\download_qwen4.ps1"
                 $dlParams = @{ OutDir = $modelDir }
                 if ($customRepo -ne "") { $dlParams["Repo"] = $customRepo }
+                if ($hfToken -ne "") { $dlParams["HfToken"] = $hfToken }
                 if ($skipDFlash2) { $dlParams["SkipDFlash2"] = $true }
                 & $dlScript @dlParams
                 if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }

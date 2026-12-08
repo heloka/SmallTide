@@ -2,8 +2,8 @@
 # Resumable Inkling-2-Mini (+ DFlash 2 drafter) download for Linux.
 # Linux counterpart of download_inkling2.ps1: same sources, same layout, same env variables.
 #
-# Usage: scripts/download_inkling2.sh [--out-dir DIR] [--repo HF_REPO] [--skip-dflash2]
-#   HF_TOKEN               optional, for higher Hugging Face rate limits
+# Usage: scripts/download_inkling2.sh [--out-dir DIR] [--repo HF_REPO] [--hf-token TOKEN] [--skip-dflash2]
+#   HF_TOKEN               optional, for higher Hugging Face rate limits and faster downloads
 #   SMALLTIDE_HF_REPO      Hugging Face repo (default: raspy135/Inkling-2-Mini-Unbound-noloop)
 #   SMALLTIDE_MODEL_DIR    default output directory (relative to the repository root)
 #   SMALLTIDE_DFLASH2_DIR  drafter directory (default: <out-dir>/../Inkling-2-Mini-DFlash2)
@@ -18,6 +18,7 @@ abs_path() { if [[ "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$
 
 OUT_DIR=""
 HF_REPO="${SMALLTIDE_HF_REPO:-raspy135/Inkling-2-Mini-Unbound-noloop}"
+HF_TOKEN_VAL="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
 SKIP_DFLASH2=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -25,6 +26,8 @@ while [[ $# -gt 0 ]]; do
         --out-dir=*) OUT_DIR="${1#*=}"; shift ;;
         --repo) [[ $# -ge 2 ]] || die "--repo needs a value"; HF_REPO="$2"; shift 2 ;;
         --repo=*) HF_REPO="${1#*=}"; shift ;;
+        --hf-token) [[ $# -ge 2 ]] || die "--hf-token needs a value"; HF_TOKEN_VAL="$2"; shift 2 ;;
+        --hf-token=*) HF_TOKEN_VAL="${1#*=}"; shift ;;
         --skip-dflash2) SKIP_DFLASH2=1; shift ;;
         -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument: $1" ;;
@@ -60,8 +63,8 @@ CURL_ARGS=(-fL -C - --retry 3 --retry-delay 2)
 # fetch <url> <out>: resumable download. HF_TOKEN goes to curl on stdin (`-H @-`), never on the
 # command line, where any local user could read it from /proc/<pid>/cmdline.
 fetch() {
-    if [[ -n "${HF_TOKEN:-}" ]]; then
-        curl "${CURL_ARGS[@]}" -H @- "$1" -o "$2" <<<"Authorization: Bearer $HF_TOKEN"
+    if [[ -n "$HF_TOKEN_VAL" ]]; then
+        curl "${CURL_ARGS[@]}" -H @- "$1" -o "$2" <<<"Authorization: Bearer $HF_TOKEN_VAL"
     else
         curl "${CURL_ARGS[@]}" "$1" -o "$2"
     fi
@@ -85,6 +88,12 @@ FILES=(
 
 echo "[Download] Target directory: $OUT_DIR"
 echo "[Download] Source: https://huggingface.co/$HF_REPO (~20.2 GB total, resumable)"
+if [[ -n "$HF_TOKEN_VAL" ]]; then
+    echo "[Download] Auth: using Hugging Face token (higher rate limits & faster downloads)"
+else
+    echo "[Download] Tip: no HF token set — Hugging Face throttles unauthenticated downloads."
+    echo "[Download]      Pass --hf-token hf_... (or set HF_TOKEN) and re-run to resume much faster."
+fi
 
 for f in "${FILES[@]}"; do
     out="$OUT_DIR/$f"

@@ -93,8 +93,8 @@ SmallTide - Adaptive native-weight MoE inference for Qwen4-35B-A3B & Inkling-2-M
 Usage: ./smalltide.sh <command> [args...]
 
 Commands:
-  setup [--serve] [--force] [--stock]            Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
-  setup-qwen4 [--serve] [--force] [--skip-dflash2] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)
+  setup [--serve] [--force] [--stock] [--hf-token TOKEN]      Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
+  setup-qwen4 [--serve] [--force] [--skip-dflash2] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)
   auto-profile [--qwen4] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
   serve [env-file]                               Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
@@ -108,13 +108,15 @@ EOF
 }
 
 cmd_setup() {
-    local exe serve_after=0 force_profile=0 use_stock=0 custom_repo=""
+    local exe serve_after=0 force_profile=0 use_stock=0 custom_repo="" hf_token=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --serve) serve_after=1 ;;
-            --force) force_profile=1 ;;
-            --stock) use_stock=1 ;;
-            --repo)  shift; custom_repo="${1:-}" ;;
+            --serve)       serve_after=1 ;;
+            --force)       force_profile=1 ;;
+            --stock)       use_stock=1 ;;
+            --repo)        shift; custom_repo="${1:-}" ;;
+            --hf-token)    shift; hf_token="${1:-}" ;;
+            --hf-token=*)  hf_token="${1#*=}" ;;
             *) die "unknown setup option: $1" ;;
         esac
         shift
@@ -157,6 +159,7 @@ cmd_setup() {
         elif [[ "$use_stock" -eq 1 ]]; then
             dl_args+=(--repo thinkingmachines/Inkling-2-Mini)
         fi
+        [[ -n "$hf_token" ]] && dl_args+=(--hf-token "$hf_token")
         echo "[setup] 2/3 Downloading Inkling-2-Mini weights into $model_dir ..."
         "$ROOT/scripts/download_inkling2.sh" "${dl_args[@]}" || die "Download failed"
     fi
@@ -184,13 +187,15 @@ cmd_setup() {
 }
 
 cmd_setup_qwen4() {
-    local exe serve_after=0 force_profile=0 skip_dflash2=0 custom_repo=""
+    local exe serve_after=0 force_profile=0 skip_dflash2=0 custom_repo="" hf_token=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --serve)        serve_after=1 ;;
             --force)        force_profile=1 ;;
             --skip-dflash2) skip_dflash2=1 ;;
             --repo)         shift; custom_repo="${1:-}" ;;
+            --hf-token)     shift; hf_token="${1:-}" ;;
+            --hf-token=*)   hf_token="${1#*=}" ;;
             *) die "unknown setup-qwen4 option: $1" ;;
         esac
         shift
@@ -238,6 +243,7 @@ cmd_setup_qwen4() {
     else
         local dl_args=(--out-dir "$model_dir")
         [[ -n "$custom_repo" ]] && dl_args+=(--repo "$custom_repo")
+        [[ -n "$hf_token" ]] && dl_args+=(--hf-token "$hf_token")
         [[ "$skip_dflash2" -eq 1 ]] && dl_args+=(--skip-dflash2)
         echo "[setup-qwen4] 2/3 Downloading Qwen4-35B-A3B-NVFP4 weights into $model_dir ..."
         "$ROOT/scripts/download_qwen4.sh" "${dl_args[@]}" || die "Download failed"
