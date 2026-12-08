@@ -48,6 +48,63 @@ enum OutputChannel {
     Thinking,
 }
 
+/// Builds a `llama.cpp`-compatible `"timings"` JSON object so proxies/UIs such as `llama-swap`
+/// display prefill speed (`prompt_per_second`), decode speed (`predicted_per_second`), and
+/// speculative draft/accepted counts (`draft_n`, `draft_n_accepted`) for both SSE and JSON responses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_timings_json(
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    prompt_ms: f64,
+    predicted_n: usize,
+    predicted_rate_n: usize,
+    predicted_ms: f64,
+    draft_n: u64,
+    draft_n_accepted: u64,
+    vram_hit_rate: Option<f64>,
+) -> Value {
+    let prompt_n = prompt_tokens.saturating_sub(cached_tokens);
+    let prompt_ms_clean = if prompt_ms.is_finite() && prompt_ms > 0.0 { prompt_ms } else { 0.0 };
+    let prompt_per_token_ms = if prompt_n > 0 { prompt_ms_clean / prompt_n as f64 } else { 0.0 };
+    let prompt_per_second = if prompt_n > 0 && prompt_ms_clean > 0.0 {
+        prompt_n as f64 * 1000.0 / prompt_ms_clean
+    } else {
+        0.0
+    };
+    let predicted_ms_clean = if predicted_ms.is_finite() && predicted_ms > 0.0 { predicted_ms } else { 0.0 };
+    let predicted_per_token_ms = if predicted_rate_n > 0 {
+        predicted_ms_clean / predicted_rate_n as f64
+    } else {
+        0.0
+    };
+    let predicted_per_second = if predicted_rate_n > 0 && predicted_ms_clean > 0.0 {
+        predicted_rate_n as f64 * 1000.0 / predicted_ms_clean
+    } else {
+        0.0
+    };
+    let mut obj = json!({
+        "cache_n": cached_tokens,
+        "prompt_n": prompt_n,
+        "prompt_ms": prompt_ms_clean,
+        "prompt_per_token_ms": prompt_per_token_ms,
+        "prompt_per_second": prompt_per_second,
+        "predicted_n": predicted_n,
+        "predicted_ms": predicted_ms_clean,
+        "predicted_per_token_ms": predicted_per_token_ms,
+        "predicted_per_second": predicted_per_second,
+    });
+    if draft_n > 0 {
+        obj["draft_n"] = json!(draft_n);
+        obj["draft_n_accepted"] = json!(draft_n_accepted);
+    }
+    if let Some(hit) = vram_hit_rate {
+        if hit.is_finite() {
+            obj["vram_hit_rate_pct"] = json!(hit * 100.0);
+        }
+    }
+    obj
+}
+
 #[derive(Debug)]
 enum StreamEvent {
     Delta {
@@ -69,6 +126,8 @@ enum StreamEvent {
         prefill_secs: f64,
         decode_secs: f64,
         vram_hit_rate: f64,
+        draft_n: u64,
+        draft_n_accepted: u64,
     },
     /// Sent once the prompt passes validation (non-empty, fits in `max_ctx`) before prefill starts,
     /// so streaming callers can return HTTP 400 on oversized prompts instead of 200 OK SSE.
@@ -664,6 +723,8 @@ struct ActiveReq {
     t_steps: (u32, f64, f64),
     t_single: (u32, f64),
     t_rescue0: (u64, f64, f64),
+    drafted: u64,
+    accepted: u64,
     /// `prompt[..len - 1]`: key of this prompt's end snapshot (conversation memory).
     prompt_key: Vec<u32>,
     is_chat: bool,
@@ -880,6 +941,8 @@ impl ActiveReq {
             prefill_secs: self.pf_secs,
             decode_secs: dec_secs,
             vram_hit_rate,
+            draft_n: self.drafted,
+            draft_n_accepted: self.accepted,
         });
         if self.generated.is_empty() { 0.0 } else { self.generated.len() as f64 / dec_secs.max(1e-6) }
     }
@@ -1901,6 +1964,8 @@ fn engine_worker_loop(
                             let lane_max = engine.lane_max_seq(l);
                             let req = active[l].as_mut().unwrap();
                             req.t_steps = (req.t_steps.0 + 1, req.t_steps.1 + dt_d / k as f64, req.t_steps.2 + dt_v);
+                            req.drafted += blocks[si].len().saturating_sub(1) as u64;
+                            req.accepted += c as u64;
                             pc.live[l].extend_from_slice(&blocks[si][..=c]);
                             req.pos += c + 1;
                             req.tap_row = slices[si].row_off + c;
@@ -2081,6 +2146,8 @@ fn engine_worker_loop(
                                     } else {
                                         let dt_v = tv.elapsed().as_secs_f64() * 1000.0;
                                         req.t_steps = (req.t_steps.0 + 1, req.t_steps.1 + dt_d, req.t_steps.2 + dt_v);
+                                        req.drafted += n as u64;
+                                        req.accepted += c as u64;
                                         spec_verify_cost.observe(n, dt_v);
                                         let eval_n = (c + 1).min(n);
                                         let pred_sum: f64 = (0..eval_n)
@@ -2431,6 +2498,8 @@ fn admit(
         t_steps: (0, 0.0, 0.0),
         t_single: (0, 0.0),
         t_rescue0: engine.tide.rescue_stats,
+        drafted: 0,
+        accepted: 0,
         is_chat,
         single_tool_call,
         max_tokens,
@@ -2852,11 +2921,26 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
-                            ..
+                            prefill_secs,
+                            decode_secs,
+                            vram_hit_rate,
+                            draft_n,
+                            draft_n_accepted,
                         } => {
                             if !start_sse(&mut stream, &mut sse_started) {
                                 return;
                             }
+                            let timings = build_timings_json(
+                                prompt_tokens,
+                                cached_tokens,
+                                prefill_secs * 1000.0,
+                                completion_tokens,
+                                completion_tokens,
+                                decode_secs * 1000.0,
+                                draft_n,
+                                draft_n_accepted,
+                                Some(vram_hit_rate),
+                            );
                             let end_chunk = json!({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -2872,7 +2956,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                                     "completion_tokens": completion_tokens,
                                     "total_tokens": prompt_tokens + completion_tokens,
                                     "prompt_tokens_details": { "cached_tokens": cached_tokens }
-                                }
+                                },
+                                "timings": timings
                             });
                             let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", end_chunk);
                             let _ = stream.flush();
@@ -2902,6 +2987,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 let mut finish_reason = "length";
                 let (mut pt, mut ct, mut pf_s, mut dec_s, mut hit) = (0usize, 0usize, 0.0, 0.0, 1.0);
                 let mut cached = 0usize;
+                let (mut dn, mut da) = (0u64, 0u64);
                 while let Ok(ev) = ev_rx.recv() {
                     match ev {
                         StreamEvent::Admitted => {}
@@ -2935,6 +3021,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             prefill_secs,
                             decode_secs,
                             vram_hit_rate,
+                            draft_n,
+                            draft_n_accepted,
                         } => {
                             finish_reason = fr;
                             cached = cached_tokens;
@@ -2943,6 +3031,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             pf_s = prefill_secs;
                             dec_s = decode_secs;
                             hit = vram_hit_rate;
+                            dn = draft_n;
+                            da = draft_n_accepted;
                             break;
                         }
                         StreamEvent::Error(msg) => {
@@ -2977,12 +3067,17 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                         "total_tokens": pt + ct,
                         "prompt_tokens_details": { "cached_tokens": cached }
                     },
-                    "timings": {
-                        "prompt_ms": pf_s * 1000.0,
-                        "prompt_per_second": (pt - cached) as f64 / pf_s.max(1e-6),
-                        "predicted_per_second": ct as f64 / dec_s.max(1e-6),
-                        "vram_hit_rate_pct": hit * 100.0
-                    }
+                    "timings": build_timings_json(
+                        pt,
+                        cached,
+                        pf_s * 1000.0,
+                        ct,
+                        ct,
+                        dec_s * 1000.0,
+                        dn,
+                        da,
+                        Some(hit),
+                    )
                 });
                 write_json_response(&mut stream, "200 OK", &resp);
             }
@@ -3098,11 +3193,26 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
-                            ..
+                            prefill_secs,
+                            decode_secs,
+                            vram_hit_rate,
+                            draft_n,
+                            draft_n_accepted,
                         } => {
                             if !start_sse(&mut stream, &mut sse_started) {
                                 return;
                             }
+                            let timings = build_timings_json(
+                                prompt_tokens,
+                                cached_tokens,
+                                prefill_secs * 1000.0,
+                                completion_tokens,
+                                completion_tokens,
+                                decode_secs * 1000.0,
+                                draft_n,
+                                draft_n_accepted,
+                                Some(vram_hit_rate),
+                            );
                             let end_chunk = json!({
                                 "id": req_id,
                                 "object": "text_completion",
@@ -3118,7 +3228,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                                     "completion_tokens": completion_tokens,
                                     "total_tokens": prompt_tokens + completion_tokens,
                                     "prompt_tokens_details": { "cached_tokens": cached_tokens }
-                                }
+                                },
+                                "timings": timings
                             });
                             let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", end_chunk);
                             let _ = stream.flush();
@@ -3146,6 +3257,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 let mut finish_reason = "length";
                 let (mut pt, mut ct, mut pf_s, mut dec_s, mut hit) = (0usize, 0usize, 0.0, 0.0, 1.0);
                 let mut cached = 0usize;
+                let (mut dn, mut da) = (0u64, 0u64);
                 while let Ok(ev) = ev_rx.recv() {
                     match ev {
                         StreamEvent::Admitted => {}
@@ -3172,6 +3284,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             prefill_secs,
                             decode_secs,
                             vram_hit_rate,
+                            draft_n,
+                            draft_n_accepted,
                         } => {
                             finish_reason = fr;
                             cached = cached_tokens;
@@ -3180,6 +3294,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                             pf_s = prefill_secs;
                             dec_s = decode_secs;
                             hit = vram_hit_rate;
+                            dn = draft_n;
+                            da = draft_n_accepted;
                             break;
                         }
                         StreamEvent::Error(msg) => {
@@ -3204,12 +3320,17 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                         "total_tokens": pt + ct,
                         "prompt_tokens_details": { "cached_tokens": cached }
                     },
-                    "timings": {
-                        "prompt_ms": pf_s * 1000.0,
-                        "prompt_per_second": (pt - cached) as f64 / pf_s.max(1e-6),
-                        "predicted_per_second": ct as f64 / dec_s.max(1e-6),
-                        "vram_hit_rate_pct": hit * 100.0
-                    }
+                    "timings": build_timings_json(
+                        pt,
+                        cached,
+                        pf_s * 1000.0,
+                        ct,
+                        ct,
+                        dec_s * 1000.0,
+                        dn,
+                        da,
+                        Some(hit),
+                    )
                 });
                 write_json_response(&mut stream, "200 OK", &resp);
             }
@@ -3372,5 +3493,38 @@ mod loop_detect_tests {
         assert!(n_think.contains("[SmallTide:") && n_think.contains("exiting thinking"), "got {n_think}");
         let n_stop = LoopHit::Exact { period: 120, repeats: 3 }.notice(false, 2000);
         assert!(n_stop.contains("[SmallTide:") && n_stop.contains("generation stopped"), "got {n_stop}");
+    }
+
+    #[test]
+    fn build_timings_json_matches_llama_cpp_schema() {
+        // Normal prefill + decode + speculative draft counts + VRAM hit rate.
+        let t = super::build_timings_json(1000, 200, 400.0, 250, 249, 1000.0, 120, 96, Some(0.95));
+        assert_eq!(t["cache_n"], 200);
+        assert_eq!(t["prompt_n"], 800);
+        assert!((t["prompt_ms"].as_f64().unwrap() - 400.0).abs() < 1e-9);
+        assert!((t["prompt_per_token_ms"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((t["prompt_per_second"].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+        assert_eq!(t["predicted_n"], 250);
+        assert!((t["predicted_ms"].as_f64().unwrap() - 1000.0).abs() < 1e-9);
+        assert!((t["predicted_per_token_ms"].as_f64().unwrap() - (1000.0 / 249.0)).abs() < 1e-9);
+        assert!((t["predicted_per_second"].as_f64().unwrap() - 249.0).abs() < 1e-9);
+        assert_eq!(t["draft_n"], 120);
+        assert_eq!(t["draft_n_accepted"], 96);
+        assert!((t["vram_hit_rate_pct"].as_f64().unwrap() - 95.0).abs() < 1e-9);
+
+        // 100% cached prompt, zero decode tokens, no draft, non-finite inputs guarded cleanly.
+        let z = super::build_timings_json(512, 512, f64::NAN, 0, 0, 0.0, 0, 0, None);
+        assert_eq!(z["cache_n"], 512);
+        assert_eq!(z["prompt_n"], 0);
+        assert_eq!(z["prompt_ms"], 0.0);
+        assert_eq!(z["prompt_per_token_ms"], 0.0);
+        assert_eq!(z["prompt_per_second"], 0.0);
+        assert_eq!(z["predicted_n"], 0);
+        assert_eq!(z["predicted_ms"], 0.0);
+        assert_eq!(z["predicted_per_token_ms"], 0.0);
+        assert_eq!(z["predicted_per_second"], 0.0);
+        assert!(z.get("draft_n").is_none());
+        assert!(z.get("draft_n_accepted").is_none());
+        assert!(z.get("vram_hit_rate_pct").is_none());
     }
 }

@@ -1316,11 +1316,20 @@ impl ThermalKickState {
 
 #[derive(Debug)]
 enum TokEvent {
+    PrefillDone {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        prompt_ms: f64,
+    },
     Token(u32),
     Done {
         prompt_tokens: usize,
         cached_tokens: usize,
         completion_tokens: usize,
+        prompt_ms: f64,
+        predicted_ms: f64,
+        draft_n: u64,
+        draft_n_accepted: u64,
         finish_reason: &'static str,
     },
     Error(String),
@@ -1372,6 +1381,8 @@ enum LanePhase {
         cached_tokens: usize,
         pf_ms: f64,
         t_dec: Instant,
+        spec_drafted0: u64,
+        spec_accepted0: u64,
         recent_tokens: Vec<u32>,
         in_think: bool,
         thermal: ThermalKickState,
@@ -1683,10 +1694,27 @@ fn handle_http_client(
             let mut prompt_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut completion_tokens = 0usize;
+            let mut prompt_ms = 0.0f64;
+            let mut predicted_ms = 0.0f64;
+            let mut draft_n = 0u64;
+            let mut draft_n_accepted = 0u64;
+            let mut t_first_tok: Option<Instant> = None;
             let mut finish_reason = "stop";
             while let Ok(ev) = ev_rx.recv() {
                 match ev {
+                    TokEvent::PrefillDone {
+                        prompt_tokens: pt,
+                        cached_tokens: ct,
+                        prompt_ms: pm,
+                    } => {
+                        prompt_tokens = pt;
+                        cached_tokens = ct;
+                        prompt_ms = pm;
+                    }
                     TokEvent::Token(tid) => {
+                        if t_first_tok.is_none() {
+                            t_first_tok = Some(Instant::now());
+                        }
                         completion_tokens += 1;
                         let piece = utf8.push(tok.token_bytes(tid));
                         if !piece.is_empty() {
@@ -1706,6 +1734,9 @@ fn handle_http_client(
                                 }
                             }
                             if stopped {
+                                if let Some(t0) = t_first_tok {
+                                    predicted_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                }
                                 finish_reason = "stop";
                                 break;
                             }
@@ -1715,11 +1746,19 @@ fn handle_http_client(
                         prompt_tokens: pt,
                         cached_tokens: ct,
                         completion_tokens: comp,
+                        prompt_ms: pm,
+                        predicted_ms: dm,
+                        draft_n: dn,
+                        draft_n_accepted: da,
                         finish_reason: fr,
                     } => {
                         prompt_tokens = pt;
                         cached_tokens = ct;
                         completion_tokens = comp;
+                        prompt_ms = pm;
+                        predicted_ms = dm;
+                        draft_n = dn;
+                        draft_n_accepted = da;
                         finish_reason = fr;
                         let tail = utf8.finish();
                         let (out1, stopped) = stopper.push(&tail);
@@ -1745,6 +1784,17 @@ fn handle_http_client(
                     }
                 }
             }
+            let timings = crate::server::build_timings_json(
+                prompt_tokens,
+                cached_tokens,
+                prompt_ms,
+                completion_tokens,
+                completion_tokens.saturating_sub(1),
+                predicted_ms,
+                draft_n,
+                draft_n_accepted,
+                None,
+            );
             let done = serde_json::json!({
                 "id": "cmpl-q4",
                 "object": "text_completion",
@@ -1756,7 +1806,8 @@ fn handle_http_client(
                     "prompt_tokens_details": {"cached_tokens": cached_tokens},
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
-                }
+                },
+                "timings": timings,
             });
             let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", done);
             let _ = stream.flush();
@@ -1766,16 +1817,36 @@ fn handle_http_client(
             let mut prompt_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut completion_tokens = 0usize;
+            let mut prompt_ms = 0.0f64;
+            let mut predicted_ms = 0.0f64;
+            let mut draft_n = 0u64;
+            let mut draft_n_accepted = 0u64;
+            let mut t_first_tok: Option<Instant> = None;
             let mut finish_reason = "stop";
             while let Ok(ev) = ev_rx.recv() {
                 match ev {
+                    TokEvent::PrefillDone {
+                        prompt_tokens: pt,
+                        cached_tokens: ct,
+                        prompt_ms: pm,
+                    } => {
+                        prompt_tokens = pt;
+                        cached_tokens = ct;
+                        prompt_ms = pm;
+                    }
                     TokEvent::Token(tid) => {
+                        if t_first_tok.is_none() {
+                            t_first_tok = Some(Instant::now());
+                        }
                         completion_tokens += 1;
                         let piece = utf8.push(tok.token_bytes(tid));
                         if !piece.is_empty() {
                             let (out, stopped) = stopper.push(&piece);
                             text.push_str(&out);
                             if stopped {
+                                if let Some(t0) = t_first_tok {
+                                    predicted_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                }
                                 finish_reason = "stop";
                                 break;
                             }
@@ -1785,11 +1856,19 @@ fn handle_http_client(
                         prompt_tokens: pt,
                         cached_tokens: ct,
                         completion_tokens: comp,
+                        prompt_ms: pm,
+                        predicted_ms: dm,
+                        draft_n: dn,
+                        draft_n_accepted: da,
                         finish_reason: fr,
                     } => {
                         prompt_tokens = pt;
                         cached_tokens = ct;
                         completion_tokens = comp;
+                        prompt_ms = pm;
+                        predicted_ms = dm;
+                        draft_n = dn;
+                        draft_n_accepted = da;
                         finish_reason = fr;
                         let tail = utf8.finish();
                         let (out1, stopped) = stopper.push(&tail);
@@ -1806,6 +1885,17 @@ fn handle_http_client(
                     }
                 }
             }
+            let timings = crate::server::build_timings_json(
+                prompt_tokens,
+                cached_tokens,
+                prompt_ms,
+                completion_tokens,
+                completion_tokens.saturating_sub(1),
+                predicted_ms,
+                draft_n,
+                draft_n_accepted,
+                None,
+            );
             let payload = serde_json::json!({
                 "id": "cmpl-q4",
                 "object": "text_completion",
@@ -1817,7 +1907,8 @@ fn handle_http_client(
                     "prompt_tokens_details": {"cached_tokens": cached_tokens},
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
-                }
+                },
+                "timings": timings,
             })
             .to_string();
             write_http_json(&mut stream, "200 OK", &payload);
@@ -2126,12 +2217,29 @@ fn handle_http_client(
         let mut prompt_tokens = 0usize;
         let mut cached_tokens = 0usize;
         let mut completion_tokens = 0usize;
+        let mut prompt_ms = 0.0f64;
+        let mut predicted_ms = 0.0f64;
+        let mut draft_n = 0u64;
+        let mut draft_n_accepted = 0u64;
+        let mut t_first_tok: Option<Instant> = None;
         let mut finish_reason = "stop";
         let mut trace_utf8 = Utf8Stream::default();
 
         while let Ok(ev) = ev_rx.recv() {
             match ev {
+                TokEvent::PrefillDone {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    prompt_ms: pm,
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                    prompt_ms = pm;
+                }
                 TokEvent::Token(tid) => {
+                    if t_first_tok.is_none() {
+                        t_first_tok = Some(Instant::now());
+                    }
                     completion_tokens += 1;
                     if let Some(ref mut f) = trace_f {
                         if tid >= 248044 {
@@ -2167,6 +2275,9 @@ fn handle_http_client(
                     if !evs.is_empty() {
                         match emit_events(&mut stream, evs, &mut stopper, single_tool_call) {
                             Ok(true) => {
+                                if let Some(t0) = t_first_tok {
+                                    predicted_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                }
                                 finish_reason = if parser.emitted_tool_calls > 0 {
                                     "tool_calls"
                                 } else {
@@ -2195,11 +2306,19 @@ fn handle_http_client(
                     prompt_tokens: pt,
                     cached_tokens: ct,
                     completion_tokens: comp,
+                    prompt_ms: pm,
+                    predicted_ms: dm,
+                    draft_n: dn,
+                    draft_n_accepted: da,
                     finish_reason: fr,
                 } => {
                     prompt_tokens = pt;
                     cached_tokens = ct;
                     completion_tokens = comp;
+                    prompt_ms = pm;
+                    predicted_ms = dm;
+                    draft_n = dn;
+                    draft_n_accepted = da;
                     let tail = parser.finish();
                     if let Some(ref mut f) = trace_f {
                         let rem = trace_utf8.finish();
@@ -2249,6 +2368,17 @@ fn handle_http_client(
                 }
             }
         }
+        let timings = crate::server::build_timings_json(
+            prompt_tokens,
+            cached_tokens,
+            prompt_ms,
+            completion_tokens,
+            completion_tokens.saturating_sub(1),
+            predicted_ms,
+            draft_n,
+            draft_n_accepted,
+            None,
+        );
         let done = serde_json::json!({
             "id": "chatcmpl-q4",
             "object": "chat.completion.chunk",
@@ -2260,7 +2390,8 @@ fn handle_http_client(
                 "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-            }
+            },
+            "timings": timings,
         });
         let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", done);
         let _ = stream.flush();
@@ -2272,6 +2403,11 @@ fn handle_http_client(
         let mut prompt_tokens = 0usize;
         let mut cached_tokens = 0usize;
         let mut completion_tokens = 0usize;
+        let mut prompt_ms = 0.0f64;
+        let mut predicted_ms = 0.0f64;
+        let mut draft_n = 0u64;
+        let mut draft_n_accepted = 0u64;
+        let mut t_first_tok: Option<Instant> = None;
         let mut finish_reason = "stop";
 
         let mut apply_events = |evs: Vec<Qwen4ParseEvent>, stopper: &mut StopMatcher| -> bool {
@@ -2311,10 +2447,25 @@ fn handle_http_client(
 
         while let Ok(ev) = ev_rx.recv() {
             match ev {
+                TokEvent::PrefillDone {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    prompt_ms: pm,
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                    prompt_ms = pm;
+                }
                 TokEvent::Token(tid) => {
+                    if t_first_tok.is_none() {
+                        t_first_tok = Some(Instant::now());
+                    }
                     completion_tokens += 1;
                     let evs = parser.feed(tid, tok.token_bytes(tid));
                     if !evs.is_empty() && apply_events(evs, &mut stopper) {
+                        if let Some(t0) = t_first_tok {
+                            predicted_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        }
                         finish_reason = if !tool_calls.is_empty() {
                             "tool_calls"
                         } else {
@@ -2327,11 +2478,19 @@ fn handle_http_client(
                     prompt_tokens: pt,
                     cached_tokens: ct,
                     completion_tokens: comp,
+                    prompt_ms: pm,
+                    predicted_ms: dm,
+                    draft_n: dn,
+                    draft_n_accepted: da,
                     finish_reason: fr,
                 } => {
                     prompt_tokens = pt;
                     cached_tokens = ct;
                     completion_tokens = comp;
+                    prompt_ms = pm;
+                    predicted_ms = dm;
+                    draft_n = dn;
+                    draft_n_accepted = da;
                     let tail = parser.finish();
                     if !tail.is_empty() {
                         apply_events(tail, &mut stopper);
@@ -2365,6 +2524,17 @@ fn handle_http_client(
         if !tool_calls.is_empty() {
             msg["tool_calls"] = serde_json::Value::Array(tool_calls);
         }
+        let timings = crate::server::build_timings_json(
+            prompt_tokens,
+            cached_tokens,
+            prompt_ms,
+            completion_tokens,
+            completion_tokens.saturating_sub(1),
+            predicted_ms,
+            draft_n,
+            draft_n_accepted,
+            None,
+        );
         let payload = serde_json::json!({
             "id": "chatcmpl-q4",
             "object": "chat.completion",
@@ -2376,7 +2546,8 @@ fn handle_http_client(
                 "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-            }
+            },
+            "timings": timings,
         })
         .to_string();
         write_http_json(&mut stream, "200 OK", &payload);
@@ -3362,6 +3533,11 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         } else {
                             job.temperature
                         };
+                        let _ = job.tx.send(TokEvent::PrefillDone {
+                            prompt_tokens: n,
+                            cached_tokens,
+                            prompt_ms: pf_ms,
+                        });
                         let first_tok = sample_from_logits_penalized(
                             logits,
                             first_temp,
@@ -3376,14 +3552,24 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             return None;
                         }
                         if is_stop || job.max_tokens <= 1 {
+                            let pf_eval = n.saturating_sub(cached_tokens);
+                            let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
+                                pf_eval as f64 * 1000.0 / pf_ms
+                            } else {
+                                0.0
+                            };
                             let _ = job.tx.send(TokEvent::Done {
                                 prompt_tokens: n,
                                 cached_tokens,
                                 completion_tokens: usize::from(!is_stop),
+                                prompt_ms: pf_ms,
+                                predicted_ms: 0.0,
+                                draft_n: 0,
+                                draft_n_accepted: 0,
                                 finish_reason: if is_stop { "stop" } else { "length" },
                             });
                             eprintln!(
-                                "[qwen4-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms) gen={}",
+                                "[qwen4-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={}",
                                 usize::from(!is_stop)
                             );
                             return None;
@@ -3404,6 +3590,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             cached_tokens,
                             pf_ms,
                             t_dec: Instant::now(),
+                            spec_drafted0: engine.spec_stats.drafted,
+                            spec_accepted0: engine.spec_stats.accepted,
                             recent_tokens: vec![first_tok],
                             in_think,
                             thermal,
@@ -3511,6 +3699,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 cached_tokens,
                 pf_ms,
                 t_dec,
+                spec_drafted0,
+                spec_accepted0,
                 mut recent_tokens,
                 mut in_think,
                 mut thermal,
@@ -3592,8 +3782,14 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             if disconnected {
                 let dec_s = t_dec.elapsed().as_secs_f64();
                 let dec_n = generated.saturating_sub(1);
+                let pf_eval = act.job.prompt_ids.len().saturating_sub(cached_tokens);
+                let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
+                    pf_eval as f64 * 1000.0 / pf_ms
+                } else {
+                    0.0
+                };
                 eprintln!(
-                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms) gen={generated} ({:.1} tok/s) finish=disconnected pos={}/{max_seq} max_tokens={} ({})",
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish=disconnected pos={}/{max_seq} max_tokens={} ({})",
                     act.job.prompt_ids.len(),
                     dec_n as f64 / dec_s.max(1e-6),
                     engine.lane_pos(lane),
@@ -3613,16 +3809,28 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         lm.store_checkpoint(cp, max_checkpoints);
                     }
                 }
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let dec_n = generated.saturating_sub(1);
+                let pf_eval = act.job.prompt_ids.len().saturating_sub(cached_tokens);
+                let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
+                    pf_eval as f64 * 1000.0 / pf_ms
+                } else {
+                    0.0
+                };
+                let draft_n = engine.spec_stats.drafted.saturating_sub(spec_drafted0);
+                let draft_n_accepted = engine.spec_stats.accepted.saturating_sub(spec_accepted0);
                 let _ = act.job.tx.send(TokEvent::Done {
                     prompt_tokens: act.job.prompt_ids.len(),
                     cached_tokens,
                     completion_tokens: generated,
+                    prompt_ms: pf_ms,
+                    predicted_ms: dec_s * 1000.0,
+                    draft_n,
+                    draft_n_accepted,
                     finish_reason,
                 });
-                let dec_s = t_dec.elapsed().as_secs_f64();
-                let dec_n = generated.saturating_sub(1);
                 eprintln!(
-                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms) gen={generated} ({:.1} tok/s) finish={finish_reason}({finish_detail}, last_tok={cur}) pos={}/{max_seq} max_tokens={} ({})",
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish={finish_reason}({finish_detail}, last_tok={cur}) pos={}/{max_seq} max_tokens={} ({})",
                     act.job.prompt_ids.len(),
                     dec_n as f64 / dec_s.max(1e-6),
                     engine.lane_pos(lane),
@@ -3649,6 +3857,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     cached_tokens,
                     pf_ms,
                     t_dec,
+                    spec_drafted0,
+                    spec_accepted0,
                     recent_tokens,
                     in_think,
                     thermal,
