@@ -102,7 +102,52 @@ read_vram_used_mib() {
     echo 0
 }
 
-PROBE_OUT="$("$EXE" probe 2>&1 || true)"
+serve_status_http() {
+    local txt_file="$1"
+    local json_file="$2"
+    local port="$3"
+    local health_state="$4"
+    exec python3 - "$txt_file" "$json_file" "$port" "$health_state" <<'PYEOF'
+import http.server, json, os, socket, socketserver, sys
+txt_path, json_path, port, health_state = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            body = json.dumps({"status": health_state}).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body); return
+        if self.path == "/results.json" and os.path.exists(json_path):
+            data = open(json_path, "rb").read()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(data); return
+        data = open(txt_path, "rb").read() if os.path.exists(txt_path) else b"(no report yet)\n"
+        self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(data)
+    def log_message(self, *args): pass
+
+class ReuseTCPServerV6(socketserver.TCPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+        super().server_bind()
+
+class ReuseTCPServerV4(socketserver.TCPServer):
+    allow_reuse_address = True
+
+try:
+    httpd = ReuseTCPServerV6(("::", port), Handler)
+except OSError:
+    httpd = ReuseTCPServerV4(("0.0.0.0", port), Handler)
+
+with httpd:
+    httpd.serve_forever()
+PYEOF
+}
+
+PROBE_RC=0
+PROBE_OUT="$("$EXE" probe 2>&1)" || PROBE_RC=$?
 
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
     BACKEND_LABEL="CUDA"
@@ -135,15 +180,50 @@ fi
 RAM_TOTAL_GB="$(awk '/MemTotal:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
 RAM_AVAIL_GB="$(awk '/MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo 2>/dev/null || echo "?")"
 
-echo "================================================================================"
-log "SmallTide Cloud Benchmark"
-log "Engine   : $ENGINE ($BACKEND_LABEL)"
-log "GPU      : $GPU_NAME (${GPU_VRAM_MIB} MiB, driver ${GPU_DRIVER}, ${PCIE_INFO})"
-log "RAM      : ${RAM_AVAIL_GB} GiB avail / ${RAM_TOTAL_GB} GiB total"
-log "Disk     : $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " free / " $2 " total (" $1 ")" }')"
-echo "================================================================================"
+DEV_INFO="$(ls -ld /dev/kfd /dev/dri /dev/dxg /usr/lib/wsl/lib 2>&1 || true)"
+WSL_LIBS=""
+if [[ -d /usr/lib/wsl/lib ]]; then
+    WSL_LIBS="$(ls /usr/lib/wsl/lib 2>/dev/null | tr '\n' ' ' || true)"
+fi
 
-printf '%s\n' "$PROBE_OUT"
+PREFLIGHT_REPORT="$(cat <<EOF
+================================================================================
+SMALLTIDE PRE-FLIGHT DRIVER & KERNEL CHECK (before model download)
+================================================================================
+Kernel      : $(uname -srm)
+Engine      : $ENGINE ($BACKEND_LABEL)
+GPU         : $GPU_NAME (${GPU_VRAM_MIB} MiB, driver ${GPU_DRIVER}, ${PCIE_INFO})
+RAM         : ${RAM_AVAIL_GB} GiB avail / ${RAM_TOTAL_GB} GiB total
+Disk        : $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " free / " $2 " total (" $1 ")" }')
+Env         : HSA_ENABLE_DXG_DETECTION=${HSA_ENABLE_DXG_DETECTION:-<unset>} LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-<unset>}
+Devices     :
+$DEV_INFO
+WSL libs    : ${WSL_LIBS:-<none>}
+
+--- smalltide-cli probe (exit=$PROBE_RC) ---
+$PROBE_OUT
+--------------------------------------------
+DRIVER / KERNEL MATCH : $( [[ "$PROBE_RC" -eq 0 ]] && echo "OK (proceeding to auto-profile & model download)" || echo "FAILED (aborting BEFORE model download!)" )
+================================================================================
+EOF
+)"
+printf '%s\n' "$PREFLIGHT_REPORT"
+printf '%s\n' "$PREFLIGHT_REPORT" > "$REPORT_TXT"
+
+if [[ "$PROBE_RC" -ne 0 ]]; then
+    python3 - "$REPORT_JSON" "$PROBE_RC" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_DRIVER" "$PROBE_OUT" <<'PYEOF'
+import json, sys
+p, rc, backend, gpu, drv, out = sys.argv[1:7]
+with open(p, "w", encoding="utf-8") as f:
+    json.dump({"status": "probe_failed", "probe_exit_code": int(rc), "backend": backend, "gpu": gpu, "driver": drv, "probe_output": out}, f, indent=2)
+PYEOF
+    log "Driver/kernel probe failed (exit=$PROBE_RC) — skipping 46.9 GB model download."
+    if [[ "$KEEP_ALIVE" == "1" ]]; then
+        log "Serving pre-flight diagnostic report on :$STATUS_PORT (open Gateway URL or check logs, then stop container)."
+        serve_status_http "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" "probe_failed"
+    fi
+    exit "$PROBE_RC"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Generate .env via auto-profile (preserving any SMALLTIDE_* overrides)
@@ -376,41 +456,6 @@ PYEOF
 cleanup
 
 if [[ "$KEEP_ALIVE" == "1" ]]; then
-    log "Benchmark complete! Serving $REPORT_TXT and $REPORT_JSON on 0.0.0.0:$STATUS_PORT (stop container in SaladCloud when done)."
-    exec python3 - "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" <<'PYEOF'
-import http.server, socket, socketserver, sys
-txt_path, json_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            self.send_response(200); self.end_headers(); self.wfile.write(b'{"status":"done"}'); return
-        if self.path == "/results.json":
-            data = open(json_path, "rb").read()
-            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(data); return
-        data = open(txt_path, "rb").read()
-        self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(data)
-    def log_message(self, *args): pass
-
-class ReuseTCPServerV6(socketserver.TCPServer):
-    address_family = socket.AF_INET6
-    allow_reuse_address = True
-    def server_bind(self):
-        try:
-            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        except OSError:
-            pass
-        super().server_bind()
-
-class ReuseTCPServerV4(socketserver.TCPServer):
-    allow_reuse_address = True
-
-try:
-    httpd = ReuseTCPServerV6(("::", port), Handler)
-except OSError:
-    httpd = ReuseTCPServerV4(("0.0.0.0", port), Handler)
-
-with httpd:
-    httpd.serve_forever()
-PYEOF
+    log "Benchmark complete! Serving $REPORT_TXT and $REPORT_JSON on :$STATUS_PORT (stop container in SaladCloud when done)."
+    serve_status_http "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" "done"
 fi
