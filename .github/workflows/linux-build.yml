@@ -67,7 +67,7 @@ jobs:
           hipcc --version | grep -E "HIP version|clang version"
 
       - name: Build and package
-        run: scripts/package-release.sh --no-probe --arch "$SMALLTIDE_HIP_ARCH"
+        run: scripts/package-release.sh --backend hip --no-probe --arch "$SMALLTIDE_HIP_ARCH"
 
       - name: Check GPU kernels
         # The kernels are embedded in smalltide-cli (include_bytes!), so check the packaged binary:

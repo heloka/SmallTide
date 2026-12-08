@@ -42,12 +42,12 @@ COPY . .
 # (without hipcc the build still succeeds but embeds empty placeholders).
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
-    GITHUB_SHA="$GITHUB_SHA" scripts/package-release.sh --no-probe --arch "$ARCH" \
+    GITHUB_SHA="$GITHUB_SHA" scripts/package-release.sh --backend hip --no-probe --arch "$ARCH" \
  && for a in $(echo "$ARCH" | tr ',' ' '); do \
         grep -aq "amdgcn-amd-amdhsa--$a" dist/*/smalltide-cli \
           || { echo "no kernel code object for $a (was hipcc found?)" >&2; exit 1; }; \
     done \
- && mkdir /out && cp -a dist/smalltide-v*-linux-x64-*/. /out/
+ && mkdir /out && cp -a dist/smalltide-v*-linux-*-*/. /out/
 
 # ---------------------------------------------------------------------------------------------
 FROM rocm-repo

@@ -15,6 +15,7 @@ die() { echo "[package] error: $*" >&2; exit 1; }
 SKIP_BUILD=0
 NO_PROBE=0
 BACKEND="cuda"
+BACKEND_EXPLICIT=0
 ARCH="gfx1201,gfx1200"
 HOST_ARCH="$(uname -m)"
 if [[ "$HOST_ARCH" == "aarch64" || "$HOST_ARCH" == "arm64" ]]; then
@@ -29,8 +30,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build) SKIP_BUILD=1; shift ;;
         --no-probe) NO_PROBE=1; shift ;;
-        --backend) [[ $# -ge 2 ]] || die "--backend needs cuda or hip"; BACKEND="${2,,}"; shift 2 ;;
-        --arch) [[ $# -ge 2 ]] || die "--arch needs a value"; ARCH="$2"; shift 2 ;;
+        --backend) [[ $# -ge 2 ]] || die "--backend needs cuda or hip"; BACKEND="${2,,}"; BACKEND_EXPLICIT=1; shift 2 ;;
+        --arch) [[ $# -ge 2 ]] || die "--arch needs a value"; ARCH="$2"; [[ "$BACKEND_EXPLICIT" -eq 0 ]] && BACKEND="hip"; shift 2 ;;
         --cuda-arch) [[ $# -ge 2 ]] || die "--cuda-arch needs a value"; CUDA_ARCH="$2"; shift 2 ;;
         --target-dir) [[ $# -ge 2 ]] || die "--target-dir needs a value"; TARGET_DIR="$2"; shift 2 ;;
         -h | --help) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
