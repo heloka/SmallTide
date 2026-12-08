@@ -615,7 +615,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         // 4. Sync `rescue_done_event` and run Pass-2 Rescue-Only MoE (if any misses were staged), then
         //    combine all slots in one `moe_post_rows(..., merged_st_gpu)` with ZERO `clear_rescues`!
         let use_split_overlap = !pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows;
-        let mut overlapped_rescued: Option<usize> = None;
+        let mut overlapped_rescued: Option<crate::pager::StagedRescues> = None;
         let mut overlapped_overflow: Option<Vec<u32>> = None;
         if !pager.all_resident && rows <= 16 {
             backend.record_event(pager.route_ready_event, stream)?;
@@ -653,12 +653,12 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 pager.record_layer_route(layer_idx, &r0);
             }
             match pager.try_stage_rescues_split(layer_idx, &r_host, rows, pager.copy_stream)? {
-                Some(n_rescued) => {
-                    if n_rescued > 0 {
+                Some(staged) => {
+                    if staged.n_mapped > 0 {
                         backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
                         backend.stream_wait_event(stream, pager.rescue_done_event)?;
                     }
-                    overlapped_rescued = Some(n_rescued);
+                    overlapped_rescued = Some(staged);
                 }
                 None => {
                     overlapped_overflow = Some(r_host);
@@ -683,13 +683,13 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
 
         if rows == 1 {
             // Single-token decode path: zero-overhead when 100% resident; zero `clear_rescues` on paged GPUs!
-            let n_rescued = if pager.all_resident {
+            let staged = if pager.all_resident {
                 pager.stats.vram_hits += 8;
-                0
+                crate::pager::StagedRescues::default()
             } else {
-                overlapped_rescued.unwrap_or(0)
+                overlapped_rescued.unwrap_or_default()
             };
-            let st_gpu = if n_rescued > 0 {
+            let st_gpu = if staged.n_mapped > 0 {
                 pager.merged_st_gpu
             } else {
                 pager.layer_slot_table(layer_idx)
@@ -717,19 +717,20 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 h,
                 stream,
             )?;
+            pager.commit_in_place_lru(layer_idx, staged, stream)?;
         } else if rows <= 16 {
             // Fast low-row verify path (DFlash2 verify rows=4..8!) using 256-expert GPU grouper + WMMA2!
             let (fast_rescued, overflow_r_host) = if pager.all_resident {
                 pager.stats.vram_hits += (rows * 8) as u64;
-                (Some(0usize), None)
+                (Some(crate::pager::StagedRescues::default()), None)
             } else {
                 (overlapped_rescued, overlapped_overflow)
             };
-            if let Some(n_rescued) = fast_rescued {
+            if let Some(staged) = fast_rescued {
                 if use_split_overlap {
                     // Pass 1 (VRAM-Hit MoE) already ran concurrently with `copy_stream`!
                     // Now run Pass 2 (Rescue-Only MoE) ONLY for the rescued misses, then post-reduce.
-                    let st_post = if n_rescued > 0 {
+                    let st_post = if staged.n_mapped > 0 {
                         backend.qwen4_moe_rows_grouped_256(
                             sc.moe_mid,
                             sc.moe_tmp,
@@ -748,8 +749,9 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                         pager.layer_slot_table(layer_idx)
                     };
                     backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                    pager.commit_in_place_lru(layer_idx, staged, stream)?;
                 } else {
-                    let st_gpu = if n_rescued > 0 {
+                    let st_gpu = if staged.n_mapped > 0 {
                         pager.merged_st_gpu
                     } else {
                         pager.layer_slot_table(layer_idx)
@@ -782,6 +784,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                         )?;
                     }
                     backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
+                    pager.commit_in_place_lru(layer_idx, staged, stream)?;
                 }
             } else {
                 let r_host = overflow_r_host.unwrap();
@@ -1408,7 +1411,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 pager.record_layer_route(layer_idx, &r0);
             }
             pager.stats.vram_hits += (rows * 8) as u64;
-            (Some(0usize), None)
+            (Some(crate::pager::StagedRescues::default()), None)
         } else {
             backend.record_event(pager.route_ready_event, stream)?;
             backend.silu_mul(
@@ -1459,12 +1462,12 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 pager.record_layer_route(layer_idx, &r0);
             }
             match pager.try_stage_rescues_split(layer_idx, &r_host, rows, pager.copy_stream)? {
-                Some(n_rescued) => {
-                    if n_rescued > 0 {
+                Some(staged) => {
+                    if staged.n_mapped > 0 {
                         backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
                         backend.stream_wait_event(stream, pager.rescue_done_event)?;
                     }
-                    (Some(n_rescued), None)
+                    (Some(staged), None)
                 }
                 None => (None, Some(r_host)),
             }
@@ -1479,7 +1482,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             weight_dtype: expert_dtype,
             expert_stride_bytes: pager.slab_bytes,
         };
-        if let Some(n_rescued) = fast_mapped {
+        if let Some(staged) = fast_mapped {
             if pager.all_resident {
                 let st_gpu = pager.layer_slot_table(layer_idx);
                 backend.qwen4_moe_rows_grouped_256(
@@ -1498,7 +1501,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_gpu, sc.route, rows, h, stream)?;
             } else {
                 // Pass 1 (VRAM-Hit MoE) already ran concurrently with `copy_stream`!
-                let st_post = if n_rescued > 0 {
+                let st_post = if staged.n_mapped > 0 {
                     backend.qwen4_moe_rows_grouped_256(
                         sc.moe_mid,
                         sc.moe_tmp,
@@ -1517,6 +1520,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                     pager.layer_slot_table(layer_idx)
                 };
                 backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                pager.commit_in_place_lru(layer_idx, staged, stream)?;
             }
         } else {
             let r_host = overflow_r_host.unwrap();

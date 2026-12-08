@@ -91,6 +91,6 @@ jobs:
             echo "| Kernels | \`$CUDA_ARCHS\` |"
             echo "| Pushed | $PUSHED |"
             echo ""
-            echo "Deploy \`$IMAGE:cuda-latest\` on SaladCloud (16 GB+ GPU, 32 GB RAM, 80 GB storage, port 8000)."
+            echo "Deploy \`$IMAGE:cuda-latest\` on SaladCloud (12 GB+ GPU, 32 GB RAM, 80 GB storage, port 8000)."
             echo "Note: ensure the \`smalltide\` package visibility is set to **Public** under GitHub Packages so SaladCloud can pull it without credentials."
           } >> "$GITHUB_STEP_SUMMARY"

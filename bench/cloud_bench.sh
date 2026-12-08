@@ -275,7 +275,7 @@ loading_line = ""
 if os.path.exists(log_file):
     with open(log_file, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
-            if "Loading experts:" in line or "Runtime VRAM:" in line:
+            if "Loading experts:" in line or "Runtime VRAM:" in line or "Ready in " in line:
                 loading_line += line.strip() + "\n"
 
 vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() and int(vram_mib) > 0 else 0

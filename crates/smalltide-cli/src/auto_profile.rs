@@ -568,11 +568,20 @@ pub fn plan_qwen4_profile(
         }
     } else if usable_gib >= 13.8 {
         // 16 GB headless: ~14.0 GiB real VRAM with elastic 32K->256K QSA KV + 10400 MB expert pool (~60% VRAM!).
-        // Allow up to 8 GB Tier-1 Pinned RAM on 24-32 GB+ hosts so 100% of remaining experts stay off NVMe.
-        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 3, 8) * 1024;
+        // On 32 GB+ DRAM hosts (avail >= 22 GiB), allocate 18 GiB Tier-1 RAM budget so all 16.91 GiB of NVFP4
+        // experts stay RAM-backed for In-Place Per-Layer LRU (0 D2H eviction, >95% VRAM hit rate!).
+        let expert_ram_mb = if avail_ram_gib >= 22.0 {
+            18_432
+        } else {
+            safe_ram_gb(avail_ram_gib, 4.0, 3, 8) * 1024
+        };
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
-            tier_label: "16 GB headless (TideLM 3-tier paging, elastic 32K->256K KV)",
+            tier_label: if avail_ram_gib >= 22.0 {
+                "16 GB headless (TideLM In-Place LRU + 2-pass DMA overlap, elastic 32K->256K KV)"
+            } else {
+                "16 GB headless (TideLM 3-tier paging, elastic 32K->256K KV)"
+            },
             backend: hw.backend,
             model_dir,
             dflash2_dir,
@@ -594,13 +603,21 @@ pub fn plan_qwen4_profile(
         }
     } else if usable_gib >= 12.0 && hw.total_vram_bytes > (13.0 * GIB) as u64 {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
-        // Allow up to 10 GB Tier-1 Pinned RAM on 24-32 GB+ hosts so 100% of remaining experts stay off NVMe.
+        // On 32 GB+ DRAM hosts (avail >= 22 GiB), allocate 18 GiB Tier-1 RAM budget for In-Place Per-Layer LRU!
         let est_pool_mb = ((usable_gib - 3.9).max(7.5) * 1024.0) as usize;
         let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 9_400);
-        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 3, 10) * 1024;
+        let expert_ram_mb = if avail_ram_gib >= 22.0 {
+            18_432
+        } else {
+            safe_ram_gb(avail_ram_gib, 4.5, 3, 10) * 1024
+        };
         let pc_mib = if avail_ram_gib >= 10.0 { 512 } else { 256 };
         Qwen4Profile {
-            tier_label: "16 GB monitor-attached (display VRAM headroom, elastic 32K->256K KV)",
+            tier_label: if avail_ram_gib >= 22.0 {
+                "16 GB monitor-attached (TideLM In-Place LRU + display headroom, elastic 32K->256K KV)"
+            } else {
+                "16 GB monitor-attached (display VRAM headroom, elastic 32K->256K KV)"
+            },
             backend: hw.backend,
             model_dir,
             dflash2_dir,
@@ -621,14 +638,23 @@ pub fn plan_qwen4_profile(
             ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
         }
     } else {
-        // 12 GB GPU class (RTX 3060 12GB / 4070 / 4070S / 5070 / RX 6700 XT, ~10-11.5 GiB usable VRAM):
-        // ~3.5 GiB fixed (FP8 dense + lm_head + DFlash2 + elastic 16K->128K KV + 1 lane) + 5.4-7.4 GiB NVFP4
-        // expert pool (~32-42% VRAM) + up to 12 GB Tier-1 Pinned RAM (zero NVMe on 24-32 GB+ hosts, 100% lossless NVFP4!).
+        // 12 GB GPU class (RTX 3060 12GB / 4070 / 4070 Ti / 5070 / RX 6700 XT, ~10-11.5 GiB usable VRAM):
+        // ~3.4 GiB fixed (FP8 dense + lm_head + DFlash2 + elastic 16K->128K KV + 1 lane) + 5.4-8.0 GiB NVFP4
+        // expert pool (~32-46% VRAM). On 32 GB+ DRAM hosts (avail >= 22 GiB), allocate 18 GiB Tier-1 RAM
+        // budget so all 16.91 GiB of NVFP4 experts are RAM-backed for In-Place Per-Layer LRU (>92% hit rate!).
         let est_pool_mb = ((usable_gib - 3.6).max(5.4) * 1024.0) as usize;
-        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(5_400, 7_400);
-        let expert_ram_mb = safe_ram_gb(avail_ram_gib, 4.5, 4, 12) * 1024;
+        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(5_400, 8_000);
+        let expert_ram_mb = if avail_ram_gib >= 22.0 {
+            18_432
+        } else {
+            safe_ram_gb(avail_ram_gib, 4.5, 4, 12) * 1024
+        };
         Qwen4Profile {
-            tier_label: "12 GB class (TideLM 2-pass DMA overlap, NVFP4 + Pinned RAM, elastic 16K->128K KV)",
+            tier_label: if avail_ram_gib >= 22.0 {
+                "12 GB class (TideLM In-Place LRU + 2-pass DMA overlap, NVFP4 + Pinned RAM, elastic 16K->128K KV)"
+            } else {
+                "12 GB class (TideLM 2-pass DMA overlap, NVFP4 + Pinned RAM, elastic 16K->128K KV)"
+            },
             backend: hw.backend,
             model_dir,
             dflash2_dir,
@@ -1035,7 +1061,7 @@ mod tests {
         assert_eq!(p16m.expert_ram_mb, 5_120);
         assert_eq!(p16m.drafter, "mtp");
 
-        // 16 GB RDNA 4 + 32 GB DDR4 RAM (headless): full 8 GB RAM tier + 512 MiB PLE LRU
+        // 16 GB RDNA 4 + 32 GB DDR4 RAM (headless, 24 GiB avail): full 18 GiB In-Place LRU RAM tier + 512 MiB PLE LRU
         let p_rdna4_32g = plan_qwen4_profile(
             &HardwareSpec {
                 backend: BackendKind::Hip,
@@ -1051,7 +1077,7 @@ mod tests {
         );
         assert_eq!(p_rdna4_32g.backend, BackendKind::Hip);
         assert_eq!(p_rdna4_32g.expert_vram_mb, 10_400);
-        assert_eq!(p_rdna4_32g.expert_ram_mb, 8_192);
+        assert_eq!(p_rdna4_32g.expert_ram_mb, 18_432);
         assert_eq!(p_rdna4_32g.ple_ram_mb, 512);
 
         // NVIDIA GB10 / DGX Spark (128 GB unified memory, even if cuMemGetInfo free is low due to page cache)
@@ -1096,7 +1122,7 @@ mod tests {
         let qwen_env = render_qwen4_dotenv(&spark_hw, &ps_qwen);
         assert!(qwen_env.contains("SMALLTIDE_VRAM_PRESSURE=0"));
 
-        // 12 GB display-attached GPU (e.g. RTX 4070 / 5070 12GB + 32 GB RAM): ~6.8 GB VRAM + 12 GB Pinned RAM
+        // 12 GB display-attached GPU (e.g. RTX 4070 / 5070 12GB + 32 GB RAM): ~7.0 GB VRAM + 18 GB In-Place LRU RAM
         let p_12g = plan_qwen4_profile(
             &HardwareSpec {
                 backend: BackendKind::Cuda,
@@ -1111,11 +1137,46 @@ mod tests {
             false,
         );
         assert!(p_12g.tier_label.contains("12 GB"));
+        assert!(p_12g.tier_label.contains("In-Place LRU"));
         assert_eq!(p_12g.lanes, 1);
         assert_eq!(p_12g.max_seq, 131_072);
         assert_eq!(p_12g.kv_initial_tokens, 16_384);
         assert!(p_12g.expert_vram_mb >= 6_000 && p_12g.expert_vram_mb <= 7_200);
-        assert_eq!(p_12g.expert_ram_mb, 12_288);
+        assert_eq!(p_12g.expert_ram_mb, 18_432);
         assert_eq!(p_12g.ple_ram_mb, 256);
+
+        // 12 GB headless Linux GPU (e.g. SaladCloud RTX 4070 Ti 12GB + 32 GB RAM): ~7.9 GB VRAM + 18 GB In-Place LRU RAM
+        let p_4070ti = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "NVIDIA GeForce RTX 4070 Ti".into(),
+                total_vram_bytes: gb(12.0),
+                usable_vram_bytes: gb(11.4),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(28.0),
+            },
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert!(p_4070ti.tier_label.contains("In-Place LRU"));
+        assert!(p_4070ti.expert_vram_mb >= 7_600 && p_4070ti.expert_vram_mb <= 8_000);
+        assert_eq!(p_4070ti.expert_ram_mb, 18_432);
+
+        // 12 GB + tight 16 GB RAM: stays safely capped (no host OOM!)
+        let p_12g_16ram = plan_qwen4_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "NVIDIA GeForce RTX 3060".into(),
+                total_vram_bytes: gb(12.0),
+                usable_vram_bytes: gb(10.5),
+                total_ram_bytes: gb(16.0),
+                avail_ram_bytes: gb(10.5),
+            },
+            "models/Qwen4-35B-A3B-NVFP4".to_string(),
+            "models/Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert_eq!(p_12g_16ram.expert_ram_mb, 6_144);
     }
 }
