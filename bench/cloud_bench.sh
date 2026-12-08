@@ -71,7 +71,14 @@ GPU_DRIVER="unknown"
 PCIE_INFO="unknown"
 read_vram_used_mib() {
     if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | xargs
+        local v
+        v="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | xargs || true)"
+        if [[ "$v" =~ ^[0-9]+$ ]]; then
+            echo "$v"
+        else
+            # WSL2 (SaladCloud Windows nodes) often reports "[N/A]" for memory.used.
+            echo 0
+        fi
         return
     fi
     local f
@@ -89,11 +96,16 @@ PROBE_OUT="$("$EXE" probe 2>&1 || true)"
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
     BACKEND_LABEL="CUDA"
     GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)"
-    GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | xargs)"
-    GPU_DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | xargs)"
-    PCIE_GEN="$(nvidia-smi --query-gpu=pcie.link.gen.current --format=csv,noheader | head -n1 | xargs)"
-    PCIE_W="$(nvidia-smi --query-gpu=pcie.link.width.current --format=csv,noheader | head -n1 | xargs)"
-    PCIE_INFO="PCIe Gen${PCIE_GEN} x${PCIE_W}"
+    GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | xargs || true)"
+    [[ "$GPU_VRAM_MIB" =~ ^[0-9]+$ ]] || GPU_VRAM_MIB="0"
+    GPU_DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | xargs || echo unknown)"
+    PCIE_GEN="$(nvidia-smi --query-gpu=pcie.link.gen.current --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
+    PCIE_W="$(nvidia-smi --query-gpu=pcie.link.width.current --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
+    if [[ "$PCIE_GEN" =~ ^[0-9]+$ && "$PCIE_W" =~ ^[0-9]+$ ]]; then
+        PCIE_INFO="PCIe Gen${PCIE_GEN} x${PCIE_W}"
+    else
+        PCIE_INFO="WSL2/virtualized PCIe"
+    fi
 else
     BACKEND_LABEL="HIP"
     GPU_NAME="$(printf '%s\n' "$PROBE_OUT" | sed -n 's/^Device\[0\][[:space:]]*:[[:space:]]*//p' | head -n1 | xargs || true)"

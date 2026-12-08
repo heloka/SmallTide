@@ -217,10 +217,27 @@ unsafe impl Sync for CudaRuntime {}
 impl CudaRuntime {
     pub fn load() -> Result<Self> {
         let lib_name = if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" };
-        let lib = unsafe { Library::new(lib_name) }.map_err(|e| SmallTideError::Backend {
-            backend: "cuda",
-            message: format!("failed to load {lib_name}: {e}"),
-        })?;
+        let lib = unsafe { Library::new(lib_name) }
+            .or_else(|first_err| {
+                #[cfg(target_os = "linux")]
+                {
+                    // WSL2 / SaladCloud containers mount the Windows host CUDA driver under /usr/lib/wsl/lib.
+                    for fallback in [
+                        "/usr/lib/wsl/lib/libcuda.so.1",
+                        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                        "/usr/lib64/libcuda.so.1",
+                    ] {
+                        if let Ok(l) = unsafe { Library::new(fallback) } {
+                            return Ok(l);
+                        }
+                    }
+                }
+                Err(first_err)
+            })
+            .map_err(|e| SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("failed to load {lib_name}: {e}"),
+            })?;
         let lib = Arc::new(lib);
         macro_rules! sym {
             ($name:literal) => {{
