@@ -99,7 +99,7 @@ setup() {
 
 command="${1:-serve}"
 [[ $# -gt 0 ]] && shift
-if [[ "${BENCH_MODE:-0}" == "1" && "$command" == "serve" ]]; then
+if [[ "$command" == "serve" ]] && { [[ "${BENCH_MODE:-0}" == "1" ]] || [[ -n "${SALAD_MACHINE_ID:-}" && "${BENCH_MODE:-1}" != "0" ]]; }; then
     command="cloud-bench"
 fi
 
