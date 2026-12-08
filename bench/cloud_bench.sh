@@ -285,7 +285,7 @@ if os.path.exists(log_file):
 vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() and int(vram_mib) > 0 else 0
 vram_str = f"{vram_gb_round} GB, " if vram_gb_round else ""
 setup = f"**{gpu_name}** ({vram_str}{backend_label}, {pcie}, {ram_gb} GB RAM)"
-eng_cell = f"`{engine}` (`v{app_ver}`)" if app_ver else f"`{engine}`"
+eng_cell = f"⚡ `{engine}` (`v{app_ver}`)" if app_ver else f"`{engine}`"
 row = f"| {eng_cell} | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
 
 lines = [
