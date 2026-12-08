@@ -5007,7 +5007,12 @@ impl ComputeBackend for CudaBackend {
         );
         let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
         let mut args = [arg(&mut pxm), arg(&mut phd), arg(&mut pw), arg(&mut psc), arg(&mut phn), arg(&mut r), arg(&mut c), arg(&mut h)];
-        self.launch(self.kernels.qwen4_hc_up_mix_reduce_fp8_f32, (h.div_ceil(4), 1, 1), 64, &mut args, stream, "qwen4_hc_up_mix_reduce_fp8_f32")
+        let (gx, blk) = if rows >= 2 && rows <= 8 && hc_count == 4 {
+            (h.div_ceil(8), 128u32)
+        } else {
+            (h.div_ceil(4), 64u32)
+        };
+        self.launch(self.kernels.qwen4_hc_up_mix_reduce_fp8_f32, (gx, 1, 1), blk, &mut args, stream, "qwen4_hc_up_mix_reduce_fp8_f32")
     }
 
     fn qwen4_hc_down_inj_fp8(
@@ -5043,7 +5048,15 @@ impl ComputeBackend for CudaBackend {
             arg(&mut pwd), arg(&mut psd), arg(&mut pwi), arg(&mut psi),
             arg(&mut r), arg(&mut nd), arg(&mut ni), arg(&mut k),
         ];
-        let (gx, blk) = if rows == 1 { (nd + ni, 128u32) } else { ((nd + ni).div_ceil(2), 256u32) };
+        let use_wmma = rows >= 2 && rows <= 8 && k_cols % 64 == 0 && n_down % 8 == 0 && n_inj % 8 == 0;
+        let (gx, blk) = if use_wmma {
+            let kw = (k / 64).clamp(1, 16);
+            ((nd + ni) / 8, kw * 32)
+        } else if rows == 1 {
+            (nd + ni, 128u32)
+        } else {
+            ((nd + ni).div_ceil(2), 256u32)
+        };
         self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (gx, 1, 1), blk, &mut args, stream, "qwen4_hc_down_inj_fp8_f32")
     }
 
