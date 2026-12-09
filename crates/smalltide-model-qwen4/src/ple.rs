@@ -23,6 +23,156 @@ use std::os::windows::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
+#[cfg(target_os = "linux")]
+mod linux_io {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    const POSIX_FADV_RANDOM: i32 = 1;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+    const O_DIRECT_FLAG: i32 = 0o40000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT_FLAG: i32 = 0o200000;
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "aarch64"
+    )))]
+    const O_DIRECT_FLAG: i32 = 0;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+
+    pub fn direct_io_enabled() -> bool {
+        if O_DIRECT_FLAG == 0 {
+            return false;
+        }
+        std::env::var("SMALLTIDE_PLE_DIRECT_IO")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true)
+    }
+
+    pub fn try_open_direct(path: &Path, buffered: &File) -> Option<File> {
+        if !direct_io_enabled() {
+            unsafe {
+                posix_fadvise(buffered.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+            }
+            return None;
+        }
+        match OpenOptions::new().read(true).custom_flags(O_DIRECT_FLAG).open(path) {
+            Ok(df) => {
+                // Evict any stale startup page-cache pages for this PLE shard.
+                unsafe {
+                    posix_fadvise(buffered.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                }
+                Some(df)
+            }
+            Err(_) => {
+                unsafe {
+                    posix_fadvise(buffered.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+                }
+                None
+            }
+        }
+    }
+}
+
+#[repr(C, align(4096))]
+struct Aligned8K([u8; 8192]);
+
+struct PleFileHandle {
+    file: File,
+    #[cfg(target_os = "linux")]
+    direct: Option<File>,
+    #[cfg(target_os = "linux")]
+    file_len: u64,
+}
+
+impl PleFileHandle {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let direct = linux_io::try_open_direct(path, &file);
+            Ok(Self {
+                file,
+                direct,
+                file_len,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self { file })
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.direct.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn read_exact_at(&self, row_id: u64, off: u64, dst: &mut [u8]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(ref df) = self.direct {
+            if dst.len() <= 4096 {
+                let aligned_off = off & !4095u64;
+                let head = (off - aligned_off) as usize;
+                let need = (head + dst.len()).next_multiple_of(4096);
+                if need <= 8192 && aligned_off + need as u64 <= self.file_len {
+                    let mut buf = Aligned8K([0u8; 8192]);
+                    if let Ok(n) = df.read_at(&mut buf.0[..need], aligned_off) {
+                        if n >= head + dst.len() {
+                            dst.copy_from_slice(&buf.0[head..head + dst.len()]);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut got = 0usize;
+            while got < dst.len() {
+                let n = self.file.seek_read(&mut dst[got..], off + got as u64)?;
+                if n == 0 {
+                    return Err(SmallTideError::InvalidModel(format!(
+                        "unexpected EOF reading PLE row {row_id} at offset {off}"
+                    )));
+                }
+                got += n;
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut got = 0usize;
+            while got < dst.len() {
+                let n = self.file.read_at(&mut dst[got..], off + got as u64)?;
+                if n == 0 {
+                    return Err(SmallTideError::InvalidModel(format!(
+                        "unexpected EOF reading PLE row {row_id} at offset {off}"
+                    )));
+                }
+                got += n;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub const PLE_BIN_MAGIC: &[u8; 8] = b"Q4PLE001";
 pub const PLE_HEADER_BYTES: usize = 4096;
 
@@ -348,27 +498,27 @@ struct PleShardSpan {
 enum PleBacking {
     FlatFile {
         path: PathBuf,
-        file: File,
+        file: PleFileHandle,
     },
     ShardedSafetensors {
         paths: Vec<PathBuf>,
-        files: Vec<File>,
+        files: Vec<PleFileHandle>,
         spans: Vec<PleShardSpan>,
     },
 }
 
 impl PleBacking {
-    /// Opens an independent OS `File` handle set so each Windows worker thread avoids `FileObject->Lock`!
+    /// Opens an independent OS `File` handle set so each worker thread avoids kernel/Windows lock contention!
     fn reopen_independent(&self) -> Result<Self> {
         match self {
             PleBacking::FlatFile { path, .. } => Ok(PleBacking::FlatFile {
                 path: path.clone(),
-                file: File::open(path)?,
+                file: PleFileHandle::open(path)?,
             }),
             PleBacking::ShardedSafetensors { paths, spans, .. } => {
                 let mut files = Vec::with_capacity(paths.len());
                 for p in paths {
-                    files.push(File::open(p)?);
+                    files.push(PleFileHandle::open(p)?);
                 }
                 Ok(PleBacking::ShardedSafetensors {
                     paths: paths.clone(),
@@ -381,7 +531,7 @@ impl PleBacking {
 
     #[inline]
     fn read_row_disk(&self, row_id: u64, rb: u64, num_rows: u64, dst: &mut [u8]) -> Result<()> {
-        let (file, off): (&File, u64) = match self {
+        let (file, off): (&PleFileHandle, u64) = match self {
             PleBacking::FlatFile { file: f, .. } => (f, (PLE_HEADER_BYTES as u64) + row_id * rb),
             PleBacking::ShardedSafetensors { files, spans, .. } => {
                 let idx = spans.partition_point(|s| s.row_end <= row_id);
@@ -393,33 +543,7 @@ impl PleBacking {
                 (&files[sp.file_idx], sp.data_off + (row_id - sp.row_start) * rb)
             }
         };
-        #[cfg(windows)]
-        {
-            let mut got = 0usize;
-            while got < dst.len() {
-                let n = file.seek_read(&mut dst[got..], off + got as u64)?;
-                if n == 0 {
-                    return Err(SmallTideError::InvalidModel(format!(
-                        "unexpected EOF reading PLE row {row_id} at offset {off}"
-                    )));
-                }
-                got += n;
-            }
-        }
-        #[cfg(unix)]
-        {
-            let mut got = 0usize;
-            while got < dst.len() {
-                let n = file.read_at(&mut dst[got..], off + got as u64)?;
-                if n == 0 {
-                    return Err(SmallTideError::InvalidModel(format!(
-                        "unexpected EOF reading PLE row {row_id} at offset {off}"
-                    )));
-                }
-                got += n;
-            }
-        }
-        Ok(())
+        file.read_exact_at(row_id, off, dst)
     }
 }
 
@@ -611,11 +735,15 @@ impl PleNgramStore {
             SmallTideError::InvalidModel(format!("read {} header: {e}", path.display()))
         })?;
         let meta = PleNgramMeta::deserialize_header(&hdr_buf)?;
+        drop(file);
+        let ple_file = PleFileHandle::open(path).map_err(|e| {
+            SmallTideError::InvalidModel(format!("open {}: {e}", path.display()))
+        })?;
         let budget = cache_mb.max(1) * 1024 * 1024;
         let cache = RowCache::new(budget, meta.row_bytes());
         let backing = Arc::new(PleBacking::FlatFile {
             path: path.to_path_buf(),
-            file,
+            file: ple_file,
         });
         let io_pool = PleIoPool::new(Arc::clone(&backing), meta.num_rows);
         Ok(Self {
@@ -680,7 +808,7 @@ impl PleNgramStore {
         let rb = meta.row_bytes() as u64;
         let mut file_map: HashMap<String, usize> = HashMap::new();
         let mut paths: Vec<PathBuf> = Vec::new();
-        let mut files: Vec<File> = Vec::new();
+        let mut files: Vec<PleFileHandle> = Vec::new();
         let mut spans: Vec<PleShardSpan> = Vec::new();
         let mut row_cursor: u64 = 0;
 
@@ -696,7 +824,7 @@ impl PleNgramStore {
                 Some(&idx) => idx,
                 None => {
                     let full_p = model_dir.join(&shard_name);
-                    let f = File::open(&full_p)?;
+                    let f = PleFileHandle::open(&full_p)?;
                     let idx = files.len();
                     paths.push(full_p);
                     files.push(f);
@@ -716,8 +844,13 @@ impl PleNgramStore {
         meta.num_rows = row_cursor;
         let budget = cache_mb.max(1) * 1024 * 1024;
         let cache = RowCache::new(budget, meta.row_bytes());
+        let io_mode = if files.iter().all(|f| f.is_direct()) && !files.is_empty() {
+            "direct"
+        } else {
+            "buffered"
+        };
         eprintln!(
-            "[qwen4-ple] Opened direct zero-copy safetensors PLE ({} rows across {} spans in {} files, {:?}, scale={:.6}, {} MiB RAM cache)",
+            "[qwen4-ple] Opened direct zero-copy safetensors PLE ({} rows across {} spans in {} files, {:?}, scale={:.6}, {} MiB RAM cache, io={io_mode})",
             meta.num_rows,
             spans.len(),
             files.len(),

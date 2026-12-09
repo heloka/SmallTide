@@ -528,11 +528,22 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             }
         }
 
-        // Stream in batches of `dma_pinned_slots` into VRAM using buffered sequential `std::fs::File`
-        // (populates OS Standby RAM cache so repeat starts load in ~2-3s instead of re-reading slow USB/NVMe!).
-        // On-demand Tier-2 rescues still use `db.reader` (`FILE_FLAG_NO_BUFFERING`) to keep 16 GB RAM PCs lean.
+        // Stream in batches of `dma_pinned_slots` into VRAM using buffered sequential `std::fs::File`.
+        // On Linux with `SMALLTIDE_UNBUFFERED_LOAD=1` (default when all experts are already copied into
+        // Tier-1 RAM), incrementally drop consumed page-cache windows via `POSIX_FADV_DONTNEED` so
+        // 17+ GiB of `.stide` file cache doesn't crowd out RAM or trigger zram swaps on 32 GB hosts.
         use std::io::{Read as _, Seek as _, SeekFrom};
         let mut bulk_file = std::fs::File::open(stide_path)?;
+        #[cfg(target_os = "linux")]
+        let drop_load_cache = std::env::var("SMALLTIDE_UNBUFFERED_LOAD")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(all_ram_backed);
+        #[cfg(target_os = "linux")]
+        let mut last_fadvise_pos: u64 = 0;
+        #[cfg(target_os = "linux")]
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
         let mut toc_hdr = vec![0u8; 16 + total_experts * 16];
         bulk_file.read_exact(&mut toc_hdr)?;
         let slab_offset = |layer: usize, exp: usize| -> u64 {
@@ -568,6 +579,19 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         bulk_file.read_exact(&mut ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes])?;
                     }
                     cur_file_pos += slab_bytes as u64;
+                    #[cfg(target_os = "linux")]
+                    if drop_load_cache && cur_file_pos.saturating_sub(last_fadvise_pos) >= 512 * 1024 * 1024 {
+                        use std::os::unix::io::AsRawFd;
+                        unsafe {
+                            posix_fadvise(
+                                bulk_file.as_raw_fd(),
+                                last_fadvise_pos as i64,
+                                (cur_file_pos - last_fadvise_pos) as i64,
+                                4, // POSIX_FADV_DONTNEED
+                            );
+                        }
+                        last_fadvise_pos = cur_file_pos;
+                    }
                     ram_slot_owner[rslot] = Some((layer, exp));
                     ram_backing[layer][exp] = rslot as u32;
 
@@ -685,6 +709,19 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                         bulk_file.read_exact(&mut ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes])?;
                     }
                     cur_file_pos += slab_bytes as u64;
+                    #[cfg(target_os = "linux")]
+                    if drop_load_cache && cur_file_pos.saturating_sub(last_fadvise_pos) >= 512 * 1024 * 1024 {
+                        use std::os::unix::io::AsRawFd;
+                        unsafe {
+                            posix_fadvise(
+                                bulk_file.as_raw_fd(),
+                                last_fadvise_pos as i64,
+                                (cur_file_pos - last_fadvise_pos) as i64,
+                                4, // POSIX_FADV_DONTNEED
+                            );
+                        }
+                        last_fadvise_pos = cur_file_pos;
+                    }
                     ram_slot_owner[rslot] = Some((layer, exp));
                     tier_map[layer][exp] = ExpertTier::RamWarm(rslot);
                 }
@@ -705,6 +742,13 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             batch_slots.clear();
         } else if all_ram_backed {
             backend.sync_stream(copy_stream)?;
+        }
+        #[cfg(target_os = "linux")]
+        if drop_load_cache {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                posix_fadvise(bulk_file.as_raw_fd(), 0, 0, 4 /* POSIX_FADV_DONTNEED */);
+            }
         }
 
         // Upload all 40 slot tables to GPU.

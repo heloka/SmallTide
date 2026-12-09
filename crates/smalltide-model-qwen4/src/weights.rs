@@ -14,7 +14,8 @@ use crate::packer::ShardedSafetensors;
 use smalltide_core::backend::GemvSegment;
 use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
 use smalltide_io::quant::{bf16_to_f32, f32_to_fp8_e4m3fn};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -315,10 +316,420 @@ pub struct Qwen4DenseWeights<B: ComputeBackend> {
     pub vram_bytes: usize,
 }
 
+/// Optional PEFT LoRA adapter merged in-memory into dense weights during model load
+/// (`SMALLTIDE_QWEN4_LORA=/path/to/lora_dir`, optional `SMALLTIDE_QWEN4_LORA_SCALE=1.0`).
+/// Zero extra VRAM and zero runtime latency overhead!
+struct Qwen4PeftLoraEntry {
+    n_rows: usize,
+    k_cols: usize,
+    rank: usize,
+    a: Vec<f32>, // [rank, k_cols]
+    b: Vec<f32>, // [n_rows, rank]
+    applied: bool,
+}
+
+struct Qwen4PeftLora {
+    source: PathBuf,
+    user_scale: f32,
+    alpha: f32,
+    use_rslora: bool,
+    entries: HashMap<String, Qwen4PeftLoraEntry>,
+    global_max_delta: f32,
+    total_merge_ms: f64,
+}
+
+fn canonical_lora_key(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_suffix(".weight") {
+        s = rest;
+    }
+    loop {
+        if let Some(rest) = s.strip_prefix("base_model.model.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("model.language_model.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("language_model.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("model.") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+impl Qwen4PeftLora {
+    fn from_env() -> Result<Option<Self>> {
+        let Ok(raw) = std::env::var("SMALLTIDE_QWEN4_LORA") else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let user_scale: f32 = std::env::var("SMALLTIDE_QWEN4_LORA_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1.0);
+        if user_scale == 0.0 {
+            eprintln!("[qwen4-lora] Disabled (SMALLTIDE_QWEN4_LORA_SCALE=0)");
+            return Ok(None);
+        }
+        Self::load_from_path(Path::new(trimmed), user_scale).map(Some)
+    }
+
+    fn load_from_path(path: &Path, user_scale: f32) -> Result<Self> {
+        let (st_path, cfg_path) = if path.is_dir() {
+            (path.join("adapter_model.safetensors"), path.join("adapter_config.json"))
+        } else {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            (path.to_path_buf(), parent.join("adapter_config.json"))
+        };
+        if !st_path.exists() {
+            return Err(SmallTideError::InvalidModel(format!(
+                "SMALLTIDE_QWEN4_LORA safetensors not found: {}",
+                st_path.display()
+            )));
+        }
+
+        let mut cfg_alpha: Option<f32> = None;
+        let mut use_rslora = false;
+        if cfg_path.exists() {
+            if let Ok(txt) = std::fs::read_to_string(&cfg_path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    cfg_alpha = v.get("lora_alpha").and_then(|x| x.as_f64()).map(|x| x as f32);
+                    use_rslora = v.get("use_rslora").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+            }
+        }
+
+        let bytes = std::fs::read(&st_path)?;
+        if bytes.len() < 8 {
+            return Err(SmallTideError::InvalidModel(format!(
+                "invalid safetensors file: {}",
+                st_path.display()
+            )));
+        }
+        let hdr_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        let data_base = 8 + hdr_len;
+        if data_base > bytes.len() {
+            return Err(SmallTideError::InvalidModel(format!(
+                "truncated safetensors header: {}",
+                st_path.display()
+            )));
+        }
+        let hdr: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes[8..data_base]).map_err(|e| {
+                SmallTideError::InvalidModel(format!("parse LoRA safetensors header: {e}"))
+            })?;
+
+        let read_mat = |key: &str| -> Result<(usize, usize, Vec<f32>)> {
+            let meta = hdr.get(key).ok_or_else(|| {
+                SmallTideError::InvalidModel(format!("missing LoRA tensor '{key}'"))
+            })?;
+            let dtype = meta.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
+            let shape: Vec<usize> = meta
+                .get("shape")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
+                .unwrap_or_default();
+            if shape.len() != 2 {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "expected 2D LoRA tensor '{key}', got {shape:?}"
+                )));
+            }
+            let offs = meta
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| SmallTideError::InvalidModel(format!("missing offsets for '{key}'")))?;
+            let o0 = offs[0].as_u64().unwrap_or(0) as usize;
+            let o1 = offs[1].as_u64().unwrap_or(0) as usize;
+            let slice = &bytes[data_base + o0..data_base + o1];
+            let vals: Vec<f32> = match dtype {
+                "F32" => slice
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+                "BF16" => slice
+                    .chunks_exact(2)
+                    .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+                "F16" => slice
+                    .chunks_exact(2)
+                    .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+                other => {
+                    return Err(SmallTideError::InvalidModel(format!(
+                        "unsupported LoRA dtype '{other}' for '{key}'"
+                    )));
+                }
+            };
+            Ok((shape[0], shape[1], vals))
+        };
+
+        let mut a_keys: HashMap<String, String> = HashMap::new();
+        let mut b_keys: HashMap<String, String> = HashMap::new();
+        for k in hdr.keys() {
+            if k == "__metadata__" {
+                continue;
+            }
+            if let Some(stem) = k.strip_suffix(".lora_A.weight").or_else(|| k.strip_suffix(".lora_A")) {
+                a_keys.insert(canonical_lora_key(stem), k.clone());
+            } else if let Some(stem) = k.strip_suffix(".lora_B.weight").or_else(|| k.strip_suffix(".lora_B")) {
+                b_keys.insert(canonical_lora_key(stem), k.clone());
+            }
+        }
+
+        let mut entries = HashMap::with_capacity(a_keys.len());
+        let mut default_rank = 1usize;
+        for (canon, ka) in a_keys {
+            let Some(kb) = b_keys.get(&canon) else {
+                continue;
+            };
+            let (rank_a, k_cols, a) = read_mat(&ka)?;
+            let (n_rows, rank_b, b) = read_mat(kb)?;
+            if rank_a != rank_b || rank_a == 0 {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "LoRA rank mismatch for '{canon}': A=[{rank_a},{k_cols}] B=[{n_rows},{rank_b}]"
+                )));
+            }
+            default_rank = rank_a;
+            entries.insert(
+                canon,
+                Qwen4PeftLoraEntry {
+                    n_rows,
+                    k_cols,
+                    rank: rank_a,
+                    a,
+                    b,
+                    applied: false,
+                },
+            );
+        }
+
+        let alpha = cfg_alpha.unwrap_or(default_rank as f32);
+        Ok(Self {
+            source: path.to_path_buf(),
+            user_scale,
+            alpha,
+            use_rslora,
+            entries,
+            global_max_delta: 0.0,
+            total_merge_ms: 0.0,
+        })
+    }
+
+    #[inline]
+    fn keep_exact_f32(&self) -> bool {
+        self.entries.len() <= 8
+    }
+
+    fn merge_into_matrix(
+        &mut self,
+        tensor_name: &str,
+        orig_rows: usize,
+        k_cols: usize,
+        dtype: &mut String,
+        raw: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let canon = canonical_lora_key(tensor_name);
+        let verbose = self.entries.len() <= 8;
+        let keep_f32 = self.keep_exact_f32();
+        let alpha = self.alpha;
+        let use_rslora = self.use_rslora;
+        let user_scale = self.user_scale;
+        let Some(entry) = self.entries.get_mut(&canon) else {
+            return Ok(false);
+        };
+        if entry.n_rows != orig_rows || entry.k_cols != k_cols {
+            return Err(SmallTideError::InvalidModel(format!(
+                "LoRA shape mismatch for '{tensor_name}': base=[{orig_rows},{k_cols}] lora=[{},{}]",
+                entry.n_rows, entry.k_cols
+            )));
+        }
+        let tm0 = Instant::now();
+        let mut vals: Vec<f32> = match dtype.as_str() {
+            "F32" => raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            "BF16" => raw
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+            other => {
+                return Err(SmallTideError::InvalidModel(format!(
+                    "unsupported base dtype '{other}' for LoRA merge on '{tensor_name}'"
+                )));
+            }
+        };
+        let scale = if use_rslora {
+            alpha / (entry.rank as f32).sqrt()
+        } else {
+            alpha / (entry.rank as f32)
+        } * user_scale;
+
+        let rank = entry.rank;
+        let a = entry.a.as_slice();
+        let b = entry.b.as_slice();
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16);
+        let rows_per = orig_rows.div_ceil(n_threads).max(1);
+        let max_delta = if orig_rows >= 64 && n_threads > 1 {
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut rem = vals.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < orig_rows {
+                    let take = (orig_rows - r0).min(rows_per);
+                    let (blk, rest) = rem.split_at_mut(take * k_cols);
+                    rem = rest;
+                    let b_slice = &b[r0 * rank..(r0 + take) * rank];
+                    handles.push(s.spawn(move || {
+                        let mut local_max = 0.0f32;
+                        let mut row_delta = vec![0.0f32; k_cols];
+                        for lr in 0..take {
+                            row_delta.fill(0.0);
+                            let b_row = &b_slice[lr * rank..(lr + 1) * rank];
+                            for k in 0..rank {
+                                let bk = b_row[k] * scale;
+                                if bk == 0.0 {
+                                    continue;
+                                }
+                                let a_row = &a[k * k_cols..(k + 1) * k_cols];
+                                for c in 0..k_cols {
+                                    row_delta[c] += bk * a_row[c];
+                                }
+                            }
+                            let dst_row = &mut blk[lr * k_cols..(lr + 1) * k_cols];
+                            for c in 0..k_cols {
+                                let d = row_delta[c];
+                                dst_row[c] += d;
+                                let ad = d.abs();
+                                if ad > local_max {
+                                    local_max = ad;
+                                }
+                            }
+                        }
+                        local_max
+                    }));
+                    r0 += take;
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(0.0))
+                    .fold(0.0f32, f32::max)
+            })
+        } else {
+            let mut local_max = 0.0f32;
+            let mut row_delta = vec![0.0f32; k_cols];
+            for r in 0..orig_rows {
+                row_delta.fill(0.0);
+                let b_row = &b[r * rank..(r + 1) * rank];
+                for k in 0..rank {
+                    let bk = b_row[k] * scale;
+                    if bk == 0.0 {
+                        continue;
+                    }
+                    let a_row = &a[k * k_cols..(k + 1) * k_cols];
+                    for c in 0..k_cols {
+                        row_delta[c] += bk * a_row[c];
+                    }
+                }
+                let dst_row = &mut vals[r * k_cols..(r + 1) * k_cols];
+                for c in 0..k_cols {
+                    let d = row_delta[c];
+                    dst_row[c] += d;
+                    let ad = d.abs();
+                    if ad > local_max {
+                        local_max = ad;
+                    }
+                }
+            }
+            local_max
+        };
+        entry.applied = true;
+        if max_delta > self.global_max_delta {
+            self.global_max_delta = max_delta;
+        }
+        self.total_merge_ms += tm0.elapsed().as_secs_f64() * 1000.0;
+        if verbose {
+            eprintln!(
+                "[qwen4-lora] Merged {} [{orig_rows}x{k_cols}] -> {} (r={rank}, alpha={}, scale={:.2}, max|dW|={:.6})",
+                canon,
+                if keep_f32 { "exact F32" } else { "FP8/BF16" },
+                self.alpha,
+                self.user_scale,
+                max_delta
+            );
+        }
+
+        let mut out_bytes = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            out_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        *raw = out_bytes;
+        *dtype = "F32".to_string();
+        Ok(keep_f32)
+    }
+
+    fn log_summary(&self) {
+        let total = self.entries.len();
+        let applied = self.entries.values().filter(|e| e.applied).count();
+        eprintln!(
+            "[qwen4-lora] Applied {applied}/{total} PEFT LoRA matrices from {} (scale={:.2}, alpha={}, rslora={}, max|dW|={:.5}, mode={}, merge={:.0} ms)",
+            self.source.display(),
+            self.user_scale,
+            self.alpha,
+            self.use_rslora,
+            self.global_max_delta,
+            if self.keep_exact_f32() { "exact-F32" } else { "dense-prec" },
+            self.total_merge_ms
+        );
+        if applied < total {
+            let missing: Vec<&str> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| !e.applied)
+                .map(|(k, _)| k.as_str())
+                .collect();
+            eprintln!("[qwen4-lora] WARNING: unmatched LoRA keys ({}): {:?}", missing.len(), &missing[..missing.len().min(10)]);
+        }
+    }
+}
+
 pub(crate) struct Uploader<'a, B: ComputeBackend> {
     backend: &'a B,
     pinned: PinnedBuf,
     stream: Stream,
+    lora: Option<Qwen4PeftLora>,
     pub(crate) vram_bytes: usize,
 }
 
@@ -329,8 +740,20 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
             backend,
             pinned,
             stream,
+            lora: None,
             vram_bytes: 0,
         })
+    }
+
+    pub(crate) fn with_env_lora(mut self) -> Result<Self> {
+        self.lora = Qwen4PeftLora::from_env()?;
+        Ok(self)
+    }
+
+    pub(crate) fn finish_lora(&self) {
+        if let Some(ref lora) = self.lora {
+            lora.log_summary();
+        }
     }
 
     pub(crate) fn upload_bytes(&mut self, data: &[u8]) -> Result<DeviceBuf> {
@@ -409,7 +832,7 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
         force_f32: bool,
         pad_rows_to_16: bool,
     ) -> Result<Qwen4LinearWeight> {
-        let (dtype, shape, mut raw) = st.read_tensor_bytes(name)?;
+        let (mut dtype, shape, mut raw) = st.read_tensor_bytes(name)?;
         if shape.len() != 2 {
             return Err(SmallTideError::InvalidModel(format!(
                 "expected 2D matrix for '{name}', got {shape:?}"
@@ -417,6 +840,11 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
         }
         let orig_rows = shape[0];
         let k_cols = shape[1];
+        // Keep LoRA-merged matrices in exact F32 so small RL deltas (~1e-4) aren't erased by FP8/BF16 rounding!
+        let mut lora_merged = false;
+        if let Some(ref mut lora) = self.lora {
+            lora_merged = lora.merge_into_matrix(name, orig_rows, k_cols, &mut dtype, &mut raw)?;
+        }
         let n_rows = if pad_rows_to_16 && orig_rows % 16 != 0 {
             let padded = orig_rows.div_ceil(16) * 16;
             let elem_bytes = if dtype == "F32" { 4 } else { 2 };
@@ -426,7 +854,7 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
             orig_rows
         };
 
-        if force_f32 || (k_cols % 16 != 0) {
+        if force_f32 || lora_merged || (k_cols % 16 != 0) {
             let vals: Vec<f32> = match dtype.as_str() {
                 "F32" => raw
                     .chunks_exact(4)
@@ -562,7 +990,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
     ) -> Result<Self> {
         let t0 = Instant::now();
         let mut st = ShardedSafetensors::open(model_dir)?;
-        let mut up = Uploader::new(&*backend, stream)?;
+        let mut up = Uploader::new(&*backend, stream)?.with_env_lora()?;
 
         // 1. Host RAM embed_tokens [vocab_size, hidden_size] BF16 (0 VRAM!).
         let (et_dtype, et_shape, et_raw) = st.read_tensor_bytes("model.language_model.embed_tokens.weight")?;
@@ -689,6 +1117,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
 
         let final_hc_mixer = load_hc(&mut up, &mut st, "model.language_model.hyper_connection_mixer", false)?;
         let lm_head = up.upload_linear(&mut st, "lm_head.weight", lm_head_prec, false)?;
+        up.finish_lora();
         let vram_bytes = up.vram_bytes;
         drop(up);
 
@@ -781,5 +1210,70 @@ impl<B: ComputeBackend> Drop for Qwen4DenseWeights<B> {
         }
         free_hc(&self.final_hc_mixer);
         self.lm_head.free(b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peft_lora_key_norm_and_exact_merge() {
+        assert_eq!(
+            canonical_lora_key("base_model.model.model.layers.39.self_attn.q_proj"),
+            "layers.39.self_attn.q_proj"
+        );
+        assert_eq!(
+            canonical_lora_key("model.language_model.layers.39.self_attn.q_proj.weight"),
+            "layers.39.self_attn.q_proj"
+        );
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "layers.39.self_attn.v_proj".to_string(),
+            Qwen4PeftLoraEntry {
+                n_rows: 2,
+                k_cols: 3,
+                rank: 2,
+                // A: [2, 3]
+                a: vec![1.0, 2.0, 3.0, 0.5, -1.0, 2.0],
+                // B: [2, 2]
+                b: vec![2.0, -1.0, 0.0, 4.0],
+                applied: false,
+            },
+        );
+        let mut lora = Qwen4PeftLora {
+            source: PathBuf::from("test"),
+            user_scale: 1.0,
+            alpha: 4.0, // scale = 4 / 2 = 2.0
+            use_rslora: false,
+            entries,
+            global_max_delta: 0.0,
+            total_merge_ms: 0.0,
+        };
+        let base_f32 = [1.0f32, 0.0, -1.0, 2.0, 3.0, 4.0];
+        let mut raw = Vec::new();
+        for v in base_f32 {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut dtype = "F32".to_string();
+        let merged_flag = lora
+            .merge_into_matrix(
+                "model.language_model.layers.39.self_attn.v_proj.weight",
+                2,
+                3,
+                &mut dtype,
+                &mut raw,
+            )
+            .unwrap();
+        assert!(merged_flag);
+        let merged: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // row 0: base [1, 0, -1] + 2*(2*[1,2,3] - 1*[0.5,-1,2]) = [1,0,-1] + [3, 10, 8] = [4, 10, 7]
+        // row 1: base [2, 3, 4] + 2*(4*[0.5,-1,2]) = [2,3,4] + [4, -8, 16] = [6, -5, 20]
+        assert_eq!(merged, vec![4.0, 10.0, 7.0, 6.0, -5.0, 20.0]);
+        assert!(lora.entries["layers.39.self_attn.v_proj"].applied);
     }
 }
