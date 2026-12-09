@@ -659,6 +659,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         let use_split_overlap = !pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows;
         let mut overlapped_rescued: Option<crate::pager::StagedRescues> = None;
         let mut overlapped_overflow: Option<Vec<u32>> = None;
+        let mut overlapped_prefill_route: Option<Vec<u32>> = None;
         if !pager.all_resident && rows <= 16 {
             backend.record_event(pager.route_ready_event, stream)?;
             lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
@@ -705,6 +706,26 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     overlapped_overflow = Some(r_host);
                 }
             }
+        } else if !pager.all_resident {
+            // Prefill (`rows > 16`): overlap `shared_down_proj` + `zero_f32(moe_tmp)` on `stream`
+            // with async `sc.route` D2H on `copy_stream`!
+            backend.record_event(pager.route_ready_event, stream)?;
+            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
+            backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
+            backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+            let mut r_host = vec![0u32; rows * 16];
+            backend.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
+                sc.route,
+                0,
+                pager.copy_stream,
+            )?;
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                r0.copy_from_slice(&r_host[..16]);
+                pager.record_layer_route(layer_idx, &r0);
+            }
+            overlapped_prefill_route = Some(r_host);
         } else {
             lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             if watch_this {
@@ -869,10 +890,10 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     &r_host,
                     sc.route,
                     rows,
-                    sc.moe_desc,
-                    sc.pinned_desc,
+                    &sc.prefill_desc_gpu,
+                    &sc.prefill_desc_pinned,
                     stream,
-                    |n_work, pairs_off| {
+                    |desc_gpu, n_work, pairs_off| {
                         let gp = GroupedMoeParams {
                             rows,
                             n_work,
@@ -889,7 +910,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                             sc.x_mixed,
                             sc.route,
                             pool,
-                            sc.moe_desc,
+                            desc_gpu,
                             gp,
                             false,
                             stream,
@@ -940,18 +961,22 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 stream,
             )?;
         } else {
-            // 16 GB TideLM chunked prefill (or multi-row rescue overflow): host-grouped TideLM batches!
-            let mut r_host = vec![0u32; rows * 16];
-            backend.memcpy_d2h_sync(
-                unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
-                sc.route,
-                0,
-                stream,
-            )?;
+            // 16 GB TideLM chunked prefill (or multi-row rescue overflow): async double-buffered TideLM batches!
+            let r_host = match overlapped_prefill_route {
+                Some(v) => v,
+                None => {
+                    let mut v = vec![0u32; rows * 16];
+                    backend.memcpy_d2h_sync(
+                        unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, rows * 64) },
+                        sc.route,
+                        0,
+                        stream,
+                    )?;
+                    backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
+                    v
+                }
+            };
             let do_fused_reduce = pager.all_resident;
-            if !do_fused_reduce {
-                backend.zero_f32(sc.moe_tmp, rows * 8 * h, stream)?;
-            }
             let pool = pager.expert_pool;
             let stride = pager.slab_bytes;
             let inter = cfg.moe_intermediate_size;
@@ -960,10 +985,10 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 &r_host,
                 sc.route,
                 rows,
-                sc.moe_desc,
-                sc.pinned_desc,
+                &sc.prefill_desc_gpu,
+                &sc.prefill_desc_pinned,
                 stream,
-                |n_work, pairs_off| {
+                |desc_gpu, n_work, pairs_off| {
                     let gp = GroupedMoeParams {
                         rows,
                         n_work,
@@ -980,7 +1005,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                         sc.x_mixed,
                         sc.route,
                         pool,
-                        sc.moe_desc,
+                        desc_gpu,
                         gp,
                         do_fused_reduce,
                         stream,
@@ -1619,10 +1644,10 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 &r_host,
                 sc.route,
                 rows,
-                sc.moe_desc,
-                sc.pinned_desc,
+                &sc.prefill_desc_gpu,
+                &sc.prefill_desc_pinned,
                 stream,
-                |n_work, pairs_off| {
+                |desc_gpu, n_work, pairs_off| {
                     let gp = GroupedMoeParams {
                         rows,
                         n_work,
@@ -1639,7 +1664,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                         sc.x_mixed,
                         sc.route,
                         pool,
-                        sc.moe_desc,
+                        desc_gpu,
                         gp,
                         false,
                         stream,

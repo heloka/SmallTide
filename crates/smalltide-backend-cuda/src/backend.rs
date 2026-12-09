@@ -4839,10 +4839,9 @@ impl ComputeBackend for CudaBackend {
         if rows == 0 {
             return Ok(());
         }
-        let (mut piq, mut psc, mut ptg, mut pikc, mut pikt, mut pqk, mut pqw, mut pkw) = (
+        let (mut piq, mut psc, mut pikc, mut pikt, mut pqk, mut pqw, mut pkw) = (
             self.dev_ptr(iq_scratch)?,
             self.dev_ptr(scores_scratch)?,
-            self.dev_ptr(topk_groups_out)?,
             self.dev_ptr(ik_comp)?,
             self.dev_ptr(ik_tail)?,
             self.dev_ptr(index_qk)?,
@@ -4870,10 +4869,22 @@ impl ComputeBackend for CudaBackend {
         }
         let mut aq = [arg(&mut piq), arg(&mut pqk), arg(&mut pqw), arg(&mut p0), arg(&mut r), arg(&mut l2t), arg(&mut ep), arg(&mut pthw), arg(&mut rdelta)];
         self.launch(self.kernels.qwen4_qsa_indexer_q_f32, (4, r, 1), 32, &mut aq, stream, "qwen4_qsa_indexer_q_f32")?;
-        let mut asc = [arg(&mut psc), arg(&mut piq), arg(&mut pikc), arg(&mut p0), arg(&mut r), arg(&mut ss)];
-        self.launch(self.kernels.qwen4_qsa_indexer_score_f32, ((max_complete_groups as u32).div_ceil(8), r, 1), 256, &mut asc, stream, "qwen4_qsa_indexer_score_f32")?;
-        let mut atk = [arg(&mut ptg), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut bg)];
-        self.launch(self.kernels.qwen4_qsa_topk_groups_f32, (r, 1, 1), 256, &mut atk, stream, "qwen4_qsa_topk_groups_f32")
+        let score_rows_cap = (scores_scratch.size_bytes / (score_stride * 4)).max(1);
+        let mut row_off = 0usize;
+        while row_off < rows {
+            let sub_rows = (rows - row_off).min(score_rows_cap);
+            let sub_max_groups = (pos0 + row_off + sub_rows) / 4;
+            let mut sub_p0 = (pos0 + row_off) as u32;
+            let mut sub_r = sub_rows as u32;
+            let mut sub_piq = self.dev_ptr(iq_scratch.slice(row_off * 4 * 128 * 4, sub_rows * 4 * 128 * 4))?;
+            let mut sub_ptg = self.dev_ptr(topk_groups_out.slice(row_off * budget_groups * 4, sub_rows * budget_groups * 4))?;
+            let mut asc = [arg(&mut psc), arg(&mut sub_piq), arg(&mut pikc), arg(&mut sub_p0), arg(&mut sub_r), arg(&mut ss)];
+            self.launch(self.kernels.qwen4_qsa_indexer_score_f32, ((sub_max_groups as u32).div_ceil(8), sub_r, 1), 256, &mut asc, stream, "qwen4_qsa_indexer_score_f32")?;
+            let mut atk = [arg(&mut sub_ptg), arg(&mut psc), arg(&mut sub_p0), arg(&mut sub_r), arg(&mut ss), arg(&mut bg)];
+            self.launch(self.kernels.qwen4_qsa_topk_groups_f32, (sub_r, 1, 1), 256, &mut atk, stream, "qwen4_qsa_topk_groups_f32")?;
+            row_off += sub_rows;
+        }
+        Ok(())
     }
 
     fn qwen4_qsa_attn(

@@ -835,6 +835,47 @@ impl PleNgramStore {
         Ok(())
     }
 
+    /// Asynchronously warms the direct-mapped RAM cache for `token_ids` (using a copy of
+    /// `prev_tokens` without mutating caller state) so the next prefill chunk hits 100% RAM cache!
+    pub fn prefetch_tokens(&self, mut prev_tokens: [u32; 2], token_ids: &[u32]) -> Result<()> {
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let ids = self.meta.compute_ngram_ids(&mut prev_tokens, token_ids);
+        let rb = self.meta.row_bytes();
+        let mut miss_rows: Vec<u64> = Vec::new();
+        {
+            let guard = self.cache.read().unwrap();
+            for &row_id in &ids {
+                let slot = guard.slot_for(row_id);
+                if guard.tags[slot] != row_id {
+                    miss_rows.push(row_id);
+                }
+            }
+        }
+        if miss_rows.is_empty() {
+            return Ok(());
+        }
+        miss_rows.sort_unstable();
+        miss_rows.dedup();
+        let mut raw_buf = vec![0u8; miss_rows.len() * rb];
+        if miss_rows.len() >= 8 {
+            self.io_pool.fetch_batch(&miss_rows, rb, &mut raw_buf)?;
+        } else {
+            for (i, &row_id) in miss_rows.iter().enumerate() {
+                self.read_row_disk(row_id, &mut raw_buf[i * rb..(i + 1) * rb])?;
+            }
+        }
+        let mut guard = self.cache.write().unwrap();
+        for (i, &row_id) in miss_rows.iter().enumerate() {
+            let raw = &raw_buf[i * rb..(i + 1) * rb];
+            let slot = guard.slot_for(row_id);
+            guard.tags[slot] = row_id;
+            guard.data[slot * rb..(slot + 1) * rb].copy_from_slice(raw);
+        }
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> (u64, u64) {
         (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
     }

@@ -1013,6 +1013,18 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         chunk_tokens: &[u32],
         need_logits: bool,
     ) -> Result<Option<&[f32]>> {
+        self.prefill_chunk_lane_with_prefetch(lane, chunk_tokens, None, need_logits)
+    }
+
+    /// Runs a single prefill chunk on `lane` while asynchronously prefetching PLE n-gram rows
+    /// for `next_chunk_tokens` into the RAM cache in parallel with GPU compute!
+    pub fn prefill_chunk_lane_with_prefetch(
+        &mut self,
+        lane: usize,
+        chunk_tokens: &[u32],
+        next_chunk_tokens: Option<&[u32]>,
+        need_logits: bool,
+    ) -> Result<Option<&[f32]>> {
         if chunk_tokens.is_empty() {
             return Ok(if need_logits { Some(&self.logits_host) } else { None });
         }
@@ -1023,22 +1035,52 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         } else {
             None
         };
-        qwen4_forward_rows(
-            &*self.backend,
-            &self.cfg,
-            &self.weights,
-            self.ple.as_ref(),
-            &mut self.pager,
-            &mut self.kv_pool,
-            &mut self.lanes[lane],
-            &self.sc,
-            chunk_tokens,
-            if need_logits { 1 } else { 0 },
-            tap_layers,
-            self.tap_mode,
-            false,
-            self.compute_stream,
-        )?;
+        let next_ple: Option<([u32; 2], &[u32])> = next_chunk_tokens
+            .filter(|nxt| !nxt.is_empty() && self.ple.is_some())
+            .map(|nxt| {
+                let prev = self.lanes[lane].ple.prev_tokens;
+                let n = chunk_tokens.len();
+                let next_prev = if n >= 2 {
+                    [chunk_tokens[n - 2], chunk_tokens[n - 1]]
+                } else {
+                    [prev[1], chunk_tokens[0]]
+                };
+                (next_prev, nxt)
+            });
+
+        let ple_ref = self.ple.as_ref();
+        let backend_ref = &*self.backend;
+        let cfg_ref = &self.cfg;
+        let weights_ref = &self.weights;
+        let pager_ref = &mut self.pager;
+        let kv_pool_ref = &mut self.kv_pool;
+        let lane_ref = &mut self.lanes[lane];
+        let sc_ref = &self.sc;
+        let tap_mode = self.tap_mode;
+        let compute_stream = self.compute_stream;
+        std::thread::scope(|s| -> Result<()> {
+            if let (Some(ple), Some((np, nxt))) = (ple_ref, next_ple) {
+                s.spawn(move || {
+                    let _ = ple.prefetch_tokens(np, nxt);
+                });
+            }
+            qwen4_forward_rows(
+                backend_ref,
+                cfg_ref,
+                weights_ref,
+                ple_ref,
+                pager_ref,
+                kv_pool_ref,
+                lane_ref,
+                sc_ref,
+                chunk_tokens,
+                if need_logits { 1 } else { 0 },
+                tap_layers,
+                tap_mode,
+                false,
+                compute_stream,
+            )
+        })?;
         if let Some(ref mut df) = self.dflash2 {
             df.commit_context_lane(
                 lane,
@@ -1088,9 +1130,21 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let mut off = 0usize;
         while off < n {
             let take = (n - off).min(self.prefill_chunk);
-            let is_last = off + take == n;
-            let _ = self.prefill_chunk_lane(lane, &tokens[off..off + take], is_last)?;
-            off += take;
+            let next_off = off + take;
+            let is_last = next_off == n;
+            let next_chunk = if is_last {
+                None
+            } else {
+                let next_take = (n - next_off).min(self.prefill_chunk);
+                Some(&tokens[next_off..next_off + next_take])
+            };
+            let _ = self.prefill_chunk_lane_with_prefetch(
+                lane,
+                &tokens[off..next_off],
+                next_chunk,
+                is_last,
+            )?;
+            off = next_off;
         }
         Ok(&self.logits_host)
     }

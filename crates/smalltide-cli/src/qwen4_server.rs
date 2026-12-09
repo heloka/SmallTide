@@ -3773,8 +3773,15 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             need_add,
                         );
                     }
+                    let next_chunk = if is_last {
+                        None
+                    } else {
+                        let next_off = off + take;
+                        let next_take = (n - next_off).min(engine.prefill_chunk);
+                        Some(&act.job.prompt_ids[next_off..next_off + next_take])
+                    };
                     match engine
-                        .prefill_chunk_lane(lane, chunk, is_last)
+                        .prefill_chunk_lane_with_prefetch(lane, chunk, next_chunk, is_last)
                         .map(|o| o.map(|s| s.to_vec()))
                     {
                         Ok(opt_logits) => {

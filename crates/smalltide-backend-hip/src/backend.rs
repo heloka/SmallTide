@@ -2115,6 +2115,78 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.gemm_fp8_e4m3_batched_f32, (n.div_ceil(4), m.div_ceil(8), 1), 128, &mut args, stream, "launch(gemm_fp8_rows)")
     }
 
+    fn gemm_fp8_multi_rows(
+        &self,
+        x: DeviceBuf,
+        outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize)],
+        rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || outs.is_empty() {
+            return Ok(());
+        }
+        if outs.len() == 1 || rows <= 16 || k_cols % 32 != 0
+            || std::env::var_os("SMALLTIDE_GEMM_SCALAR").is_some()
+            || std::env::var_os("SMALLTIDE_GEMM_NO_X16").is_some()
+        {
+            for &(y, w, sc, n) in outs {
+                self.gemm_fp8_rows(y, x, w, sc, rows, n, k_cols, stream)?;
+            }
+            return Ok(());
+        }
+        // Convert shared input `x` -> FP16 ONCE for all projections in `outs`!
+        let need = rows * k_cols * 2;
+        let x16 = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        self.f32_to_f16(x16, x, rows * k_cols, stream)?;
+        let mut xh = self.dev_ptr(x16)?;
+        let (mut m, mut k) = (rows as u32, k_cols as u32);
+        for &(y, w_fp8, row_scales, n_rows) in outs {
+            let (mut a, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+            let mut n = n_rows as u32;
+            let mut args16 = [p(&mut a), p(&mut xh), p(&mut c), p(&mut d), p(&mut m), p(&mut n), p(&mut k)];
+            if rows <= 32 || n_rows <= 32 {
+                self.launch(
+                    self.kernels.gemm_fp8_rows_wmma_x16_m32,
+                    (n.div_ceil(32), m.div_ceil(32), 1),
+                    64,
+                    &mut args16,
+                    stream,
+                    "launch(gemm_fp8_rows_wmma_x16_m32)",
+                )?;
+            } else if rows <= 64 || n_rows <= 512 {
+                self.launch(
+                    self.kernels.gemm_fp8_rows_wmma_x16_m64,
+                    (n.div_ceil(32), m.div_ceil(64), 1),
+                    64,
+                    &mut args16,
+                    stream,
+                    "launch(gemm_fp8_rows_wmma_x16_m64)",
+                )?;
+            } else {
+                self.launch(
+                    self.kernels.gemm_fp8_rows_wmma_x16,
+                    (n.div_ceil(64), m.div_ceil(64), 1),
+                    64,
+                    &mut args16,
+                    stream,
+                    "launch(gemm_fp8_rows_wmma_x16)",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn gemm_fp8_rows_decode(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf,
         rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
         if rows > 8 || k_cols % 16 != 0 {
@@ -3566,10 +3638,9 @@ impl ComputeBackend for HipBackend {
         if rows == 0 {
             return Ok(());
         }
-        let (mut piq, mut psc, mut ptg, mut pikc, mut pikt, mut pqk, mut pqw, mut pkw) = (
+        let (mut piq, mut psc, mut pikc, mut pikt, mut pqk, mut pqw, mut pkw) = (
             self.dev_ptr(iq_scratch)?,
             self.dev_ptr(scores_scratch)?,
-            self.dev_ptr(topk_groups_out)?,
             self.dev_ptr(ik_comp)?,
             self.dev_ptr(ik_tail)?,
             self.dev_ptr(index_qk)?,
@@ -3595,10 +3666,22 @@ impl ComputeBackend for HipBackend {
         }
         let mut aq = [p(&mut piq), p(&mut pqk), p(&mut pqw), p(&mut p0), p(&mut r), p(&mut l2t), p(&mut ep), p(&mut pthw), p(&mut rdelta)];
         self.launch(self.kernels.qwen4_qsa_indexer_q_f32, (4, r, 1), 32, &mut aq, stream, "launch(qwen4_qsa_indexer_q)")?;
-        let mut asc = [p(&mut psc), p(&mut piq), p(&mut pikc), p(&mut p0), p(&mut r), p(&mut ss)];
-        self.launch(self.kernels.qwen4_qsa_indexer_score_f32, ((max_complete_groups as u32).div_ceil(8), r, 1), 256, &mut asc, stream, "launch(qwen4_qsa_indexer_score)")?;
-        let mut atk = [p(&mut ptg), p(&mut psc), p(&mut p0), p(&mut r), p(&mut ss), p(&mut bg)];
-        self.launch(self.kernels.qwen4_qsa_topk_groups_f32, (r, 1, 1), 256, &mut atk, stream, "launch(qwen4_qsa_topk_groups)")
+        let score_rows_cap = (scores_scratch.size_bytes / (score_stride * 4)).max(1);
+        let mut row_off = 0usize;
+        while row_off < rows {
+            let sub_rows = (rows - row_off).min(score_rows_cap);
+            let sub_max_groups = (pos0 + row_off + sub_rows) / 4;
+            let mut sub_p0 = (pos0 + row_off) as u32;
+            let mut sub_r = sub_rows as u32;
+            let mut sub_piq = self.dev_ptr(iq_scratch.slice(row_off * 4 * 128 * 4, sub_rows * 4 * 128 * 4))?;
+            let mut sub_ptg = self.dev_ptr(topk_groups_out.slice(row_off * budget_groups * 4, sub_rows * budget_groups * 4))?;
+            let mut asc = [p(&mut psc), p(&mut sub_piq), p(&mut pikc), p(&mut sub_p0), p(&mut sub_r), p(&mut ss)];
+            self.launch(self.kernels.qwen4_qsa_indexer_score_f32, ((sub_max_groups as u32).div_ceil(8), sub_r, 1), 256, &mut asc, stream, "launch(qwen4_qsa_indexer_score)")?;
+            let mut atk = [p(&mut sub_ptg), p(&mut psc), p(&mut sub_p0), p(&mut sub_r), p(&mut ss), p(&mut bg)];
+            self.launch(self.kernels.qwen4_qsa_topk_groups_f32, (sub_r, 1, 1), 256, &mut atk, stream, "launch(qwen4_qsa_topk_groups)")?;
+            row_off += sub_rows;
+        }
+        Ok(())
     }
 
     fn qwen4_qsa_attn(
@@ -3656,7 +3739,12 @@ impl ComputeBackend for HipBackend {
             p(&mut pkc), p(&mut pks), p(&mut pvc), p(&mut pvs), p(&mut ppt), p(&mut ptg),
             p(&mut nq), p(&mut nkv), p(&mut p0), p(&mut r), p(&mut bg), p(&mut nsp),
         ];
-        self.launch(self.kernels.qwen4_qsa_attn_split_f32, (nq.div_ceil(4), r, nsp), 128, &mut args, stream, "launch(qwen4_qsa_attn_split)")?;
+        let (grid_x, blk) = if nq == nkv * 8 {
+            (nkv, 64u32)
+        } else {
+            (nq.div_ceil(4), 128u32)
+        };
+        self.launch(self.kernels.qwen4_qsa_attn_split_f32, (grid_x, r, nsp), blk, &mut args, stream, "launch(qwen4_qsa_attn_split)")?;
         if nsp > 1 {
             let mut rargs = [p(&mut pout), p(&mut ppo), p(&mut ppm), p(&mut ppl), p(&mut pg), p(&mut nq), p(&mut r), p(&mut nsp)];
             self.launch(self.kernels.qwen4_qsa_attn_reduce_f32, (nq, r, 1), 64, &mut rargs, stream, "launch(qwen4_qsa_attn_reduce)")?;

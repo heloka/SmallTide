@@ -539,12 +539,13 @@ extern "C" __global__ void smalltide_qwen4_gdn_recurrent_f32(
 
     size_t s_head_base = static_cast<size_t>(hv) * 128u * 32u;
     const float4* sin4 = reinterpret_cast<const float4*>(state_in) + s_head_base;
+    float4* sout4 = reinterpret_cast<float4*>(state_out) + s_head_base;
+    const float inv_sqrt_d = 0.08838834764831845f;
+
     float4 s0 = sin4[static_cast<size_t>(v0 + 0u) * 32u + lane];
     float4 s1 = sin4[static_cast<size_t>(v0 + 1u) * 32u + lane];
     float4 s2 = sin4[static_cast<size_t>(v0 + 2u) * 32u + lane];
     float4 s3 = sin4[static_cast<size_t>(v0 + 3u) * 32u + lane];
-
-    const float inv_sqrt_d = 0.08838834764831845f;
 
     for (uint32_t t = 0u; t < rows; ++t) {
         const float* row_ptr = qkv_conv + static_cast<size_t>(t) * qkv_stride;
@@ -593,7 +594,6 @@ extern "C" __global__ void smalltide_qwen4_gdn_recurrent_f32(
         }
     }
 
-    float4* sout4 = reinterpret_cast<float4*>(state_out) + s_head_base;
     sout4[static_cast<size_t>(v0 + 0u) * 32u + lane] = s0;
     sout4[static_cast<size_t>(v0 + 1u) * 32u + lane] = s1;
     sout4[static_cast<size_t>(v0 + 2u) * 32u + lane] = s2;
@@ -1046,12 +1046,150 @@ extern "C" __global__ void smalltide_qwen4_qsa_attn_split_f32(
     uint32_t budget_groups,
     uint32_t num_splits
 ) {
+    uint32_t r = blockIdx.y;
+    uint32_t sp = blockIdx.z;
+    if (r >= rows || sp >= num_splits) return;
+
+    // Fast path for GQA-8 (Qwen4: 16 Q-heads / 2 KV-heads):
+    // 1 block of 64 threads (2 Wave32 warps) computes all 8 Q-heads sharing 1 KV-head.
+    // Each warp holds 4 Q-heads in registers -> 4x fewer KV VRAM reads & FP8 decodes,
+    // ZERO LDS, ZERO __syncthreads(), K-before-V decode scheduling, and 100% bit-exact FP32 math!
+    if (n_q_heads == n_kv_heads * 8u) {
+        uint32_t warp = threadIdx.x >> 5;   // 0 or 1
+        uint32_t lane = threadIdx.x & 31u;  // 0..31
+        uint32_t kvh = blockIdx.x;          // 0..n_kv_heads-1
+        if (kvh >= n_kv_heads) return;
+        uint32_t qh_base = kvh * 8u + warp * 4u;
+
+        uint32_t pos = pos0 + r;
+        uint32_t complete_groups = (pos + 1u) >> 2;
+        bool is_sparse = (topk_groups != nullptr) && (complete_groups > budget_groups);
+        uint32_t tail_start = complete_groups << 2;
+        uint32_t tail_len = (pos + 1u) - tail_start;
+        uint32_t n_keys = is_sparse ? (budget_groups * 4u + tail_len) : (pos + 1u);
+
+        uint32_t k_per_sp = (n_keys + num_splits - 1u) / num_splits;
+        uint32_t k_beg = sp * k_per_sp;
+        uint32_t k_end = min(k_beg + k_per_sp, n_keys);
+
+        float4 q0[4], q1[4];
+        float4 o0[4], o1[4];
+        float m_cur[4], l_cur[4];
+        #pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            const float4* q4p = reinterpret_cast<const float4*>(q + (static_cast<size_t>(r) * n_q_heads + (qh_base + h)) * 256u);
+            q0[h] = q4p[lane];
+            q1[h] = q4p[lane + 32u];
+            o0[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            o1[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            m_cur[h] = -1e30f;
+            l_cur[h] = 0.0f;
+        }
+        const float scale = 0.0625f;
+        const uint32_t* tg_row = is_sparse ? (topk_groups + static_cast<size_t>(r) * budget_groups) : nullptr;
+        const uint32_t sparse_main = budget_groups * 4u;
+
+        for (uint32_t ki = k_beg; ki < k_end; ++ki) {
+            uint32_t kv_pos;
+            if (is_sparse) {
+                if (ki < sparse_main) {
+                    kv_pos = (tg_row[ki >> 2] << 2) | (ki & 3u);
+                } else {
+                    kv_pos = tail_start + (ki - sparse_main);
+                }
+            } else {
+                kv_pos = ki;
+            }
+
+            uint32_t phys_pos = page_table[kv_pos / QWEN4_KV_PAGE_POS] * QWEN4_KV_PAGE_POS + (kv_pos % QWEN4_KV_PAGE_POS);
+            size_t head_slot = static_cast<size_t>(phys_pos) * n_kv_heads + kvh;
+
+            const uint32_t* kp = reinterpret_cast<const uint32_t*>(k_cache + head_slot * 256u);
+            const uint32_t* vp = reinterpret_cast<const uint32_t*>(v_cache + head_slot * 256u);
+            uint32_t kw0 = kp[lane];
+            uint32_t kw1 = kp[lane + 32u];
+            uint32_t vw0 = vp[lane];
+            uint32_t vw1 = vp[lane + 32u];
+            float ksc_s = k_scales[head_slot] * scale;
+            float vsc = v_scales[head_slot];
+
+            float4 k0 = decode_fp8x4(kw0);
+            float4 k1 = decode_fp8x4(kw1);
+
+            float pv[4], alpha[4];
+            #pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                float dot = fmaf(q0[h].x, k0.x, fmaf(q0[h].y, k0.y, fmaf(q0[h].z, k0.z, q0[h].w * k0.w)));
+                dot = fmaf(q1[h].x, k1.x, fmaf(q1[h].y, k1.y, fmaf(q1[h].z, k1.z, fmaf(q1[h].w, k1.w, dot))));
+                float logit = wave32_sum(dot) * ksc_s;
+                float m_new = fmaxf(m_cur[h], logit);
+                float a = expf(m_cur[h] - m_new);
+                float p = expf(logit - m_new);
+                alpha[h] = a;
+                pv[h] = p * vsc;
+                l_cur[h] = l_cur[h] * a + p;
+                m_cur[h] = m_new;
+            }
+
+            float4 v0 = decode_fp8x4(vw0);
+            float4 v1 = decode_fp8x4(vw1);
+            #pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                float a = alpha[h];
+                float wv = pv[h];
+                o0[h].x = fmaf(wv, v0.x, o0[h].x * a);
+                o0[h].y = fmaf(wv, v0.y, o0[h].y * a);
+                o0[h].z = fmaf(wv, v0.z, o0[h].z * a);
+                o0[h].w = fmaf(wv, v0.w, o0[h].w * a);
+                o1[h].x = fmaf(wv, v1.x, o1[h].x * a);
+                o1[h].y = fmaf(wv, v1.y, o1[h].y * a);
+                o1[h].z = fmaf(wv, v1.z, o1[h].z * a);
+                o1[h].w = fmaf(wv, v1.w, o1[h].w * a);
+            }
+        }
+
+        if (num_splits == 1u) {
+            #pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                uint32_t qh = qh_base + h;
+                float inv_l = (l_cur[h] > 0.0f) ? (1.0f / l_cur[h]) : 0.0f;
+                const float4* gp = reinterpret_cast<const float4*>(gate + (static_cast<size_t>(r) * n_q_heads + qh) * 256u);
+                float4 g0 = gp[lane], g1 = gp[lane + 32u];
+                float4* op = reinterpret_cast<float4*>(out + (static_cast<size_t>(r) * n_q_heads + qh) * 256u);
+                op[lane] = make_float4(
+                    o0[h].x * inv_l * sigmoid_f32(g0.x),
+                    o0[h].y * inv_l * sigmoid_f32(g0.y),
+                    o0[h].z * inv_l * sigmoid_f32(g0.z),
+                    o0[h].w * inv_l * sigmoid_f32(g0.w)
+                );
+                op[lane + 32u] = make_float4(
+                    o1[h].x * inv_l * sigmoid_f32(g1.x),
+                    o1[h].y * inv_l * sigmoid_f32(g1.y),
+                    o1[h].z * inv_l * sigmoid_f32(g1.z),
+                    o1[h].w * inv_l * sigmoid_f32(g1.w)
+                );
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                uint32_t qh = qh_base + h;
+                size_t pidx = (static_cast<size_t>(r) * n_q_heads + qh) * num_splits + sp;
+                float4* pop = reinterpret_cast<float4*>(part_o + pidx * 256u);
+                pop[lane] = o0[h];
+                pop[lane + 32u] = o1[h];
+                if (lane == 0u) {
+                    part_m[pidx] = m_cur[h];
+                    part_l[pidx] = l_cur[h];
+                }
+            }
+        }
+        return;
+    }
+
     uint32_t warp = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t qh = blockIdx.x * 4u + warp;
-    uint32_t r = blockIdx.y;
-    uint32_t sp = blockIdx.z;
-    if (qh >= n_q_heads || r >= rows || sp >= num_splits) return;
+    if (qh >= n_q_heads) return;
 
     uint32_t kvh = qh / (n_q_heads / n_kv_heads);
     uint32_t pos = pos0 + r;

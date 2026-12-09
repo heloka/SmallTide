@@ -594,6 +594,9 @@ pub struct Qwen4Scratch<B: ComputeBackend> {
     pub pinned_ple: PinnedBuf,    // [max_rows * ple_embed_dim * 4] bytes (separate from pinned_in -> 0 sync stalls!)
     pub pinned_route: PinnedBuf,  // [max_rows * 16 * 4] bytes
     pub pinned_desc: PinnedBuf,   // [4096 + max_rows * 8 * 4] bytes
+    /// 4-slot ring of prefill grouped-MoE descriptors for zero-stall async compute-DMA overlap.
+    pub prefill_desc_gpu: [DeviceBuf; 4],
+    pub prefill_desc_pinned: [PinnedBuf; 4],
     pub pinned_mrope: PinnedBuf,  // [max_rows * 3 * 4] bytes
     /// Event signaled once the previous step/chunk's async H2D reads from `pinned_in`,
     /// `pinned_ple`, and `pinned_mrope` have completed on the GPU. Without waiting on this event,
@@ -656,7 +659,9 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let qsa_v = alloc(max_rows * cfg.num_key_value_heads * cfg.head_dim * 4)?;
         let qsa_idx_qk = alloc(max_rows * (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim * 4)?;
         let qsa_iq = alloc(max_rows * cfg.indexer_n_heads * cfg.indexer_head_dim * 4)?;
-        let qsa_scores = alloc(max_rows * max_groups * 4)?;
+        // Cap `qsa_scores` to 256 rows (67 MiB at 256K ctx); `qwen4_qsa_indexer` tiles larger chunks cleanly!
+        let qsa_scores_rows = max_rows.min(256).max(16);
+        let qsa_scores = alloc(qsa_scores_rows * max_groups * 4)?;
         let qsa_topk = alloc(max_rows * cfg.budget_groups() * 4)?;
         let qsa_part_o = alloc(16 * cfg.num_attention_heads * max_splits * cfg.head_dim * 4)?;
         let qsa_part_m = alloc(16 * cfg.num_attention_heads * max_splits * 4)?;
@@ -669,6 +674,12 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let moe_tmp = alloc(max_rows * cfg.num_experts_per_tok * h * 4)?;
         let moe_x16 = alloc(max_rows * h * 2)?;
         let moe_desc = alloc(desc_bytes)?;
+        let prefill_desc_gpu = [
+            alloc(desc_bytes)?,
+            alloc(desc_bytes)?,
+            alloc(desc_bytes)?,
+            alloc(desc_bytes)?,
+        ];
         let shared_g = alloc(max_rows * cfg.shared_expert_intermediate_size * 4)?;
         let shared_u = alloc(max_rows * cfg.shared_expert_intermediate_size * 4)?;
         let shared_out = alloc(max_rows * h * 4)?;
@@ -702,6 +713,12 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let pinned_ple = backend.alloc_pinned(max_rows * cfg.ple_embed_dim * 4)?;
         let pinned_route = backend.alloc_pinned(max_rows * 16 * 4)?;
         let pinned_desc = backend.alloc_pinned(desc_bytes)?;
+        let prefill_desc_pinned = [
+            backend.alloc_pinned(desc_bytes)?,
+            backend.alloc_pinned(desc_bytes)?,
+            backend.alloc_pinned(desc_bytes)?,
+            backend.alloc_pinned(desc_bytes)?,
+        ];
         let pinned_mrope = backend.alloc_pinned(max_rows * 3 * 4)?;
         let pinned_upload_done = backend.create_event()?;
 
@@ -764,6 +781,8 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
             pinned_ple,
             pinned_route,
             pinned_desc,
+            prefill_desc_gpu,
+            prefill_desc_pinned,
             pinned_mrope,
             pinned_upload_done,
             pinned_upload_pending: AtomicBool::new(false),
@@ -808,10 +827,16 @@ impl<B: ComputeBackend> Drop for Qwen4Scratch<B> {
         for b in bufs {
             let _ = self.backend.free_device(b);
         }
+        for b in self.prefill_desc_gpu {
+            let _ = self.backend.free_device(b);
+        }
         let _ = self.backend.free_pinned(self.pinned_in);
         let _ = self.backend.free_pinned(self.pinned_ple);
         let _ = self.backend.free_pinned(self.pinned_route);
         let _ = self.backend.free_pinned(self.pinned_desc);
+        for pb in self.prefill_desc_pinned {
+            let _ = self.backend.free_pinned(pb);
+        }
         let _ = self.backend.free_pinned(self.pinned_mrope);
     }
 }

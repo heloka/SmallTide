@@ -23,7 +23,6 @@ use smalltide_io::win_direct_io::AlignedBuffer;
 use smalltide_tide::expert_map::{
     EventLog, ExpertMap, RouteLog, ABSENT, EV_ADAPT, EV_RESCUE, HOT, RESIDENT,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -234,6 +233,13 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     pub copy_stream: Stream,
     pub route_ready_event: Event,
     pub rescue_done_event: Event,
+    /// Double-buffered Rescue Ring & 4-slot descriptor events for zero-stall prefill compute-DMA overlap.
+    prefill_dma_done: [Event; 2],
+    prefill_moe_done: [Event; 2],
+    prefill_ring_busy: [bool; 2],
+    prefill_desc_done: [Event; 4],
+    prefill_desc_busy: [bool; 4],
+    prefill_desc_cursor: usize,
     /// Pinned DMA staging buffer for H2D NVMe rescue, pageable fallback & bulk loads.
     dma_pinned: PinnedBuf,
     dma_pinned_slots: usize,
@@ -754,6 +760,14 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let route_ready_event = backend.create_event()?;
         let rescue_done_event = backend.create_event()?;
+        let prefill_dma_done = [backend.create_event()?, backend.create_event()?];
+        let prefill_moe_done = [backend.create_event()?, backend.create_event()?];
+        let prefill_desc_done = [
+            backend.create_event()?,
+            backend.create_event()?,
+            backend.create_event()?,
+            backend.create_event()?,
+        ];
         let route_renorm_pinned = backend.alloc_pinned(4096 * 64)?;
 
         Ok(Self {
@@ -802,6 +816,12 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             copy_stream,
             route_ready_event,
             rescue_done_event,
+            prefill_dma_done,
+            prefill_moe_done,
+            prefill_ring_busy: [false; 2],
+            prefill_desc_done,
+            prefill_desc_busy: [false; 4],
+            prefill_desc_cursor: 0,
             dma_pinned,
             dma_pinned_slots,
             slot_update_pinned,
@@ -995,6 +1015,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             self.stats.vram_hits += (rows * 8) as u64;
             return Ok(Some(StagedRescues::default()));
         }
+        self.wait_prefill_ring_idle(stream)?;
 
         // First pass: gather unique missed experts with their max routing weight across rows,
         // and check if any row has 0 resident hits (safety floor: never zero a row!).
@@ -1334,6 +1355,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             self.stats.vram_hits += expert_ids.len() as u64;
             return Ok(Vec::new());
         }
+        self.wait_prefill_ring_idle(stream)?;
 
         let mut misses: Vec<usize> = Vec::new();
         for &eid in expert_ids {
@@ -1452,27 +1474,37 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         )
     }
 
-    /// Builds a grouped `(work, pairs)` descriptor on host for chunked prefill (`rows > 16`),
-    /// staging missed experts through the Rescue Ring using the active TideLM rescue policy
-    /// (`Threshold` / `Disabled` with exact per-row weight renormalization, or `Exact` lossless).
-    /// Calls `dispatch_fn(n_work, pairs_off)` for each batch (at most 1 ring batch in `Threshold` mode!).
+    #[inline]
+    fn wait_prefill_ring_idle(&mut self, stream: Stream) -> Result<()> {
+        for b in 0..2 {
+            if self.prefill_ring_busy[b] {
+                self.backend.stream_wait_event(stream, self.prefill_moe_done[b])?;
+                self.prefill_ring_busy[b] = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds grouped `(work, pairs)` descriptors on host for chunked prefill (`rows > 16`),
+    /// staging missed experts through a double-buffered Rescue Ring on `self.copy_stream`
+    /// completely overlapped with Pass-0 resident MoE and previous ring batches (ZERO `sync_stream`!).
+    #[allow(clippy::too_many_arguments)]
     pub fn run_prefill_moe_grouped<F>(
         &mut self,
         layer: usize,
         route_host: &[u32], // [rows * 16]
         route_gpu: DeviceBuf,
         rows: usize,
-        desc_gpu: DeviceBuf,
-        desc_pinned: PinnedBuf,
+        desc_gpu_pool: &[DeviceBuf; 4],
+        desc_pinned_pool: &[PinnedBuf; 4],
         stream: Stream,
         mut dispatch_fn: F,
     ) -> Result<()>
     where
-        F: FnMut(usize, usize) -> Result<()>,
+        F: FnMut(DeviceBuf, usize, usize) -> Result<()>,
     {
-        // Group all (row, k) pairs by expert id (and accumulate routing heat + priors + weight stats!).
-        // Tuple per expert: (pairs, max_wt, sum_wt)
-        let mut by_exp: HashMap<usize, (Vec<u32>, f32, f32)> = HashMap::new();
+        // Group all (row, k) pairs by expert id using direct O(1) table (no HashMap hashing!).
+        let mut by_exp: Vec<(Vec<u32>, f32, f32)> = vec![(Vec::new(), 0.0f32, 0.0f32); self.num_experts];
         let mut row_has_hit = vec![false; rows];
         let mut row_best_miss: Vec<Option<(usize, f32)>> = vec![None; rows];
         for r in 0..rows {
@@ -1490,7 +1522,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                     } else if row_best_miss[r].map_or(true, |(_, bw)| wt > bw) {
                         row_best_miss[r] = Some((e, wt));
                     }
-                    let entry = by_exp.entry(e).or_insert_with(|| (Vec::new(), 0.0f32, 0.0f32));
+                    let entry = &mut by_exp[e];
                     entry.0.push((r * 8 + k) as u32);
                     if wt > entry.1 {
                         entry.1 = wt;
@@ -1503,7 +1535,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         // Partition into resident experts (Pass 0) and missed experts (gated by TideLM rescue policy).
         let mut resident: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut all_missed: Vec<(usize, Vec<u32>, f32, f32)> = Vec::new();
-        for (e, (pairs, max_wt, sum_wt)) in by_exp {
+        for (e, (pairs, max_wt, sum_wt)) in by_exp.into_iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
             let sl = self.slot_tables_host[layer][e];
             if sl != MISSING_SLOT {
                 self.stats.vram_hits += pairs.len() as u64;
@@ -1608,6 +1643,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             }
             self.stats.routed_weight_skipped += skipped_wt_layer;
             self.stats.rescues_skipped += skipped_slots;
+            self.backend.sync_stream(stream)?;
             let r_bytes = rows * 64;
             unsafe {
                 let dst = self.backend.pinned_as_mut_slice(self.route_renorm_pinned)?;
@@ -1632,11 +1668,16 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             .unwrap_or(64);
         let pairs_off = 16384usize;
 
-        let launch_batch = |backend: &B, items: &[(u32, &[u32])], dispatch: &mut F| -> Result<()> {
+        let launch_batch = |backend: &B,
+                            desc_gpu: DeviceBuf,
+                            desc_pinned: PinnedBuf,
+                            items: &[(u32, &[u32])],
+                            dispatch: &mut F|
+         -> Result<()> {
             if items.is_empty() {
                 return Ok(());
             }
-            let mut work: Vec<u32> = Vec::new();
+            let mut work: Vec<u32> = Vec::with_capacity(items.len() * 4);
             let mut flat_pairs: Vec<u32> = Vec::new();
             for &(slot, plist) in items {
                 let mut idx = 0usize;
@@ -1674,40 +1715,57 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 ));
             }
             backend.memcpy_h2d_async(desc_gpu, 0, desc_pinned, 0, pairs_off + p_bytes, stream)?;
-            dispatch(n_work, pairs_off)
+            dispatch(desc_gpu, n_work, pairs_off)
         };
 
         // Pass 0: all Tier-0a resident experts in one grouped launch!
         if !resident.is_empty() {
+            let d = self.prefill_desc_cursor & 3;
+            self.prefill_desc_cursor = self.prefill_desc_cursor.wrapping_add(1);
+            if self.prefill_desc_busy[d] {
+                self.backend.sync_event(self.prefill_desc_done[d])?;
+                self.prefill_desc_busy[d] = false;
+            }
             let refs: Vec<(u32, &[u32])> = resident.iter().map(|(s, v)| (*s, v.as_slice())).collect();
-            launch_batch(&self.backend, &refs, &mut dispatch_fn)?;
+            launch_batch(&self.backend, desc_gpu_pool[d], desc_pinned_pool[d], &refs, &mut dispatch_fn)?;
+            self.backend.record_event(self.prefill_desc_done[d], stream)?;
+            self.prefill_desc_busy[d] = true;
         }
 
-        // Subsequent passes: stage missed experts in chunks of `ring_cap` into Rescue Ring!
+        // Subsequent passes: true double-buffered async ping-pong Rescue Ring on `self.copy_stream`!
+        // Pass 0 resident MoE overlaps with Batch 0 + Batch 1 DMAs; Batch k MoE overlaps with Batch k+1 DMAs!
         if !missed.is_empty() {
-            let chunk_cap = self.ring_cap.max(1);
+            let num_halves = if self.ring_cap >= 2 { 2usize } else { 1usize };
+            let half_cap = (self.ring_cap / num_halves).max(1);
             let mut pos = 0usize;
+            let mut batch_idx = 0usize;
             while pos < missed.len() {
-                // Only wait for previous ring batch before reusing ring slots (`pos == 0` overlaps with Pass 0!).
-                if pos > 0 {
-                    self.backend.sync_stream(stream)?;
+                let rb = batch_idx % num_halves;
+                let ring_base = self.vram_cap + rb * half_cap;
+                let end = (pos + half_cap).min(missed.len());
+
+                // GPU-side async wait: `copy_stream` waits for compute to finish reading ring half `rb`
+                // before overwriting it (ZERO CPU `sync_stream` stall!).
+                if self.prefill_ring_busy[rb] {
+                    self.backend.stream_wait_event(self.copy_stream, self.prefill_moe_done[rb])?;
+                    self.prefill_ring_busy[rb] = false;
                 }
-                let end = (pos + chunk_cap).min(missed.len());
+
                 let mut batch_refs: Vec<(u32, &[u32])> = Vec::with_capacity(end - pos);
                 let mut dma_used = 0usize;
                 for (k, (e, plist)) in missed[pos..end].iter().enumerate() {
-                    let ring_slot = (self.vram_cap + k) as u32;
+                    let ring_slot = (ring_base + k) as u32;
                     let dst_off = (ring_slot as usize) * self.slab_bytes;
                     match self.tier_map[layer][*e] {
                         ExpertTier::RamWarm(rslot) => {
                             self.stats.ram_rescues += plist.len() as u64;
-                            self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, stream)?;
+                            self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, self.copy_stream)?;
                         }
                         ExpertTier::NvmeCold => {
                             self.stats.nvme_rescues += plist.len() as u64;
                             let p_idx = dma_used % self.dma_pinned_slots;
                             if dma_used > 0 && p_idx == 0 {
-                                self.backend.sync_stream(stream)?;
+                                self.backend.sync_stream(self.copy_stream)?;
                             }
                             dma_used += 1;
                             self.db.as_ref().expect("nvme db").read_slab(layer, *e, &mut self.nvme_buf)?;
@@ -1722,20 +1780,30 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                                 self.dma_pinned,
                                 p_idx * self.slab_bytes,
                                 self.slab_bytes,
-                                stream,
+                                self.copy_stream,
                             )?;
                         }
                         ExpertTier::VramResident(_) => {}
                     }
                     batch_refs.push((ring_slot, plist.as_slice()));
                 }
-                if pos == 0 && !resident.is_empty() {
-                    // Wait for Pass 0 to finish reading `desc_gpu` before Pass 1 reuses `desc_pinned`/`desc_gpu`
-                    // (all Pass 1 RAM/NVMe staging + H2D expert transfers already overlapped with Pass 0!).
-                    self.backend.sync_stream(stream)?;
+                self.backend.record_event(self.prefill_dma_done[rb], self.copy_stream)?;
+                self.backend.stream_wait_event(stream, self.prefill_dma_done[rb])?;
+
+                let d = self.prefill_desc_cursor & 3;
+                self.prefill_desc_cursor = self.prefill_desc_cursor.wrapping_add(1);
+                if self.prefill_desc_busy[d] {
+                    self.backend.sync_event(self.prefill_desc_done[d])?;
+                    self.prefill_desc_busy[d] = false;
                 }
-                launch_batch(&self.backend, &batch_refs, &mut dispatch_fn)?;
+                launch_batch(&self.backend, desc_gpu_pool[d], desc_pinned_pool[d], &batch_refs, &mut dispatch_fn)?;
+                self.backend.record_event(self.prefill_desc_done[d], stream)?;
+                self.prefill_desc_busy[d] = true;
+                self.backend.record_event(self.prefill_moe_done[rb], stream)?;
+                self.prefill_ring_busy[rb] = true;
+
                 pos = end;
+                batch_idx += 1;
             }
         }
         Ok(())
@@ -1904,6 +1972,8 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     pub fn release_pool_for_resize(&mut self, compute_stream: Stream) -> Result<Vec<(usize, usize)>> {
         self.backend.sync_stream(compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
+        self.prefill_ring_busy = [false; 2];
+        self.prefill_desc_busy = [false; 4];
 
         let total_experts = self.num_layers * self.num_experts;
         let mut ranked = Vec::with_capacity(total_experts);
@@ -2300,6 +2370,15 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         self.maybe_save_priors(1);
         let _ = self.backend.destroy_event(self.route_ready_event);
         let _ = self.backend.destroy_event(self.rescue_done_event);
+        for ev in self.prefill_dma_done {
+            let _ = self.backend.destroy_event(ev);
+        }
+        for ev in self.prefill_moe_done {
+            let _ = self.backend.destroy_event(ev);
+        }
+        for ev in self.prefill_desc_done {
+            let _ = self.backend.destroy_event(ev);
+        }
         if self.expert_pool.id != 0 {
             let _ = self.backend.free_device(self.expert_pool);
         }
