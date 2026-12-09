@@ -927,6 +927,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         tokens: Vec<u32>,
         logits: Option<Vec<f32>>,
     ) -> Result<Qwen4PrefixCheckpoint> {
+        self.sc.wait_pinned_uploads()?;
         let df_snap = match &self.dflash2 {
             Some(df) => Some(df.capture_kv_lane(lane, self.sc.pinned_in, self.compute_stream)?),
             None => None,
@@ -946,6 +947,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         lane: usize,
         cp: &Qwen4PrefixCheckpoint,
     ) -> Result<()> {
+        self.sc.wait_pinned_uploads()?;
         self.lanes[lane].restore_checkpoint(
             cp,
             &mut self.kv_pool,
@@ -964,6 +966,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     /// Captures `lane`'s active paged FP8 KV cache + QSA compressed indexer keys to Host RAM (`~11 KiB/tok`).
     pub fn capture_kv_snapshot_lane(&self, lane: usize) -> Result<Qwen4KvSnapshot> {
+        self.sc.wait_pinned_uploads()?;
         self.lanes[lane].capture_kv_snapshot(
             &self.cfg,
             &self.kv_pool,
@@ -978,6 +981,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         lane: usize,
         snap: &Qwen4KvSnapshot,
     ) -> Result<()> {
+        self.sc.wait_pinned_uploads()?;
         let target_len = snap.pages_snap.num_pages * QWEN4_KV_PAGE_POS;
         self.ensure_kv_pages_for(lane, target_len)?;
         self.lanes[lane].restore_kv_snapshot(

@@ -3380,16 +3380,19 @@ impl ComputeBackend for HipBackend {
             self.opt_dev_ptr(hist)?,
         );
         let (mut d, mut r) = (dim as u32, rows as u32);
-        if rows >= 128 && hist.is_none() {
+        if po != px && rows >= 128 && hist.is_none() {
             let mut pargs = [p(&mut po), p(&mut pst), p(&mut px), p(&mut pw), p(&mut d), p(&mut r)];
-            return self.launch(
+            self.launch(
                 self.kernels.qwen4_gdn_conv1d_silu_prefill_f32,
                 (d.div_ceil(256), r.div_ceil(64), 1),
                 256,
                 &mut pargs,
                 stream,
                 "launch(qwen4_gdn_conv1d_silu_prefill)",
-            );
+            )?;
+            let tail_elems = 3 * dim;
+            let tail_off = (rows - 3) * dim * 4;
+            return self.vec_copy(state, x.slice(tail_off, tail_elems * 4), tail_elems, stream);
         }
         let mut args = [p(&mut po), p(&mut pst), p(&mut px), p(&mut pw), p(&mut phist), p(&mut d), p(&mut r)];
         self.launch(self.kernels.qwen4_gdn_conv1d_silu_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "launch(qwen4_gdn_conv1d_silu)")

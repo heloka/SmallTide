@@ -4606,16 +4606,23 @@ impl ComputeBackend for CudaBackend {
             self.opt_dev_ptr(hist)?,
         );
         let (mut d, mut r) = (dim as u32, rows as u32);
-        if rows >= 128 && hist.is_none() && self.kernels.qwen4_gdn_conv1d_silu_prefill_f32.is_some() {
+        if po != px
+            && rows >= 128
+            && hist.is_none()
+            && self.kernels.qwen4_gdn_conv1d_silu_prefill_f32.is_some()
+        {
             let mut pargs = [arg(&mut po), arg(&mut pst), arg(&mut px), arg(&mut pw), arg(&mut d), arg(&mut r)];
-            return self.launch(
+            self.launch(
                 self.kernels.qwen4_gdn_conv1d_silu_prefill_f32,
                 (d.div_ceil(256), r.div_ceil(64), 1),
                 256,
                 &mut pargs,
                 stream,
                 "qwen4_gdn_conv1d_silu_prefill_f32",
-            );
+            )?;
+            let tail_elems = 3 * dim;
+            let tail_off = (rows - 3) * dim * 4;
+            return self.vec_copy(state, x.slice(tail_off, tail_elems * 4), tail_elems, stream);
         }
         let mut args = [arg(&mut po), arg(&mut pst), arg(&mut px), arg(&mut pw), arg(&mut phist), arg(&mut d), arg(&mut r)];
         self.launch(self.kernels.qwen4_gdn_conv1d_silu_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "qwen4_gdn_conv1d_silu_f32")
@@ -9781,5 +9788,170 @@ mod tests {
             "=== PF SUMMARY (rows={rows}) === KDA={kda_34l_ms:.1}ms + MoE={moe_42l_ms:.1}ms + DenseFP8={dense_total_ms:.1}ms + mHC={mhc_89_ms:.1}ms + DSA_MLA={dsa_11_ms:.1}ms => {est_sum:.1} ms ({:.0} tok/s)",
             rows as f64 / (est_sum * 1e-3)
         );
+    }
+
+    #[test]
+    fn qwen4_gdn_conv1d_silu_prefill_exact_and_inplace_safe() {
+        let Ok(b) = CudaBackend::new(0) else { return; };
+        let stream = b.create_stream(smalltide_core::QueueKind::Compute).unwrap();
+        let dim = 8192usize;
+
+        let mut w_h = vec![0.0f32; dim * 4];
+        for i in 0..w_h.len() {
+            w_h[i] = (((i.wrapping_mul(2654435761) >> 16) & 0xFFFF) as f32 / 65536.0) - 0.5;
+        }
+        let d_w = b.alloc_device(w_h.len() * 4).unwrap();
+        let upload_f32 = |dst: smalltide_core::DeviceBuf, src: &[f32]| {
+            let p = b.alloc_pinned(src.len() * 4).unwrap();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(p).unwrap();
+                sl.copy_from_slice(std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4));
+            }
+            b.memcpy_h2d_async(dst, 0, p, 0, src.len() * 4, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+        };
+        upload_f32(d_w, &w_h);
+
+        // Verify 2 consecutive chunks (2048 then 1913) for BOTH out != x (2D prefill) and out == x (in-place).
+        for &in_place in &[false, true] {
+            let mut st_ref = vec![0.0f32; 3 * dim];
+            for i in 0..st_ref.len() {
+                st_ref[i] = (((i * 131 + 7) % 97) as f32 - 48.0) * 0.02;
+            }
+            let d_st = b.alloc_device(st_ref.len() * 4).unwrap();
+            upload_f32(d_st, &st_ref);
+
+            for (ci, &rows) in [2048usize, 1913usize].iter().enumerate() {
+                let mut x_h = vec![0.0f32; rows * dim];
+                for r in 0..rows {
+                    for c in 0..dim {
+                        let seed = (ci * 1_000_003 + r * 8191 + c * 31) % 251;
+                        x_h[r * dim + c] = (seed as f32 - 125.0) * 0.015;
+                    }
+                }
+                let mut out_ref = vec![0.0f32; rows * dim];
+                for c in 0..dim {
+                    let mut s0 = st_ref[c];
+                    let mut s1 = st_ref[dim + c];
+                    let mut s2 = st_ref[2 * dim + c];
+                    let (w0, w1, w2, w3) = (w_h[c * 4], w_h[c * 4 + 1], w_h[c * 4 + 2], w_h[c * 4 + 3]);
+                    for r in 0..rows {
+                        let xv = x_h[r * dim + c];
+                        let y = s0 * w0 + s1 * w1 + s2 * w2 + xv * w3;
+                        out_ref[r * dim + c] = y / (1.0 + (-y).exp());
+                        s0 = s1;
+                        s1 = s2;
+                        s2 = xv;
+                    }
+                    st_ref[c] = s0;
+                    st_ref[dim + c] = s1;
+                    st_ref[2 * dim + c] = s2;
+                }
+
+                let d_x = b.alloc_device(x_h.len() * 4).unwrap();
+                let d_out = if in_place { d_x } else { b.alloc_device(x_h.len() * 4).unwrap() };
+                upload_f32(d_x, &x_h);
+
+                b.qwen4_gdn_conv1d_silu(d_out, d_st, d_x, d_w, None, dim, rows, stream).unwrap();
+
+                let mut out_gpu = vec![0.0f32; rows * dim];
+                let mut st_gpu = vec![0.0f32; 3 * dim];
+                b.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(out_gpu.as_mut_ptr() as *mut u8, out_gpu.len() * 4) },
+                    d_out,
+                    0,
+                    stream,
+                )
+                .unwrap();
+                b.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(st_gpu.as_mut_ptr() as *mut u8, st_gpu.len() * 4) },
+                    d_st,
+                    0,
+                    stream,
+                )
+                .unwrap();
+
+                let max_out_err = out_gpu
+                    .iter()
+                    .zip(out_ref.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_st_err = st_gpu
+                    .iter()
+                    .zip(st_ref.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "[gdn-conv1d-test] in_place={in_place} chunk={ci} rows={rows}: max_out_err={max_out_err:.3e} max_st_err={max_st_err:.3e}"
+                );
+                assert!(
+                    max_out_err < 1e-5,
+                    "in_place={in_place} chunk={ci} rows={rows}: max_out_err={max_out_err}"
+                );
+                assert!(
+                    max_st_err < 1e-6,
+                    "in_place={in_place} chunk={ci} rows={rows}: max_st_err={max_st_err}"
+                );
+
+                b.free_device(d_x).unwrap();
+                if !in_place {
+                    b.free_device(d_out).unwrap();
+                }
+            }
+            b.free_device(d_st).unwrap();
+        }
+
+        b.free_device(d_w).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn qwen4_pinned_upload_event_prevents_multichunk_overwrite() {
+        let Ok(b) = CudaBackend::new(0) else { return; };
+        let stream = b.create_stream(smalltide_core::QueueKind::Compute).unwrap();
+        let ev = b.create_event().unwrap();
+        let elems = 2048 * 2048usize; // 16 MiB (matches Qwen4 2048-row emb_in)
+        let bytes = elems * 4;
+        let pinned = b.alloc_pinned(bytes).unwrap();
+        let dev_in = b.alloc_device(bytes).unwrap();
+        let dev_acc = b.alloc_device(bytes).unwrap();
+        b.zero_f32(dev_acc, elems, stream).unwrap();
+
+        let chunks = 14usize;
+        let mut pending = false;
+        for ch in 1..=chunks {
+            if pending {
+                b.sync_event(ev).unwrap();
+            }
+            let val = ch as f32;
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pinned).unwrap();
+                let f32_sl = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, elems);
+                f32_sl.fill(val);
+            }
+            b.memcpy_h2d_async(dev_in, 0, pinned, 0, bytes, stream).unwrap();
+            b.record_event(ev, stream).unwrap();
+            pending = true;
+            // Accumulate into dev_acc on GPU so each chunk has real stream work behind the H2D DMA.
+            b.vec_add(dev_acc, dev_acc, dev_in, elems, stream).unwrap();
+        }
+        let mut got = vec![0.0f32; elems];
+        b.memcpy_d2h_sync(
+            unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, bytes) },
+            dev_acc,
+            0,
+            stream,
+        )
+        .unwrap();
+        let expected = (chunks * (chunks + 1) / 2) as f32; // 1 + 2 + ... + 14 = 105.0
+        let max_err = got.iter().map(|&v| (v - expected).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "pinned overwrite detected: expected {expected}, max_err={max_err}");
+
+        b.free_device(dev_acc).unwrap();
+        b.free_device(dev_in).unwrap();
+        b.free_pinned(pinned).unwrap();
+        b.destroy_event(ev).unwrap();
+        b.destroy_stream(stream).unwrap();
     }
 }

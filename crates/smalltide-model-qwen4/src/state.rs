@@ -7,7 +7,8 @@ use crate::kv_pager::{
     d2h_via_pinned, h2d_via_pinned, Qwen4KvPagesSnapshot, Qwen4KvPool, QWEN4_KV_PAGE_POS,
 };
 use crate::vision::Qwen4ImageSpan;
-use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, Stream};
+use smalltide_core::{ComputeBackend, DeviceBuf, Event, PinnedBuf, Result, Stream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Runtime state of one Gated DeltaNet (`linear_attention`) layer for one sequence.
@@ -594,6 +595,12 @@ pub struct Qwen4Scratch<B: ComputeBackend> {
     pub pinned_route: PinnedBuf,  // [max_rows * 16 * 4] bytes
     pub pinned_desc: PinnedBuf,   // [4096 + max_rows * 8 * 4] bytes
     pub pinned_mrope: PinnedBuf,  // [max_rows * 3 * 4] bytes
+    /// Event signaled once the previous step/chunk's async H2D reads from `pinned_in`,
+    /// `pinned_ple`, and `pinned_mrope` have completed on the GPU. Without waiting on this event,
+    /// consecutive non-final prefill chunks on 100%-resident GPUs overwrite `pinned_in` /
+    /// `pinned_ple` on the CPU while earlier chunks' `memcpy_h2d_async` transfers are still queued!
+    pub pinned_upload_done: Event,
+    pinned_upload_pending: AtomicBool,
     pub vram_bytes: usize,
 }
 
@@ -696,6 +703,7 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let pinned_route = backend.alloc_pinned(max_rows * 16 * 4)?;
         let pinned_desc = backend.alloc_pinned(desc_bytes)?;
         let pinned_mrope = backend.alloc_pinned(max_rows * 3 * 4)?;
+        let pinned_upload_done = backend.create_event()?;
 
         Ok(Self {
             backend,
@@ -757,13 +765,34 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
             pinned_route,
             pinned_desc,
             pinned_mrope,
+            pinned_upload_done,
+            pinned_upload_pending: AtomicBool::new(false),
             vram_bytes: vram,
         })
+    }
+
+    /// Waits for any in-flight GPU H2D DMA reading from `pinned_in`, `pinned_ple`, or `pinned_mrope`
+    /// before the CPU writes new data into those host-pinned staging buffers.
+    pub fn wait_pinned_uploads(&self) -> Result<()> {
+        if self.pinned_upload_pending.swap(false, Ordering::AcqRel) {
+            self.backend.sync_event(self.pinned_upload_done)?;
+        }
+        Ok(())
+    }
+
+    /// Records `pinned_upload_done` on `stream` right after queuing async H2D copies from
+    /// `pinned_in` / `pinned_ple` / `pinned_mrope`.
+    pub fn mark_pinned_uploads(&self, stream: Stream) -> Result<()> {
+        self.backend.record_event(self.pinned_upload_done, stream)?;
+        self.pinned_upload_pending.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
 impl<B: ComputeBackend> Drop for Qwen4Scratch<B> {
     fn drop(&mut self) {
+        let _ = self.wait_pinned_uploads();
+        let _ = self.backend.destroy_event(self.pinned_upload_done);
         let bufs = [
             self.emb_in, self.hyper, self.h_norm, self.hc_down, self.hc_up, self.hc_inj,
             self.x_mixed, self.block_out, self.ple_emb, self.ple_key, self.ple_val,

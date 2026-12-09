@@ -189,6 +189,9 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     } else {
         std::borrow::Cow::Borrowed(tokens)
     };
+    // Wait for any previous chunk/step's async H2D reads from `pinned_in`/`pinned_ple`/`pinned_mrope`
+    // before overwriting them on the CPU!
+    sc.wait_pinned_uploads()?;
     let emb_bytes = rows * h * 4;
     unsafe {
         let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
@@ -249,6 +252,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
     }
+    sc.mark_pinned_uploads(stream)?;
     // Tag AutoGraph with `(rows, record_conv_hist)` so Adaptive-K MTP (`m = 2..8`) keeps an
     // independent cached CuGraphExec per verify width instead of thrashing 400+ node params/step.
     backend.tag_auto_graph(
@@ -371,7 +375,15 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
 
                 let v_ref = if record_conv_hist { sc.verify.as_ref() } else { None };
                 let hist = v_ref.map(|v| v.gdn_conv_hist[gi]);
-                let qkv_out = v_ref.map_or(sc.gdn_qkv, |v| v.gdn_verify_qkv[gi]);
+                // For 2D-parallel prefill (`rows >= 128`, no hist), write conv1d output into the
+                // unused `sc.qsa_qg` scratch buffer (`out != x`) so tile boundaries never race!
+                let qkv_out = if let Some(v) = v_ref {
+                    v.gdn_verify_qkv[gi]
+                } else if rows >= 128 && sc.qsa_qg.size_bytes >= rows * cfg.gdn_conv_dim() * 4 {
+                    sc.qsa_qg
+                } else {
+                    sc.gdn_qkv
+                };
                 let beta_out = v_ref.map_or(sc.gdn_beta, |v| v.gdn_verify_beta[gi]);
                 let g_out = v_ref.map_or(sc.gdn_g, |v| v.gdn_verify_g[gi]);
                 let ssm_out = v_ref.map_or(gs.ssm, |v| v.gdn_ssm_snap[gi]);
@@ -1129,6 +1141,9 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
     }
 
     // 1. CPU embed_tokens + per-lane PLE n-gram lookups -> 1 batched H2D upload.
+    // Wait for any previous chunk/step's async H2D reads from `pinned_in`/`pinned_ple`/`pinned_mrope`
+    // before overwriting them on the CPU!
+    sc.wait_pinned_uploads()?;
     let emb_bytes = rows * h * 4;
     unsafe {
         let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
@@ -1161,6 +1176,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
     }
+    sc.mark_pinned_uploads(stream)?;
     backend.qwen4_repeat_hc(sc.hyper, sc.emb_in, rows, c, h, stream)?;
 
     let mut qsa_idx = 0usize;

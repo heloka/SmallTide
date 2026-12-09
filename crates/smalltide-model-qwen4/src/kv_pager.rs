@@ -6,9 +6,10 @@
 //! - Total across all 10 QSA layers: **`10.4 KiB/tok`** (`332 MiB` @ 32K ctx, `665 MiB` @ 64K ctx!).
 //! - Page size = `64` token positions (`QWEN4_KV_PAGE_POS = 64`), matching `qwen4_ops.cuh`.
 
-use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
+use smalltide_core::{ComputeBackend, DeviceBuf, Event, PinnedBuf, Result, SmallTideError, Stream};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const QWEN4_KV_PAGE_POS: usize = 64;
@@ -103,6 +104,8 @@ pub struct Qwen4KvPool<B: ComputeBackend> {
     /// Min-heap of free physical page indices so allocations always pack into the lowest IDs
     /// (allowing elastic KV shrinking back to `init_pages` without fragmentation).
     free_pages: BinaryHeap<Reverse<u32>>,
+    page_table_upload_done: Event,
+    page_table_upload_pending: AtomicBool,
     pub vram_bytes: usize,
 }
 
@@ -150,6 +153,7 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
         }
 
         let free_pages: BinaryHeap<Reverse<u32>> = (0..total_pages as u32).map(Reverse).collect();
+        let page_table_upload_done = backend.create_event()?;
         Ok(Self {
             backend,
             num_qsa_layers,
@@ -161,6 +165,8 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
             v_cache,
             v_scales,
             free_pages,
+            page_table_upload_done,
+            page_table_upload_pending: AtomicBool::new(false),
             vram_bytes,
         })
     }
@@ -309,13 +315,20 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
         if pages.is_empty() {
             return Ok(());
         }
+        if self.page_table_upload_pending.swap(false, Ordering::AcqRel) {
+            self.backend.sync_event(self.page_table_upload_done)?;
+        }
         let nbytes = pages.len() * 4;
         unsafe {
             let sl = self.backend.pinned_as_mut_slice(pinned)?;
             let src = std::slice::from_raw_parts(pages.as_ptr() as *const u8, nbytes);
             sl[..nbytes].copy_from_slice(src);
         }
-        self.backend.memcpy_h2d_async(dst_gpu, 0, pinned, 0, nbytes, stream)
+        self.backend
+            .memcpy_h2d_async(dst_gpu, 0, pinned, 0, nbytes, stream)?;
+        self.backend.record_event(self.page_table_upload_done, stream)?;
+        self.page_table_upload_pending.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Captures all active FP8 KV pages (`pages`) across all QSA layers into Host RAM (for parking a lane).
@@ -482,6 +495,10 @@ impl<B: ComputeBackend> Qwen4KvPool<B> {
 
 impl<B: ComputeBackend> Drop for Qwen4KvPool<B> {
     fn drop(&mut self) {
+        if self.page_table_upload_pending.swap(false, Ordering::AcqRel) {
+            let _ = self.backend.sync_event(self.page_table_upload_done);
+        }
+        let _ = self.backend.destroy_event(self.page_table_upload_done);
         for b in self.k_cache.drain(..) {
             let _ = self.backend.free_device(b);
         }

@@ -575,6 +575,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         } else {
             std::borrow::Cow::Borrowed(tokens)
         };
+        sc.wait_pinned_uploads()?;
         let emb_bytes = rows * h * 4;
         unsafe {
             let sl = self.backend.pinned_as_mut_slice(sc.pinned_in)?;
@@ -583,6 +584,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         }
         self.backend
             .memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+        sc.mark_pinned_uploads(stream)?;
         self.backend.tag_auto_graph(
             stream,
             0x4D54_5034_0000_0000u64 | (rows as u64) | ((compute_logits_last as u64) << 8),

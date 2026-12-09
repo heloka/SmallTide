@@ -400,7 +400,7 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
 
 extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
     float* __restrict__ out,
-    float* __restrict__ state,
+    const float* __restrict__ state_in,
     const float* __restrict__ x,
     const float* __restrict__ weight,
     uint32_t dim,
@@ -413,9 +413,9 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
 
     float s0, s1, s2;
     if (r0 == 0u) {
-        s0 = state[0u * dim + c];
-        s1 = state[1u * dim + c];
-        s2 = state[2u * dim + c];
+        s0 = state_in[0u * dim + c];
+        s1 = state_in[1u * dim + c];
+        s2 = state_in[2u * dim + c];
     } else {
         s0 = x[static_cast<size_t>(r0 - 3u) * dim + c];
         s1 = x[static_cast<size_t>(r0 - 2u) * dim + c];
@@ -431,11 +431,6 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
         s0 = s1;
         s1 = s2;
         s2 = xv;
-    }
-    if (r_end == rows) {
-        state[0u * dim + c] = s0;
-        state[1u * dim + c] = s1;
-        state[2u * dim + c] = s2;
     }
 }
 

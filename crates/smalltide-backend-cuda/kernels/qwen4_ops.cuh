@@ -437,12 +437,14 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
     state[2u * dim + c] = s2;
 }
 
-// 2D-parallel causal k=4 conv1d + SiLU for prefill (`rows >= 128`, `hist == nullptr`):
+// 2D-parallel causal k=4 conv1d + SiLU for prefill (`rows >= 128`, `hist == nullptr`, `out != x`):
 // Splits rows into 64-token tiles across blockIdx.y (1024 blocks vs 32 on 2048 rows -> 15x faster!).
+// `state_in` is read-only here (no race between `blockIdx.y == 0` reading state and the last tile
+// updating it); caller copies the final 3 raw input rows `x[rows-3..rows]` into `state` afterward.
 // Grid: ((dim + 255)/256, (rows + 63)/64, 1), Block: 256.
 extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
     float* __restrict__ out,
-    float* __restrict__ state,
+    const float* __restrict__ state_in,
     const float* __restrict__ x,
     const float* __restrict__ weight,
     uint32_t dim,
@@ -455,9 +457,9 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
 
     float s0, s1, s2;
     if (r0 == 0u) {
-        s0 = state[0u * dim + c];
-        s1 = state[1u * dim + c];
-        s2 = state[2u * dim + c];
+        s0 = state_in[0u * dim + c];
+        s1 = state_in[1u * dim + c];
+        s2 = state_in[2u * dim + c];
     } else {
         s0 = x[static_cast<size_t>(r0 - 3u) * dim + c];
         s1 = x[static_cast<size_t>(r0 - 2u) * dim + c];
@@ -473,11 +475,6 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_prefill_f32(
         s0 = s1;
         s1 = s2;
         s2 = xv;
-    }
-    if (r_end == rows) {
-        state[0u * dim + c] = s0;
-        state[1u * dim + c] = s1;
-        state[2u * dim + c] = s2;
     }
 }
 
