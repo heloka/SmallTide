@@ -843,8 +843,13 @@ pub fn run_auto_profile(args: &[String]) {
     }
 
     let (backend_str, tier_label, content) = if qwen4 {
-        let resolved_model_dir =
-            model_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-NVFP4".to_string());
+        let resolved_model_dir = model_dir.unwrap_or_else(|| {
+            if stock {
+                "models/Qwen4-35B-A3B-NVFP4".to_string()
+            } else {
+                "models/Qwen4-35B-A3B-Unbound-NVFP4".to_string()
+            }
+        });
         let resolved_dflash2_dir =
             dflash2_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-Dflash2".to_string());
         let profile = plan_qwen4_profile(&hw, resolved_model_dir, resolved_dflash2_dir, skip_dflash2);

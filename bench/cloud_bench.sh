@@ -257,11 +257,11 @@ echo "------------------------"
 # 3. Download weights (resumable; skipped automatically if already complete)
 # ---------------------------------------------------------------------------
 if [[ "$ENGINE" == "qwen4" ]]; then
-    MODEL_DIR="$DATA_DIR/models/Qwen4-35B-A3B-NVFP4"
-    DFLASH2_DIR="$DATA_DIR/models/Qwen4-35B-A3B-Dflash2"
+    MODEL_DIR="${SMALLTIDE_MODEL_DIR:-$DATA_DIR/models/Qwen4-35B-A3B-Unbound-NVFP4}"
+    DFLASH2_DIR="${SMALLTIDE_DFLASH2_DIR:-$DATA_DIR/models/Qwen4-35B-A3B-Dflash2}"
     export SMALLTIDE_MODEL_DIR="$MODEL_DIR"
     export SMALLTIDE_DFLASH2_DIR="$DFLASH2_DIR"
-    log "Ensuring Qwen4-35B-A3B-NVFP4 + DFlash 2 weights in $MODEL_DIR ..."
+    log "Ensuring Qwen4-35B-A3B-Unbound-NVFP4 + DFlash 2 weights in $MODEL_DIR ..."
     bash "$APP_DIR/scripts/download_qwen4.sh" --out-dir "$MODEL_DIR"
 else
     MODEL_DIR="$DATA_DIR/models/Inkling-2-Mini-Unbound-noloop"

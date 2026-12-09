@@ -20,7 +20,7 @@ $HfToken = $HfToken.Trim()
 if ($Parallel -lt 1) { $Parallel = 1 }
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
-    $Repo = if ($env:SMALLTIDE_QWEN4_HF_REPO) { $env:SMALLTIDE_QWEN4_HF_REPO } else { "RadixArk/Qwen4-35B-A3B-NVFP4" }
+    $Repo = if ($env:SMALLTIDE_QWEN4_HF_REPO) { $env:SMALLTIDE_QWEN4_HF_REPO } else { "raspy135/Qwen4-35B-A3B-Unbound-NVFP4" }
 }
 $defaultLeaf = ($Repo -split "/")[-1]
 
@@ -136,10 +136,10 @@ foreach ($f in $files) {
 }
 $rc = Invoke-CurlBatch -Items $batch -MaxParallel $Parallel -AuthToken $tokenSafe
 if ($rc -ne 0) {
-    throw "curl.exe failed while downloading Qwen4-35B-A3B-NVFP4 (exit code $rc)"
+    throw "curl.exe failed while downloading $Repo (exit code $rc)"
 }
 
-Write-Host "[Download] All Qwen4-35B-A3B-NVFP4 files completed!"
+Write-Host "[Download] All $defaultLeaf files completed!"
 
 if (-not $SkipDFlash2) {
     $dflash2Repo = if ($env:SMALLTIDE_QWEN4_DFLASH2_REPO) { $env:SMALLTIDE_QWEN4_DFLASH2_REPO } else { "RadixArk/Qwen4-35B-A3B-Dflash2" }

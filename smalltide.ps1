@@ -98,7 +98,7 @@ function Show-Help {
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  setup [--serve] [--force] [--stock] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
-    Write-Host "  setup-qwen4 [--serve] [--force] [--skip-dflash2] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-NVFP4 (+ DFlash 2)"
+    Write-Host "  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)"
     Write-Host "  auto-profile [--qwen4] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
     Write-Host "  serve [env-file]                             Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
@@ -220,6 +220,7 @@ try {
             $exe = Resolve-SmallTideExe
             $serveAfter = $false
             $forceProfile = $false
+            $useStock = $false
             $skipDFlash2 = $false
             $customRepo = ""
             $hfToken = ""
@@ -229,6 +230,8 @@ try {
                     "-serve"         { $serveAfter = $true }
                     "--force"        { $forceProfile = $true }
                     "-force"         { $forceProfile = $true }
+                    "--stock"        { $useStock = $true }
+                    "-stock"         { $useStock = $true }
                     "--skip-dflash2" { $skipDFlash2 = $true }
                     "-skip-dflash2"  { $skipDFlash2 = $true }
                     "--repo"         { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
@@ -244,6 +247,7 @@ try {
             Write-Host "[setup-qwen4] 1/3 Probing GPU, free VRAM, and host RAM to generate .env.qwen4..."
             $apArgs = @("auto-profile", "--qwen4", "--out", $qwenEnvPath)
             if ($forceProfile) { $apArgs += "--force" }
+            if ($useStock)     { $apArgs += "--stock" }
             if ($skipDFlash2)  { $apArgs += "--skip-dflash2" }
             & $exe @apArgs
             if ($LASTEXITCODE -ne 0) {
@@ -257,7 +261,8 @@ try {
                 Write-Host "[setup-qwen4] Also copied .env.qwen4 -> .env (default profile)"
             }
 
-            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/Qwen4-35B-A3B-NVFP4" }
+            $defaultQwenModelRel = if ($useStock) { "models/Qwen4-35B-A3B-NVFP4" } else { "models/Qwen4-35B-A3B-Unbound-NVFP4" }
+            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default $defaultQwenModelRel }
             $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
             $dflash2DirRel = if ($env:SMALLTIDE_DFLASH2_DIR) { $env:SMALLTIDE_DFLASH2_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_DFLASH2_DIR" -Default "models/Qwen4-35B-A3B-Dflash2" }
             $dflash2Dir = if ([System.IO.Path]::IsPathRooted($dflash2DirRel)) { $dflash2DirRel } else { Join-Path $Root $dflash2DirRel }
@@ -278,12 +283,13 @@ try {
 
             Write-Host ""
             if ($haveBase -and $haveDf) {
-                Write-Host "[setup-qwen4] 2/3 Qwen4-35B-A3B-NVFP4 and DFlash 2 drafter already present in $modelDir (skipping download)"
+                Write-Host "[setup-qwen4] 2/3 Qwen4 checkpoint and DFlash 2 drafter already present in $modelDir (skipping download)"
             } else {
-                Write-Host "[setup-qwen4] 2/3 Downloading Qwen4-35B-A3B-NVFP4 weights into $modelDir ..."
+                $repoArg = if ($customRepo -ne "") { $customRepo } elseif ($useStock) { "RadixArk/Qwen4-35B-A3B-NVFP4" } else { "" }
+                Write-Host "[setup-qwen4] 2/3 Downloading Qwen4 NVFP4 weights into $modelDir ..."
                 $dlScript = Join-Path $Root "scripts\download_qwen4.ps1"
                 $dlParams = @{ OutDir = $modelDir }
-                if ($customRepo -ne "") { $dlParams["Repo"] = $customRepo }
+                if ($repoArg -ne "") { $dlParams["Repo"] = $repoArg }
                 if ($hfToken -ne "") { $dlParams["HfToken"] = $hfToken }
                 if ($skipDFlash2) { $dlParams["SkipDFlash2"] = $true }
                 & $dlScript @dlParams
