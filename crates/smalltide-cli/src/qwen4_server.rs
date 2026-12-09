@@ -98,6 +98,10 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(32_768);
+    let mut kv_pool_tokens: usize = std::env::var("SMALLTIDE_KV_POOL_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let mut kv_initial_tokens: usize = std::env::var("SMALLTIDE_KV_INITIAL_TOKENS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -176,6 +180,10 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
             }
             "--max-seq" if i + 1 < args.len() => {
                 max_seq = args[i + 1].parse().unwrap_or(max_seq);
+                i += 2;
+            }
+            "--kv-pool-tokens" if i + 1 < args.len() => {
+                kv_pool_tokens = args[i + 1].parse().unwrap_or(kv_pool_tokens);
                 i += 2;
             }
             "--kv-initial-tokens" if i + 1 < args.len() => {
@@ -271,7 +279,14 @@ fn build_qwen4_config_from_args(args: &[String]) -> (Qwen4EngineConfig, String, 
     }
     cfg.mtp_k = mtp_k.clamp(1, 7);
     cfg.mtp_conf = if mtp_conf.is_finite() { mtp_conf.clamp(0.0, 0.999) } else { 0.0 };
+    if kv_pool_tokens > 0 && kv_pool_tokens < max_seq {
+        eprintln!(
+            "error: SMALLTIDE_KV_POOL_TOKENS ({kv_pool_tokens}) must be >= SMALLTIDE_MAX_SEQ ({max_seq}) (or 0/unset to match SMALLTIDE_MAX_SEQ)"
+        );
+        std::process::exit(2);
+    }
     cfg.max_seq = max_seq;
+    cfg.kv_pool_tokens = kv_pool_tokens;
     cfg.kv_initial_tokens = kv_initial_tokens;
     cfg.lanes = lanes.max(1);
     cfg.prefill_chunk = prefill_chunk;
@@ -2898,6 +2913,76 @@ fn park_lane_if_eligible<B: ComputeBackend>(
     }
 }
 
+const KV_DECODE_HEADROOM_PAGES: usize = 32; // 2,048 tokens of decode headroom per concurrent active lane
+
+/// Returns `true` if a queued request requiring `job_prompt_pages` KV pages fits alongside already-active
+/// lanes inside `kv_pool_max_pages`. Always returns `true` when `active_count == 0` so a single request
+/// up to `max_seq` can never deadlock waiting for KV capacity.
+fn kv_admission_fits(
+    active_count: usize,
+    active_committed_pages: usize,
+    job_prompt_pages: usize,
+    decode_headroom_pages: usize,
+    kv_pool_max_pages: usize,
+) -> bool {
+    if active_count == 0 {
+        return true;
+    }
+    active_committed_pages
+        .saturating_add(job_prompt_pages)
+        .saturating_add(decode_headroom_pages)
+        <= kv_pool_max_pages
+}
+
+/// Evicts (and parks to host RAM if prefix caching is enabled) idle sibling lanes LRU-first until
+/// `needed_additional` KV pages are available in `engine.kv_pool` (including elastic KV growth).
+#[allow(clippy::too_many_arguments)]
+fn reclaim_idle_kv_pages<B: ComputeBackend>(
+    engine: &mut Qwen4Engine<B>,
+    active: &[Option<ActiveJob>],
+    lane_meta: &mut [LanePrefixState<Qwen4PrefixCheckpoint>],
+    parked: &mut ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>,
+    prefix_cache_enabled: bool,
+    max_checkpoints: usize,
+    protected_lane: Option<usize>,
+    needed_additional: usize,
+) {
+    if needed_additional <= engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages() {
+        return;
+    }
+    let mut idle_others: Vec<usize> = (0..engine.lanes.len())
+        .filter(|&l| {
+            Some(l) != protected_lane && active[l].is_none() && !engine.lanes[l].pages.is_empty()
+        })
+        .collect();
+    idle_others.sort_by_key(|&l| lane_meta[l].last_used_tick);
+    for other in idle_others {
+        if needed_additional
+            <= engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages()
+        {
+            break;
+        }
+        let freed_tok = engine.lane_pos(other);
+        if prefix_cache_enabled {
+            park_lane_if_eligible(
+                engine,
+                other,
+                &mut lane_meta[other],
+                parked,
+                max_checkpoints,
+            );
+        }
+        let _ = engine.reset_lane(other);
+        lane_meta[other].clear();
+        if freed_tok > 0 {
+            eprintln!(
+                "[qwen4-kv] Reclaimed idle lane {other} ({freed_tok} tok) for KV page demand (free={} pages)",
+                engine.kv_pool.free_page_count()
+            );
+        }
+    }
+}
+
 fn run_qwen4_serve_with<B: ComputeBackend>(
     backend: Arc<B>,
     ecfg: Qwen4EngineConfig,
@@ -2972,7 +3057,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
     let listener = TcpListener::bind((host, port)).expect("bind HTTP listener");
     eprintln!(
-        "[qwen4-server] Listening on http://{host}:{port} (lanes={n_lanes}, max_seq={max_seq}, vision={vision_enabled}, prefix_cache={prefix_cache_on} [{cache_mib} MiB / {cache_convs} convs])"
+        "[qwen4-server] Listening on http://{host}:{port} (lanes={n_lanes}, max_seq={max_seq}, kv_pool={}, vision={vision_enabled}, prefix_cache={prefix_cache_on} [{cache_mib} MiB / {cache_convs} convs])",
+        engine.kv_pool_tokens(),
     );
     eprintln!("  GET  http://127.0.0.1:{port}/expert-map");
     eprintln!("  GET  http://127.0.0.1:{port}/health");
@@ -3014,6 +3100,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(300);
     let mut idle_since: Option<Instant> = None;
+    let mut last_kv_defer_log: Option<Instant> = None;
 
     let handle_admin = |msg: ServerMsg,
                             engine: &mut Qwen4Engine<B>,
@@ -3256,6 +3343,52 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             if lane_busy.iter().all(|&b| b) {
                 break;
             }
+            // KV pool admission backpressure: if another lane is already active and admitting the
+            // next queued prompt would exceed the shared KV pool capacity (even after reclaiming all
+            // idle lanes), defer cleanly in FIFO order instead of exhausting KV mid-prefill/decode!
+            {
+                let active_count = lane_busy.iter().filter(|&&b| b).count();
+                if active_count > 0 {
+                    let mut active_committed_pages = 0usize;
+                    for (l, slot) in active.iter().enumerate() {
+                        if let Some(ref act) = slot {
+                            let cur_pages = engine.lanes[l].pages.len();
+                            let need_pages = match act.phase {
+                                LanePhase::Prefill { .. } => cur_pages
+                                    .max(act.job.prompt_ids.len().min(max_seq).div_ceil(64)),
+                                LanePhase::Decode { .. } => cur_pages,
+                            };
+                            active_committed_pages = active_committed_pages
+                                .saturating_add(need_pages)
+                                .saturating_add(KV_DECODE_HEADROOM_PAGES);
+                        }
+                    }
+                    let front_len = pending.front().unwrap().prompt_ids.len();
+                    if front_len > 0 && front_len + 2 <= max_seq {
+                        let job_prompt_pages = front_len.div_ceil(64);
+                        let pool_max_pages = engine.kv_pool_max_pages();
+                        if !kv_admission_fits(
+                            active_count,
+                            active_committed_pages,
+                            job_prompt_pages,
+                            KV_DECODE_HEADROOM_PAGES,
+                            pool_max_pages,
+                        ) {
+                            let should_log = last_kv_defer_log.map_or(true, |t| {
+                                t.elapsed() >= std::time::Duration::from_secs(10)
+                            });
+                            if should_log {
+                                eprintln!(
+                                    "[qwen4-kv] Deferring queued prompt ({front_len} tok = {job_prompt_pages} pages): active lanes hold {active_committed_pages}/{pool_max_pages} pages (pool={} tok)",
+                                    pool_max_pages * 64,
+                                );
+                                last_kv_defer_log = Some(Instant::now());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             let job = pending.pop_front().unwrap();
             if job.prompt_ids.is_empty() {
                 let _ = job.tx.send(TokEvent::Error("empty prompt".into()));
@@ -3305,6 +3438,16 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 let lcp = common_prefix_len(&job.prompt_ids, &conv.tokens);
                 if let Some(cp_idx) = best_checkpoint_in(&job.prompt_ids, lcp, &conv.checkpoints) {
                     let cp_pos = conv.checkpoints[cp_idx].pos;
+                    reclaim_idle_kv_pages(
+                        &mut engine,
+                        &active,
+                        &mut lane_meta,
+                        &mut parked,
+                        prefix_cache_enabled,
+                        max_checkpoints,
+                        Some(lane),
+                        conv.kv.pages_snap.num_pages,
+                    );
                     let ok_kv = engine.restore_kv_snapshot_lane(lane, &conv.kv).is_ok();
                     let ok_cp = ok_kv
                         && engine
@@ -3401,31 +3544,20 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             // Reclaim KV pages from idle sibling lanes if needed, then reserve elastic KV upfront
             // so long prompts resize the KV pool ONCE instead of repeatedly across chunks.
             {
-                let need_total_pages = (job.prompt_ids.len() + 64).min(max_seq).div_ceil(64);
+                let target_len = (job.prompt_ids.len() + 2048).min(max_seq);
+                let need_total_pages = target_len.div_ceil(64);
                 let additional = need_total_pages.saturating_sub(engine.lanes[lane].pages.len());
-                if additional > engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages() {
-                    let mut idle_others: Vec<usize> = (0..n_lanes)
-                        .filter(|&l| l != lane && active[l].is_none() && !engine.lanes[l].pages.is_empty())
-                        .collect();
-                    idle_others.sort_by_key(|&l| lane_meta[l].last_used_tick);
-                    for other in idle_others {
-                        if additional <= engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages() {
-                            break;
-                        }
-                        if prefix_cache_enabled {
-                            park_lane_if_eligible(
-                                &engine,
-                                other,
-                                &mut lane_meta[other],
-                                &mut parked,
-                                max_checkpoints,
-                            );
-                        }
-                        let _ = engine.reset_lane(other);
-                        lane_meta[other].clear();
-                    }
-                }
-                if let Err(e) = engine.reserve_kv_for_prompt(lane, job.prompt_ids.len() + 64) {
+                reclaim_idle_kv_pages(
+                    &mut engine,
+                    &active,
+                    &mut lane_meta,
+                    &mut parked,
+                    prefix_cache_enabled,
+                    max_checkpoints,
+                    Some(lane),
+                    additional,
+                );
+                if let Err(e) = engine.reserve_kv_for_prompt(lane, target_len) {
                     eprintln!("[qwen4-kv-elastic] upfront reserve failed: {e}");
                 }
             }
@@ -3625,6 +3757,22 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     }
                     let is_last = off + take == n;
                     let chunk = &act.job.prompt_ids[off..off + take];
+                    {
+                        let target_len = (engine.lane_pos(lane) + chunk.len() + 64).min(max_seq);
+                        let need_add = target_len
+                            .div_ceil(64)
+                            .saturating_sub(engine.lanes[lane].pages.len());
+                        reclaim_idle_kv_pages(
+                            &mut engine,
+                            &active,
+                            &mut lane_meta,
+                            &mut parked,
+                            prefix_cache_enabled,
+                            max_checkpoints,
+                            Some(lane),
+                            need_add,
+                        );
+                    }
                     match engine
                         .prefill_chunk_lane(lane, chunk, is_last)
                         .map(|o| o.map(|s| s.to_vec()))
@@ -3870,6 +4018,22 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         if decode_lanes.len() == 1 {
             let lane = decode_lanes[0];
             if let Some(mut act) = active[lane].take() {
+                {
+                    let target_len = (engine.lane_pos(lane) + 8).min(max_seq);
+                    let need_add = target_len
+                        .div_ceil(64)
+                        .saturating_sub(engine.lanes[lane].pages.len());
+                    reclaim_idle_kv_pages(
+                        &mut engine,
+                        &active,
+                        &mut lane_meta,
+                        &mut parked,
+                        prefix_cache_enabled,
+                        max_checkpoints,
+                        Some(lane),
+                        need_add,
+                    );
+                }
                 let step_res = if let LanePhase::Decode {
                     cur,
                     ref recent_tokens,
@@ -3942,6 +4106,97 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 }
                 if taken.is_empty() {
                     continue;
+                }
+                // Reclaim idle sibling lanes before batched decode so active lanes never exhaust
+                // the shared KV pool while idle cached lanes hold unused pages.
+                let total_need_pages: usize = taken
+                    .iter()
+                    .map(|(l, _)| {
+                        (engine.lane_pos(*l) + 1)
+                            .min(max_seq)
+                            .div_ceil(64)
+                            .saturating_sub(engine.lanes[*l].pages.len())
+                    })
+                    .sum();
+                reclaim_idle_kv_pages(
+                    &mut engine,
+                    &active,
+                    &mut lane_meta,
+                    &mut parked,
+                    prefix_cache_enabled,
+                    max_checkpoints,
+                    None,
+                    total_need_pages,
+                );
+                // If ALL lanes are active and even after reclaiming every idle lane the shared KV
+                // pool has no free/growable pages left, gracefully finish only the lane(s) needing
+                // a new page (`finish_reason = "length"`) instead of crashing the entire batch!
+                if total_need_pages
+                    > engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages()
+                {
+                    let mut avail =
+                        engine.kv_pool.free_page_count() + engine.elastic_kv_growable_pages();
+                    let mut kept: Vec<(usize, ActiveJob)> = Vec::with_capacity(taken.len());
+                    for (lane, act) in taken {
+                        let need = (engine.lane_pos(lane) + 1)
+                            .min(max_seq)
+                            .div_ceil(64)
+                            .saturating_sub(engine.lanes[lane].pages.len());
+                        if need <= avail {
+                            avail -= need;
+                            kept.push((lane, act));
+                        } else {
+                            let (generated, cached_tokens, pf_ms, t_dec, spec_d0, spec_a0) =
+                                match act.phase {
+                                    LanePhase::Decode {
+                                        generated,
+                                        cached_tokens,
+                                        pf_ms,
+                                        t_dec,
+                                        spec_drafted0,
+                                        spec_accepted0,
+                                        ..
+                                    } => (
+                                        generated,
+                                        cached_tokens,
+                                        pf_ms,
+                                        t_dec,
+                                        spec_drafted0,
+                                        spec_accepted0,
+                                    ),
+                                    LanePhase::Prefill { .. } => {
+                                        (0, 0, 0.0, Instant::now(), 0, 0)
+                                    }
+                                };
+                            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                            let draft_n = engine.spec_stats.drafted.saturating_sub(spec_d0);
+                            let draft_n_accepted =
+                                engine.spec_stats.accepted.saturating_sub(spec_a0);
+                            eprintln!(
+                                "[qwen4-kv] lane={lane} reached shared KV pool limit ({} tok); finishing gracefully with finish_reason=length (gen={generated})",
+                                engine.kv_pool_tokens()
+                            );
+                            let _ = act.job.tx.send(TokEvent::Done {
+                                prompt_tokens: act.job.prompt_ids.len(),
+                                cached_tokens,
+                                completion_tokens: generated,
+                                prompt_ms: pf_ms,
+                                predicted_ms: dec_ms,
+                                draft_n,
+                                draft_n_accepted,
+                                finish_reason: "length",
+                            });
+                            let _ = engine.reset_lane(lane);
+                            lane_meta[lane].clear();
+                            lane_meta[lane].last_used_tick = tick;
+                            avail = engine.kv_pool.free_page_count()
+                                + engine.elastic_kv_growable_pages();
+                        }
+                    }
+                    taken = kept;
+                    if taken.is_empty() {
+                        continue;
+                    }
                 }
                 let mut reqs: Vec<BatchDecodeReq<'_>> = taken
                     .iter()
@@ -4026,7 +4281,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
 #[cfg(test)]
 mod thermal_kick_tests {
-    use super::ThermalKickState;
+    use super::{kv_admission_fits, ThermalKickState, KV_DECODE_HEADROOM_PAGES};
 
     #[test]
     fn normal_varied_tokens_never_kick() {
@@ -4087,5 +4342,41 @@ mod thermal_kick_tests {
             assert!(st.on_think_token(motif[step % 6], 0.93, false, 12, 0.22).is_none());
         }
         assert_eq!(st.kick_count, 0);
+    }
+
+    #[test]
+    fn kv_admission_backpressure_never_deadlocks_and_defers_overflow() {
+        let pool_1m = 1_048_576 / 64; // 16,384 pages
+        let pool_2m = 2_097_152 / 64; // 32,768 pages
+        let p_514k = 514_320usize.div_ceil(64);
+        let p_369k = 369_000usize.div_ceil(64);
+        let p_600k = 600_000usize.div_ceil(64);
+
+        // Single request up to full max_seq is always admitted when active_count == 0
+        assert!(kv_admission_fits(0, 0, pool_1m, KV_DECODE_HEADROOM_PAGES, pool_1m));
+        // 514K + 369K fits concurrently inside 1M pool (with decode headroom)
+        assert!(kv_admission_fits(
+            1,
+            p_369k + KV_DECODE_HEADROOM_PAGES,
+            p_514k,
+            KV_DECODE_HEADROOM_PAGES,
+            pool_1m,
+        ));
+        // 514K + 600K exceeds 1M pool -> deferred until active finishes
+        assert!(!kv_admission_fits(
+            1,
+            p_514k + KV_DECODE_HEADROOM_PAGES,
+            p_600k,
+            KV_DECODE_HEADROOM_PAGES,
+            pool_1m,
+        ));
+        // 514K + 600K fits concurrently inside 2M shared KV pool!
+        assert!(kv_admission_fits(
+            1,
+            p_514k + KV_DECODE_HEADROOM_PAGES,
+            p_600k,
+            KV_DECODE_HEADROOM_PAGES,
+            pool_2m,
+        ));
     }
 }

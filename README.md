@@ -262,7 +262,7 @@ Edit `.env` and restart `.\smalltide.cmd serve` (Windows) or `./smalltide.sh ser
 | Setting | Default | What it controls |
 | --- | --- | --- |
 | `SMALLTIDE_ENGINE` | `inkling2` | Engine selection: `inkling2` (default), `qwen4`, or `auto` (detects model type from `SMALLTIDE_MODEL_DIR/config.json`). |
-| `SMALLTIDE_MAX_CTX` / `SMALLTIDE_KV_TOKENS` | `196608` *(headless)* / `131072` *(monitor)* | *(Inkling-2)* Context length & unified paged KV pool ceiling across all lanes (`192K` headless default, up to `262144` / 256K; `128K` on display GPU). *(Qwen4 uses `SMALLTIDE_MAX_SEQ`, up to `1048576` / 1M.)* |
+| `SMALLTIDE_MAX_CTX` / `SMALLTIDE_KV_TOKENS` | `196608` *(headless)* / `131072` *(monitor)* | *(Inkling-2)* Context length & unified paged KV pool ceiling across all lanes (`192K` headless default, up to `262144` / 256K; `128K` on display GPU). *(Qwen4 uses `SMALLTIDE_MAX_SEQ` up to `1048576` / 1M, plus optional `SMALLTIDE_KV_POOL_TOKENS` >= `SMALLTIDE_MAX_SEQ` — e.g. `2097152` on 96–128 GB GPUs — for shared multi-lane KV capacity; unset/`0` matches `SMALLTIDE_MAX_SEQ`.)* |
 | `SMALLTIDE_QWEN4_DENSE` / `SMALLTIDE_QWEN4_LM_HEAD` | `fp8` / `fp8` | *(Qwen4)* Dense & `lm_head` precision: `fp8` (`2.18 GiB`, recommended on 16 GB cards) or `bf16` (`4.49 GiB`, exact native checkpoint weights). |
 | `SMALLTIDE_EXPERT_VRAM_MB` / `SMALLTIDE_EXPERT_RAM_MB` / `SMALLTIDE_PLE_RAM_MB` | `0` / `4096` / `64` | *(Qwen4)* TideLM Tier-0 VRAM expert cap (`0` = auto-fill remaining VRAM), Tier-1 warm RAM expert cap (`0` = off when 100% VRAM resident), and hot-row RAM LRU for the zero-copy NVMe PLE n-gram table. |
 | `SMALLTIDE_TEMPERATURE` | `0.6` *(Qwen4 & Inkling-2)* | Default sampling temperature for answers when a request omits `temperature`. |

@@ -34,10 +34,15 @@ pub struct Qwen4EngineConfig {
     /// e.g. `0.40` stops drafting early when `prod(p_draft) < 0.40`).
     pub mtp_conf: f32,
     pub max_seq: usize,
-    /// Initial shared KV pool capacity in tokens for Elastic KV (`0` = static full `max_seq`).
-    /// When `< max_seq` and VRAM cannot hold 100% experts + full `max_seq` KV simultaneously,
-    /// starts compact so TideLM holds more resident experts, then dynamically grows up to `max_seq`
-    /// by borrowing tail VRAM expert slots and shrinks back when idle.
+    /// Maximum shared KV pool capacity in tokens across all concurrent lanes (`0` = same as `max_seq`).
+    /// Setting this larger than `max_seq` (e.g. `max_seq=1048576`, `kv_pool_tokens=2097152`) lets
+    /// multiple long-context conversations run concurrently without increasing per-lane `ik_comp`
+    /// or `qsa_scores` scratch VRAM!
+    pub kv_pool_tokens: usize,
+    /// Initial shared KV pool capacity in tokens for Elastic KV (`0` = static full pool).
+    /// When `< kv_pool_tokens` and VRAM cannot hold 100% experts + full KV pool simultaneously,
+    /// starts compact so TideLM holds more resident experts, then dynamically grows up to
+    /// `kv_pool_tokens` by borrowing tail VRAM expert slots and shrinks back when idle.
     pub kv_initial_tokens: usize,
     pub lanes: usize,
     pub prefill_chunk: usize,
@@ -56,6 +61,7 @@ impl Qwen4EngineConfig {
             mtp_k: 6,
             mtp_conf: 0.35,
             max_seq: 32_768,
+            kv_pool_tokens: 0,
             kv_initial_tokens: 32_768,
             lanes: 1,
             prefill_chunk: 256,
@@ -320,12 +326,13 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             None
         };
 
-        // Decide Elastic KV vs static full `max_seq` KV:
-        // On 48-96 GB cards where full `max_seq` KV + 100% resident experts already fit comfortably,
+        // Decide Elastic KV vs static full KV pool:
+        // On 48-96 GB cards where full KV pool + 100% resident experts already fit comfortably,
         // allocate static full KV upfront (zero resize overhead ever). Otherwise, start at
         // `kv_initial_tokens` (e.g. 32K = 0.32 GiB) so TideLM claims +2.2 to +9.8 GiB more VRAM
-        // experts for everyday turns, growing up to `max_seq` on demand and shrinking back when idle!
-        let max_pages = ecfg.max_seq.div_ceil(QWEN4_KV_PAGE_POS).max(16);
+        // experts for everyday turns, growing up to `kv_pool_cap_tokens` on demand and shrinking back when idle!
+        let kv_pool_cap_tokens = resolve_kv_pool_tokens(ecfg.kv_pool_tokens, ecfg.max_seq)?;
+        let max_pages = kv_pool_cap_tokens.div_ceil(QWEN4_KV_PAGE_POS).max(16);
         let bpp = Qwen4KvPool::<B>::bytes_per_page_for(
             cfg.num_full_layers(),
             cfg.num_key_value_heads,
@@ -340,11 +347,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             && free_vram_before_kv >= full_kv_bytes + all_experts_bytes + headroom_bytes;
         let use_elastic = !fits_full_static
             && ecfg.kv_initial_tokens > 0
-            && ecfg.kv_initial_tokens < ecfg.max_seq;
+            && ecfg.kv_initial_tokens < kv_pool_cap_tokens;
         let init_tokens = if use_elastic {
-            ecfg.kv_initial_tokens.min(ecfg.max_seq)
+            ecfg.kv_initial_tokens.min(kv_pool_cap_tokens)
         } else {
-            ecfg.max_seq
+            kv_pool_cap_tokens
         };
         let kv_pool = Qwen4KvPool::allocate(
             Arc::clone(&backend),
@@ -493,6 +500,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// Current shared KV pool capacity in tokens.
     pub fn kv_pool_tokens(&self) -> usize {
         self.kv_pool.total_pages * QWEN4_KV_PAGE_POS
+    }
+
+    /// Maximum shared KV pool capacity in pages (including elastic KV growth headroom).
+    pub fn kv_pool_max_pages(&self) -> usize {
+        self.elastic_kv
+            .map_or(self.kv_pool.total_pages, |e| e.max_pages)
     }
 
     /// True if elastic KV is enabled and currently expanded past its compact baseline.
@@ -2374,4 +2387,33 @@ pub fn sample_from_logits_penalized(
         }
     }
     sample_from_logits(&adj, temperature, top_p, top_k, rng_state)
+}
+
+/// Validates and resolves `SMALLTIDE_KV_POOL_TOKENS` against `SMALLTIDE_MAX_SEQ`.
+/// - `0` (unset) defaults to `max_seq`.
+/// - Values smaller than `max_seq` are rejected with an explicit error.
+pub fn resolve_kv_pool_tokens(kv_pool_tokens: usize, max_seq: usize) -> Result<usize> {
+    if kv_pool_tokens == 0 {
+        Ok(max_seq)
+    } else if kv_pool_tokens < max_seq {
+        Err(smalltide_core::SmallTideError::InvalidModel(format!(
+            "SMALLTIDE_KV_POOL_TOKENS ({kv_pool_tokens}) is smaller than SMALLTIDE_MAX_SEQ ({max_seq}); set SMALLTIDE_KV_POOL_TOKENS >= SMALLTIDE_MAX_SEQ (or 0 to match SMALLTIDE_MAX_SEQ)"
+        )))
+    } else {
+        Ok(kv_pool_tokens)
+    }
+}
+
+#[cfg(test)]
+mod kv_pool_config_tests {
+    use super::resolve_kv_pool_tokens;
+
+    #[test]
+    fn kv_pool_defaults_to_max_seq_and_rejects_smaller() {
+        assert_eq!(resolve_kv_pool_tokens(0, 1_048_576).unwrap(), 1_048_576);
+        assert_eq!(resolve_kv_pool_tokens(1_048_576, 1_048_576).unwrap(), 1_048_576);
+        assert_eq!(resolve_kv_pool_tokens(2_097_152, 1_048_576).unwrap(), 2_097_152);
+        let err = resolve_kv_pool_tokens(524_288, 1_048_576).unwrap_err();
+        assert!(err.to_string().contains("SMALLTIDE_KV_POOL_TOKENS"));
+    }
 }

@@ -444,6 +444,7 @@ pub struct Qwen4Profile {
     pub dflash2_dir: String,
     pub drafter: &'static str,
     pub max_seq: usize,
+    pub kv_pool_tokens: usize,
     pub kv_initial_tokens: usize,
     pub max_tokens: usize,
     pub lanes: usize,
@@ -473,12 +474,13 @@ pub fn plan_qwen4_profile(
 
     if is_dgx_spark(hw) {
         Qwen4Profile {
-            tier_label: "NVIDIA GB10 / DGX Spark (128 GB unified memory, 100% resident, 1M ctx, 8 lanes)",
+            tier_label: "NVIDIA GB10 / DGX Spark (128 GB unified memory, 100% resident, 1M ctx, 2M shared KV pool, 8 lanes)",
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
             max_seq: 1_048_576,
+            kv_pool_tokens: 2_097_152,
             kv_initial_tokens: 0,
             max_tokens: 131_072,
             lanes: 8,
@@ -495,15 +497,21 @@ pub fn plan_qwen4_profile(
         }
     } else if usable_gib >= 40.0 {
         let max_seq = if usable_gib >= 56.0 { 1_048_576 } else { 524_288 };
+        let kv_pool_tokens = if usable_gib >= 80.0 { 2_097_152 } else { max_seq };
         let lanes = if usable_gib >= 56.0 { 4 } else { 2 };
         let pc_mib = if avail_ram_gib >= 16.0 { 4096 } else { 2048 };
         Qwen4Profile {
-            tier_label: "48-96 GB workstation (100% resident, 1M ctx, 4 lanes)",
+            tier_label: if usable_gib >= 80.0 {
+                "96 GB workstation (100% resident, 1M ctx, 2M shared KV pool, 4 lanes)"
+            } else {
+                "48-80 GB workstation (100% resident, up to 1M ctx, 2-4 lanes)"
+            },
             backend: hw.backend,
             model_dir,
             dflash2_dir,
             drafter,
             max_seq,
+            kv_pool_tokens,
             kv_initial_tokens: 0,
             max_tokens: 131_072,
             lanes,
@@ -528,6 +536,7 @@ pub fn plan_qwen4_profile(
             dflash2_dir,
             drafter,
             max_seq: 1_048_576,
+            kv_pool_tokens: 1_048_576,
             kv_initial_tokens: 32_768,
             max_tokens: 131_072,
             lanes: 2,
@@ -560,6 +569,7 @@ pub fn plan_qwen4_profile(
             dflash2_dir,
             drafter,
             max_seq: 1_048_576,
+            kv_pool_tokens: 1_048_576,
             kv_initial_tokens: 32_768,
             max_tokens: 131_072,
             lanes: 1,
@@ -595,6 +605,7 @@ pub fn plan_qwen4_profile(
             dflash2_dir,
             drafter,
             max_seq: 262_144,
+            kv_pool_tokens: 262_144,
             kv_initial_tokens: 32_768,
             max_tokens: 262_144,
             lanes: 2,
@@ -631,6 +642,7 @@ pub fn plan_qwen4_profile(
             dflash2_dir,
             drafter,
             max_seq: 262_144,
+            kv_pool_tokens: 262_144,
             kv_initial_tokens: 32_768,
             max_tokens: 262_144,
             lanes: 1,
@@ -668,6 +680,7 @@ pub fn plan_qwen4_profile(
             dflash2_dir,
             drafter,
             max_seq: 131_072,
+            kv_pool_tokens: 131_072,
             kv_initial_tokens: 16_384,
             max_tokens: 131_072,
             lanes: 1,
@@ -711,6 +724,7 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "# Drafter: auto (DFlash 2 if present, else built-in MTP) | dflash2 | mtp | none");
     let _ = writeln!(s, "SMALLTIDE_DRAFTER={}", p.drafter);
     let _ = writeln!(s, "SMALLTIDE_MAX_SEQ={}", p.max_seq);
+    let _ = writeln!(s, "SMALLTIDE_KV_POOL_TOKENS={}", p.kv_pool_tokens);
     let _ = writeln!(s, "SMALLTIDE_KV_INITIAL_TOKENS={}", p.kv_initial_tokens);
     let _ = writeln!(s, "SMALLTIDE_MAX_TOKENS={}", p.max_tokens);
     let _ = writeln!(s, "SMALLTIDE_LANES={}", p.lanes);
