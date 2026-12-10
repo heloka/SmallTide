@@ -173,24 +173,40 @@ impl<CP: PrefixCheckpointLike, KV: KvSnapshotLike> ParkedConvPool<CP, KV> {
 
     /// Inserts a parked conversation and enforces `max_convs` & `budget_bytes` via LRU eviction
     /// (preferring to keep previously resumed multi-turn conversations). Returns `(kept, evicted_count)`.
-    pub fn insert(&mut self, mut conv: ParkedConv<CP, KV>) -> (bool, usize) {
-        if self.budget_bytes == 0 || conv.tokens.len() < self.min_tokens {
-            return (false, 0);
+    #[allow(dead_code)]
+    pub fn insert(&mut self, conv: ParkedConv<CP, KV>) -> (bool, usize) {
+        let (kept, evicted) = self.insert_returning_evicted(conv);
+        (kept, evicted.len())
+    }
+
+    /// Like `insert`, but returns any evicted (or oversized `conv.bytes > budget_bytes`)
+    /// conversations so the caller can spill them to secondary storage (e.g. NVMe SSD) instead of
+    /// silently dropping them.
+    pub fn insert_returning_evicted(
+        &mut self,
+        mut conv: ParkedConv<CP, KV>,
+    ) -> (bool, Vec<ParkedConv<CP, KV>>) {
+        if conv.tokens.len() < self.min_tokens {
+            return (false, Vec::new());
         }
         // Drop any strictly shorter parked prefix superseded by this conversation.
         self.entries.retain(|p| !conv.tokens.starts_with(&p.tokens));
+        // If this conversation alone exceeds the RAM budget, do not wipe unrelated smaller
+        // entries from RAM — hand it directly back so the caller can spill it to disk.
+        if self.budget_bytes == 0 || conv.bytes > self.budget_bytes {
+            return (false, vec![conv]);
+        }
         self.tick += 1;
         let my_tick = self.tick;
         conv.tick = my_tick;
         self.entries.push(conv);
 
-        let mut evicted = 0usize;
+        let mut evicted = Vec::new();
         while self.entries.len() > self.max_convs || self.total_bytes() > self.budget_bytes {
             let victim = (0..self.entries.len())
                 .min_by_key(|&i| (self.entries[i].resumes > 0, self.entries[i].tick))
                 .unwrap();
-            self.entries.remove(victim);
-            evicted += 1;
+            evicted.push(self.entries.remove(victim));
         }
         let kept = self.entries.last().map_or(false, |p| p.tick == my_tick);
         (kept, evicted)

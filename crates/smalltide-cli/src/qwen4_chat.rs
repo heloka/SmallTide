@@ -150,7 +150,9 @@ fn normalize_tool_spec(t: &JsonValue) -> Option<JsonValue> {
     } else if let Some(f) = obj.get("function") {
         Some(serde_json::json!({"type": "function", "function": f}))
     } else {
-        Some(serde_json::json!({"type": "function", "function": t}))
+        let mut inner = obj.clone();
+        inner.remove("type");
+        Some(serde_json::json!({"type": "function", "function": inner}))
     }
 }
 
@@ -653,13 +655,10 @@ fn tool_param_schemas<'a>(
 ) -> Option<&'a JsonMap<String, JsonValue>> {
     for tool in tools {
         let obj = tool.as_object()?;
-        let func = if obj.get("type").and_then(|v| v.as_str()) == Some("function") {
-            obj.get("function").and_then(|v| v.as_object())
-        } else if let Some(f) = obj.get("function").and_then(|v| v.as_object()) {
-            Some(f)
-        } else {
-            Some(obj)
-        };
+        let func = obj
+            .get("function")
+            .and_then(|v| v.as_object())
+            .or(Some(obj));
         let Some(f) = func else { continue };
         if f.get("name").and_then(|v| v.as_str()) == Some(function_name) {
             return f
