@@ -168,6 +168,13 @@ pub struct StagedRescues {
     pub n_ring_spill: usize,
 }
 
+/// Saved tail-slot state for zero-allocation large-chunk prefill VRAM borrowing.
+pub struct BorrowedTailArena {
+    pub orig_vram_cap: usize,
+    pub orig_ring_cap: usize,
+    pub evicted: Vec<(usize, usize, usize)>,
+}
+
 /// 3-Tier TideLM Adaptive NVFP4 Expert Pager (generic over `B: ComputeBackend`).
 pub struct Qwen4TidePager<B: ComputeBackend> {
     backend: Arc<B>,
@@ -812,7 +819,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             backend.create_event()?,
             backend.create_event()?,
         ];
-        let route_renorm_pinned = backend.alloc_pinned(4096 * 64)?;
+        let route_renorm_pinned = backend.alloc_pinned(16384 * 64)?;
 
         Ok(Self {
             backend,
@@ -1710,7 +1717,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             .backend
             .moe_grouped_item_pairs(self.expert_dtype)
             .unwrap_or(64);
-        let pairs_off = 16384usize;
+        let pairs_off = crate::state::PREFILL_DESC_PAIRS_OFF;
 
         let launch_batch = |backend: &B,
                             desc_gpu: DeviceBuf,
@@ -2081,6 +2088,135 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         self.ring_cap = 0;
         self.vram_bytes = self.num_layers * self.num_experts * 4;
         Ok(ranked)
+    }
+
+    /// Zero-allocation Strata-style VRAM borrow: temporarily shrinks `vram_cap` and slices the
+    /// tail of `expert_pool` as a scratch arena for large-chunk prefill (`4096–16384` rows),
+    /// expanding the Rescue Ring to `min_ring_cap` (e.g. 96 slots) with ZERO `hipFree`/`hipMalloc`!
+    /// Only available when `!all_resident && all_ram_backed` so every displaced tail expert is
+    /// already resident in pinned Tier-1 RAM for fast ~70ms restore afterwards.
+    pub fn borrow_tail_for_prefill(
+        &mut self,
+        min_arena_bytes: usize,
+        min_ring_cap: usize,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, BorrowedTailArena)>> {
+        if self.all_resident || !self.all_ram_backed || self.expert_pool.id == 0 {
+            return Ok(None);
+        }
+        let total_pool_slots = self.vram_cap + self.ring_cap;
+        let borrow_slots = min_arena_bytes.div_ceil(self.slab_bytes);
+        let new_ring_cap = self.ring_cap.max(min_ring_cap);
+        let min_keep_vram = (self.num_layers * 16).max(512);
+        if borrow_slots + new_ring_cap + min_keep_vram > total_pool_slots {
+            return Ok(None);
+        }
+        let orig_vram_cap = self.vram_cap;
+        let orig_ring_cap = self.ring_cap;
+        let new_vram_cap = total_pool_slots - borrow_slots - new_ring_cap;
+
+        self.backend.sync_stream(stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.prefill_ring_busy = [false; 2];
+
+        let mut evicted: Vec<(usize, usize, usize)> = Vec::with_capacity(orig_vram_cap - new_vram_cap);
+        for slot in new_vram_cap..orig_vram_cap {
+            if let Some((l, e)) = self.vram_slot_owner[slot].take() {
+                evicted.push((slot, l, e));
+                self.slot_tables_host[l][e] = MISSING_SLOT;
+                let rb = self.ram_backing[l][e];
+                if rb != MISSING_SLOT {
+                    self.tier_map[l][e] = ExpertTier::RamWarm(rb as usize);
+                }
+            }
+        }
+        // Upload updated slot tables (`40 * 1 KiB` -> <0.1 ms).
+        for layer in 0..self.num_layers {
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+                let src = std::slice::from_raw_parts(
+                    self.slot_tables_host[layer].as_ptr() as *const u8,
+                    self.num_experts * 4,
+                );
+                dst[..self.num_experts * 4].copy_from_slice(src);
+            }
+            self.backend.memcpy_h2d_async(
+                self.slot_tables_gpu[layer],
+                0,
+                self.slot_update_pinned,
+                0,
+                self.num_experts * 4,
+                self.copy_stream,
+            )?;
+            self.backend.sync_stream(self.copy_stream)?;
+        }
+
+        self.vram_cap = new_vram_cap;
+        self.ring_cap = new_ring_cap;
+        let arena_off = (new_vram_cap + new_ring_cap) * self.slab_bytes;
+        let arena_bytes = borrow_slots * self.slab_bytes;
+        let arena = self.expert_pool.slice(arena_off, arena_bytes);
+        Ok(Some((
+            arena,
+            BorrowedTailArena {
+                orig_vram_cap,
+                orig_ring_cap,
+                evicted,
+            },
+        )))
+    }
+
+    /// Restores the tail of `expert_pool` borrowed by `borrow_tail_for_prefill`, streaming only
+    /// the displaced tail experts back from pinned Tier-1 RAM at full PCIe bandwidth (~70 ms for 2 GiB).
+    pub fn restore_borrowed_tail(
+        &mut self,
+        saved: BorrowedTailArena,
+        stream: Stream,
+    ) -> Result<()> {
+        self.backend.sync_stream(stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.prefill_ring_busy = [false; 2];
+
+        self.vram_cap = saved.orig_vram_cap;
+        self.ring_cap = saved.orig_ring_cap;
+
+        let mut dma_used = 0usize;
+        for (slot, l, e) in saved.evicted {
+            let rb = self.ram_backing[l][e];
+            if rb != MISSING_SLOT {
+                self.dma_ram_slot_to_vram(
+                    rb as usize,
+                    slot * self.slab_bytes,
+                    &mut dma_used,
+                    self.copy_stream,
+                )?;
+                self.slot_tables_host[l][e] = slot as u32;
+                self.tier_map[l][e] = ExpertTier::VramResident(slot as u32);
+                self.vram_slot_owner[slot] = Some((l, e));
+            }
+        }
+        self.backend.sync_stream(self.copy_stream)?;
+
+        for layer in 0..self.num_layers {
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+                let src = std::slice::from_raw_parts(
+                    self.slot_tables_host[layer].as_ptr() as *const u8,
+                    self.num_experts * 4,
+                );
+                dst[..self.num_experts * 4].copy_from_slice(src);
+            }
+            self.backend.memcpy_h2d_async(
+                self.slot_tables_gpu[layer],
+                0,
+                self.slot_update_pinned,
+                0,
+                self.num_experts * 4,
+                self.copy_stream,
+            )?;
+            self.backend.sync_stream(self.copy_stream)?;
+        }
+        Ok(())
     }
 
     /// Reallocates `expert_pool` for `new_vram_cap` resident slots (+ rescue ring if `< total_experts`),

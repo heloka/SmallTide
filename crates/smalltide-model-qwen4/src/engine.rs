@@ -217,6 +217,9 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     pub cfg: Qwen4Config,
     pub weights: Qwen4DenseWeights<B>,
     pub ple: Option<PleNgramStore>,
+    /// Optional temporary large-chunk prefill scratch sliced from `pager.expert_pool` tail
+    /// (declared BEFORE `pager` so it always drops before `pager` frees `expert_pool`).
+    borrowed_prefill: Option<(Qwen4Scratch<B>, crate::pager::BorrowedTailArena)>,
     pub pager: Qwen4TidePager<B>,
     pub kv_pool: Qwen4KvPool<B>,
     elastic_kv: Option<ElasticKvState>,
@@ -229,6 +232,8 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     pub compute_stream: Stream,
     pub copy_stream: Stream,
     pub prefill_chunk: usize,
+    /// Optional borrowed-VRAM large prefill chunk (`SMALLTIDE_PREFILL_BORROW_CHUNK`, e.g. `8192`).
+    pub borrow_prefill_chunk: usize,
     pub spec_stats: Qwen4SpecStats,
     /// Host logits buffer reused across decode/sample calls.
     logits_host: Vec<f32>,
@@ -303,7 +308,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 dir,
                 &weights,
                 cfg.vocab_size,
-                ecfg.prefill_chunk.max(16),
+                ecfg.prefill_chunk.clamp(16, 1024),
                 num_lanes,
                 compute_stream,
             )?),
@@ -430,11 +435,36 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
         }
 
+        let base_prefill_chunk = ecfg.prefill_chunk.max(16);
+        let borrow_prefill_chunk = std::env::var("SMALLTIDE_PREFILL_BORROW_CHUNK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                if !pager.all_resident && pager.all_ram_backed {
+                    8192
+                } else {
+                    0
+                }
+            });
+        let borrow_prefill_chunk = if borrow_prefill_chunk > base_prefill_chunk
+            && !pager.all_resident
+            && pager.all_ram_backed
+        {
+            eprintln!(
+                "[qwen4-prefill] Borrowed-VRAM large-chunk prefill enabled: chunk={} (base={}, ring>=96, zero-alloc tail slice)",
+                borrow_prefill_chunk, base_prefill_chunk
+            );
+            borrow_prefill_chunk
+        } else {
+            0
+        };
+
         let mut engine = Self {
             backend,
             cfg,
             weights,
             ple,
+            borrowed_prefill: None,
             pager,
             kv_pool,
             elastic_kv,
@@ -446,7 +476,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             tap_mode: DFlashTapMode::from_env(),
             compute_stream,
             copy_stream,
-            prefill_chunk: ecfg.prefill_chunk.max(16),
+            prefill_chunk: base_prefill_chunk,
+            borrow_prefill_chunk,
             spec_stats: Qwen4SpecStats::default(),
             logits_host: vec![0.0f32; 0],
             dflash_ctx_pos: vec![0usize; num_lanes],
@@ -591,6 +622,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// while preserving all live KV pages with zero peak VRAM spike (releases `expert_pool` first,
     /// stages + frees + reallocates `kv_pool`, then restores `expert_pool` last).
     fn resize_kv_pool(&mut self, new_pages: usize) -> Result<bool> {
+        self.end_large_prefill_borrow();
         let Some(e) = self.elastic_kv else {
             return Ok(false);
         };
@@ -772,7 +804,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// Throttled to at most once per second (~5 us DXGI / sysfs query). Returns `Ok(true)` if
     /// `expert_pool` was resized.
     pub fn maybe_adapt_vram_pressure(&mut self, is_idle: bool) -> Result<bool> {
-        if !self.vram_pressure.enabled {
+        if !self.vram_pressure.enabled || self.borrowed_prefill.is_some() {
             return Ok(false);
         }
         let now = std::time::Instant::now();
@@ -1016,6 +1048,95 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.prefill_chunk_lane_with_prefetch(lane, chunk_tokens, None, need_logits)
     }
 
+    /// Returns the currently active prefill chunk size (borrowed large chunk if active, else `prefill_chunk`).
+    pub fn active_prefill_chunk(&self) -> usize {
+        self.borrowed_prefill
+            .as_ref()
+            .map_or(self.prefill_chunk, |(sc, _)| sc.max_rows)
+    }
+
+    /// Returns `true` while a borrowed large-chunk prefill arena is active.
+    pub fn is_large_prefill_borrowed(&self) -> bool {
+        self.borrowed_prefill.is_some()
+    }
+
+    /// Borrows the tail of `pager.expert_pool` (zero `hipMalloc`/`hipFree`) to run large-chunk
+    /// prefill (`borrow_prefill_chunk`, e.g. `8192` or `16384`) when `remaining_tokens` is large
+    /// enough to amortize the ~70 ms pinned-RAM restore. Automatically steps down (`want / 2`) if
+    /// expanded KV leaves less borrowable expert VRAM. Returns the effective chunk size to use.
+    pub fn begin_large_prefill_borrow(&mut self, remaining_tokens: usize) -> usize {
+        if let Some((ref sc, _)) = self.borrowed_prefill {
+            return sc.max_rows;
+        }
+        let target_chunk = self.borrow_prefill_chunk;
+        let min_trigger = (self.prefill_chunk * 2).max(4096);
+        if target_chunk <= self.prefill_chunk || remaining_tokens < min_trigger {
+            return self.prefill_chunk;
+        }
+        let mut want_rows = remaining_tokens
+            .div_ceil(1024)
+            .saturating_mul(1024)
+            .clamp(self.prefill_chunk * 2, target_chunk);
+        let min_ring = 96usize;
+        while want_rows > self.prefill_chunk {
+            let need_bytes =
+                Qwen4Scratch::<B>::required_arena_bytes(&self.cfg, want_rows, self.max_seq());
+            match self
+                .pager
+                .borrow_tail_for_prefill(need_bytes, min_ring, self.compute_stream)
+            {
+                Ok(Some((arena, saved))) => {
+                    match Qwen4Scratch::from_borrowed_arena(
+                        Arc::clone(&self.backend),
+                        &self.cfg,
+                        arena,
+                        want_rows,
+                        self.max_seq(),
+                    ) {
+                        Ok(large_sc) => {
+                            self.borrowed_prefill = Some((large_sc, saved));
+                            return want_rows;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[qwen4-prefill] large scratch init failed ({e}); restoring tail"
+                            );
+                            let _ = self.pager.restore_borrowed_tail(saved, self.compute_stream);
+                            return self.prefill_chunk;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Step down gracefully if expanded KV reduced available expert pool tail.
+                    let next = (want_rows / 2 / 1024) * 1024;
+                    if next <= self.prefill_chunk || next == want_rows {
+                        break;
+                    }
+                    want_rows = next;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[qwen4-prefill] borrow_tail_for_prefill failed ({e}); using base chunk"
+                    );
+                    return self.prefill_chunk;
+                }
+            }
+        }
+        self.prefill_chunk
+    }
+
+    /// Releases any borrowed large-chunk prefill scratch and streams the displaced tail experts
+    /// back from pinned Tier-1 RAM into `expert_pool` (~70 ms for 2 GiB on PCIe 5.0).
+    pub fn end_large_prefill_borrow(&mut self) {
+        if let Some((large_sc, saved)) = self.borrowed_prefill.take() {
+            let _ = self.backend.sync_stream(self.compute_stream);
+            drop(large_sc);
+            if let Err(e) = self.pager.restore_borrowed_tail(saved, self.compute_stream) {
+                eprintln!("[qwen4-prefill] restore_borrowed_tail failed: {e}");
+            }
+        }
+    }
+
     /// Runs a single prefill chunk on `lane` while asynchronously prefetching PLE n-gram rows
     /// for `next_chunk_tokens` into the RAM cache in parallel with GPU compute!
     pub fn prefill_chunk_lane_with_prefetch(
@@ -1055,7 +1176,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let pager_ref = &mut self.pager;
         let kv_pool_ref = &mut self.kv_pool;
         let lane_ref = &mut self.lanes[lane];
-        let sc_ref = &self.sc;
+        let sc_ref = self
+            .borrowed_prefill
+            .as_ref()
+            .map(|(sc, _)| sc)
+            .unwrap_or(&self.sc);
         let tap_mode = self.tap_mode;
         let compute_stream = self.compute_stream;
         std::thread::scope(|s| -> Result<()> {
@@ -1081,10 +1206,16 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 compute_stream,
             )
         })?;
+        let taps_ref = &self
+            .borrowed_prefill
+            .as_ref()
+            .map(|(sc, _)| sc)
+            .unwrap_or(&self.sc)
+            .dflash_taps;
         if let Some(ref mut df) = self.dflash2 {
             df.commit_context_lane(
                 lane,
-                &self.sc.dflash_taps,
+                taps_ref,
                 pos0,
                 chunk_tokens.len(),
                 self.compute_stream,
@@ -1092,10 +1223,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
         }
         if let Some(ref mut mtp) = self.mtp {
+            let sc_mtp = self
+                .borrowed_prefill
+                .as_ref()
+                .map(|(sc, _)| sc)
+                .unwrap_or(&self.sc);
             mtp.on_target_chunk(
                 &self.cfg,
                 &self.weights,
-                &self.sc,
+                sc_mtp,
                 lane,
                 chunk_tokens,
                 self.lanes[lane].pos,
@@ -1107,8 +1243,14 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(self.logits_host.as_mut_ptr() as *mut u8, nbytes)
             };
+            let logits_buf = self
+                .borrowed_prefill
+                .as_ref()
+                .map(|(sc, _)| sc)
+                .unwrap_or(&self.sc)
+                .logits;
             self.backend
-                .memcpy_d2h_sync(dst, self.sc.logits, 0, self.compute_stream)?;
+                .memcpy_d2h_sync(dst, logits_buf, 0, self.compute_stream)?;
             Ok(Some(&self.logits_host))
         } else {
             Ok(None)
@@ -1126,26 +1268,33 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             return Ok(&self.logits_host);
         }
         let _ = self.reserve_kv_for_prompt(lane, self.lanes[lane].pos + tokens.len())?;
+        let chunk_sz = self.begin_large_prefill_borrow(tokens.len());
         let n = tokens.len();
         let mut off = 0usize;
+        let mut run_res = Ok(());
         while off < n {
-            let take = (n - off).min(self.prefill_chunk);
+            let take = (n - off).min(chunk_sz);
             let next_off = off + take;
             let is_last = next_off == n;
             let next_chunk = if is_last {
                 None
             } else {
-                let next_take = (n - next_off).min(self.prefill_chunk);
+                let next_take = (n - next_off).min(chunk_sz);
                 Some(&tokens[next_off..next_off + next_take])
             };
-            let _ = self.prefill_chunk_lane_with_prefetch(
+            if let Err(e) = self.prefill_chunk_lane_with_prefetch(
                 lane,
                 &tokens[off..next_off],
                 next_chunk,
                 is_last,
-            )?;
+            ) {
+                run_res = Err(e);
+                break;
+            }
             off = next_off;
         }
+        self.end_large_prefill_borrow();
+        run_res?;
         Ok(&self.logits_host)
     }
 
