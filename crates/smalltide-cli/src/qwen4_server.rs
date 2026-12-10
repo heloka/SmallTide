@@ -2045,6 +2045,7 @@ fn handle_http_client(
         require_tool,
     };
     let enc = encode_qwen4_chat_full(&tok, &messages, &opts);
+    let extra_cuts = enc.extra_checkpoint_cuts;
     let (prompt_ids, images) = expand_qwen4_images(enc.token_ids, raw_images);
     let mut checkpoint_cuts: Vec<usize> = Vec::new();
     // 1. Shared system/tools boundaries (leading effort+tools turn and optional user system turn).
@@ -2059,6 +2060,12 @@ fn handle_http_client(
             if sys_cuts >= 2 {
                 break;
             }
+        }
+    }
+    // 1b. Dynamic-anchor cuts inside long system prompts (e.g. immediately before `<cwd>`).
+    for cut in extra_cuts {
+        if cut >= 64 && cut < prompt_ids.len() {
+            checkpoint_cuts.push(cut);
         }
     }
     // 2. Pre-`<think>` assistant-turn boundary so multi-turn follow-ups reuse 100% of the prompt!
@@ -3750,7 +3757,45 @@ fn fadvise_dontneed(file: &std::fs::File) {
 #[cfg(not(target_os = "linux"))]
 fn fadvise_dontneed(_file: &std::fs::File) {}
 
-const DISK_SPILL_MAGIC: &[u8; 8] = b"Q4PK0001";
+const DISK_SPILL_MAGIC: &[u8; 8] = b"Q4PK0002";
+
+fn fnv1a_hash_str(mut h: u64, s: &str) -> u64 {
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^ 0xFF
+}
+
+fn compute_model_fingerprint<B: ComputeBackend>(
+    model_dir: &Path,
+    ecfg: &Qwen4EngineConfig,
+    engine: &Qwen4Engine<B>,
+) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let canon = std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    h = fnv1a_hash_str(h, &canon.to_string_lossy());
+    if let Ok(lora) = std::env::var("SMALLTIDE_QWEN4_LORA") {
+        h = fnv1a_hash_str(h, lora.trim());
+    }
+    if let Ok(sc) = std::env::var("SMALLTIDE_QWEN4_LORA_SCALE") {
+        h = fnv1a_hash_str(h, sc.trim());
+    }
+    h = fnv1a_hash_str(h, &format!("{:?}:{:?}", ecfg.dense_precision, ecfg.lm_head_precision));
+    h = fnv1a_hash_str(
+        h,
+        &format!(
+            "dflash={:?}:tap={:?}:L={}:H={}:V={}:pg={}",
+            ecfg.dflash2_dir,
+            engine.tap_mode,
+            engine.cfg.num_hidden_layers,
+            engine.cfg.hidden_size,
+            engine.cfg.vocab_size,
+            engine.kv_pool.bytes_per_page(),
+        ),
+    );
+    h
+}
 
 fn write_u64<W: Write>(w: &mut W, v: u64) -> std::io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -3878,15 +3923,23 @@ fn read_f32_vec<R: Read>(r: &mut R) -> std::io::Result<Vec<f32>> {
 
 fn write_parked_conv_file(
     path: &Path,
+    fingerprint: u64,
     conv: &ParkedConv<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>,
+    checkpoint_meta: &[(usize, bool)],
 ) -> std::io::Result<()> {
     let file = std::fs::File::create(path)?;
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
     w.write_all(DISK_SPILL_MAGIC)?;
+    write_u64(&mut w, fingerprint)?;
     write_u64(&mut w, conv.prompt_end as u64)?;
     write_u32(&mut w, conv.resumes)?;
     write_u64(&mut w, conv.bytes as u64)?;
     write_u32_vec(&mut w, &conv.tokens)?;
+    write_u64(&mut w, checkpoint_meta.len() as u64)?;
+    for &(pos, has_lg) in checkpoint_meta {
+        write_u64(&mut w, pos as u64)?;
+        w.write_all(&[u8::from(has_lg)])?;
+    }
     write_u64(&mut w, conv.checkpoints.len() as u64)?;
     for cp in &conv.checkpoints {
         write_u64(&mut w, cp.pos as u64)?;
@@ -3929,8 +3982,46 @@ fn write_parked_conv_file(
     Ok(())
 }
 
+/// Reads ONLY the lightweight index header (`tokens` + `checkpoint_meta`) from a persisted SSD
+/// prefix file (< 1 ms, skips the hundreds of MiB of KV payload!), verifying `fingerprint`.
+fn read_parked_conv_header(
+    path: &Path,
+    expected_fingerprint: u64,
+) -> std::io::Result<(Vec<u32>, Vec<(usize, bool)>, usize, u32)> {
+    let file = std::fs::File::open(path)?;
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != DISK_SPILL_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid Qwen4 spill file magic",
+        ));
+    }
+    let fp = read_u64(&mut r)?;
+    if fp != expected_fingerprint {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "fingerprint mismatch",
+        ));
+    }
+    let _prompt_end = read_u64(&mut r)?;
+    let resumes = read_u32(&mut r)?;
+    let bytes = read_u64(&mut r)? as usize;
+    let tokens = read_u32_vec(&mut r)?;
+    let n_meta = read_u64(&mut r)? as usize;
+    let mut meta = Vec::with_capacity(n_meta);
+    for _ in 0..n_meta {
+        let pos = read_u64(&mut r)? as usize;
+        let has_lg = read_u8(&mut r)? != 0;
+        meta.push((pos, has_lg));
+    }
+    Ok((tokens, meta, bytes, resumes))
+}
+
 fn read_parked_conv_file(
     path: &Path,
+    expected_fingerprint: u64,
 ) -> std::io::Result<ParkedConv<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>> {
     let file = std::fs::File::open(path)?;
     let mut r = BufReader::with_capacity(4 * 1024 * 1024, file);
@@ -3942,10 +4033,22 @@ fn read_parked_conv_file(
             "invalid Qwen4 spill file magic",
         ));
     }
+    let fp = read_u64(&mut r)?;
+    if fp != expected_fingerprint {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "fingerprint mismatch",
+        ));
+    }
     let prompt_end = read_u64(&mut r)? as usize;
     let resumes = read_u32(&mut r)?;
     let bytes = read_u64(&mut r)? as usize;
     let tokens = read_u32_vec(&mut r)?;
+    let n_meta = read_u64(&mut r)? as usize;
+    for _ in 0..n_meta {
+        let _ = read_u64(&mut r)?;
+        let _ = read_u8(&mut r)?;
+    }
     let n_cp = read_u64(&mut r)? as usize;
     let mut checkpoints = Vec::with_capacity(n_cp);
     for _ in 0..n_cp {
@@ -4046,12 +4149,23 @@ struct Qwen4DiskSpillPool {
     budget_bytes: usize,
     max_convs: usize,
     min_tokens: usize,
+    fingerprint: u64,
+    persist: bool,
     tick: u64,
     next_id: u64,
 }
 
 impl Qwen4DiskSpillPool {
-    fn new(dir: Option<PathBuf>, budget_bytes: usize, max_convs: usize, min_tokens: usize) -> Self {
+    fn new(
+        dir: Option<PathBuf>,
+        budget_bytes: usize,
+        max_convs: usize,
+        min_tokens: usize,
+        fingerprint: u64,
+        persist: bool,
+    ) -> Self {
+        let mut entries: Vec<DiskSpillEntry> = Vec::new();
+        let mut tick = 0u64;
         let active_dir = if budget_bytes == 0 {
             None
         } else {
@@ -4060,15 +4174,68 @@ impl Qwen4DiskSpillPool {
                     eprintln!("[qwen4-prefix-disk] Failed to create spill dir {}: {e}", d.display());
                     return None;
                 }
-                // Clean stale spill files from previous server runs.
                 if let Ok(rd) = std::fs::read_dir(&d) {
+                    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
                     for ent in rd.flatten() {
                         let p = ent.path();
                         if p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.starts_with("q4conv-") && n.ends_with(".bin"))
                         {
-                            let _ = std::fs::remove_file(&p);
+                            if !persist {
+                                let _ = std::fs::remove_file(&p);
+                            } else {
+                                let mt = ent
+                                    .metadata()
+                                    .and_then(|m| m.modified())
+                                    .unwrap_or(UNIX_EPOCH);
+                                files.push((mt, p));
+                            }
+                        }
+                    }
+                    if persist && !files.is_empty() {
+                        let t0 = Instant::now();
+                        // Sort oldest -> newest so LRU ticks reflect actual recency.
+                        files.sort_by_key(|(mt, _)| *mt);
+                        let mut purged = 0usize;
+                        for (_, p) in files {
+                            match read_parked_conv_header(&p, fingerprint) {
+                                Ok((tokens, checkpoint_meta, bytes, resumes))
+                                    if tokens.len() >= min_tokens
+                                        && bytes <= budget_bytes
+                                        && !checkpoint_meta.is_empty() =>
+                                {
+                                    tick += 1;
+                                    entries.push(DiskSpillEntry {
+                                        tokens,
+                                        checkpoint_meta,
+                                        path: p,
+                                        bytes,
+                                        resumes,
+                                        tick,
+                                    });
+                                }
+                                _ => {
+                                    let _ = std::fs::remove_file(&p);
+                                    purged += 1;
+                                }
+                            }
+                        }
+                        while entries.len() > max_convs.max(1)
+                            || entries.iter().map(|e| e.bytes).sum::<usize>() > budget_bytes
+                        {
+                            let old = entries.remove(0);
+                            let _ = std::fs::remove_file(&old.path);
+                            purged += 1;
+                        }
+                        if !entries.is_empty() || purged > 0 {
+                            let tot_mib: f64 = entries.iter().map(|e| e.bytes).sum::<usize>() as f64
+                                / (1024.0 * 1024.0);
+                            eprintln!(
+                                "[qwen4-prefix-disk] Restored {} persistent prefix entries ({tot_mib:.1} MiB on SSD, purged={purged}) in {:.1} ms",
+                                entries.len(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            );
                         }
                     }
                 }
@@ -4077,11 +4244,13 @@ impl Qwen4DiskSpillPool {
         };
         Self {
             dir: active_dir,
-            entries: Vec::new(),
+            entries,
             budget_bytes,
             max_convs: max_convs.max(1),
             min_tokens,
-            tick: 0,
+            fingerprint,
+            persist,
+            tick,
             next_id: 0,
         }
     }
@@ -4090,8 +4259,20 @@ impl Qwen4DiskSpillPool {
         self.dir.is_some() && self.budget_bytes > 0
     }
 
+    fn is_persistent(&self) -> bool {
+        self.enabled() && self.persist
+    }
+
     fn total_bytes(&self) -> usize {
         self.entries.iter().map(|e| e.bytes).sum()
+    }
+
+    fn best_reusable(&self, prompt: &[u32]) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.reusable_tokens(prompt))
+            .max()
+            .unwrap_or(0)
     }
 
     fn spill(
@@ -4133,9 +4314,13 @@ impl Qwen4DiskSpillPool {
         }
 
         self.next_id += 1;
-        let path = dir.join(format!("q4conv-{}-{}.bin", std::process::id(), self.next_id));
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("q4conv-{}-{}-{}.bin", ts, std::process::id(), self.next_id));
         let t0 = Instant::now();
-        if let Err(e) = write_parked_conv_file(&path, &conv) {
+        if let Err(e) = write_parked_conv_file(&path, self.fingerprint, &conv, &checkpoint_meta) {
             eprintln!("[qwen4-prefix-disk] Spill write failed ({}): {e}", path.display());
             let _ = std::fs::remove_file(&path);
             return None;
@@ -4170,19 +4355,41 @@ impl Qwen4DiskSpillPool {
         &mut self,
         idx: usize,
     ) -> std::io::Result<(ParkedConv<Qwen4PrefixCheckpoint, Qwen4KvSnapshot>, f64)> {
-        let entry = self.entries.remove(idx);
         let t0 = Instant::now();
-        let res = read_parked_conv_file(&entry.path);
-        let _ = std::fs::remove_file(&entry.path);
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        res.map(|c| (c, ms))
+        if self.persist {
+            // In persistent mode, keep the SSD snapshot intact for future threads & restarts!
+            let path = self.entries[idx].path.clone();
+            let res = read_parked_conv_file(&path, self.fingerprint);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(c) => {
+                    self.tick += 1;
+                    self.entries[idx].tick = self.tick;
+                    self.entries[idx].resumes = self.entries[idx].resumes.saturating_add(1);
+                    Ok((c, ms))
+                }
+                Err(e) => {
+                    let bad = self.entries.remove(idx);
+                    let _ = std::fs::remove_file(&bad.path);
+                    Err(e)
+                }
+            }
+        } else {
+            let entry = self.entries.remove(idx);
+            let res = read_parked_conv_file(&entry.path, self.fingerprint);
+            let _ = std::fs::remove_file(&entry.path);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            res.map(|c| (c, ms))
+        }
     }
 }
 
 impl Drop for Qwen4DiskSpillPool {
     fn drop(&mut self) {
-        for e in &self.entries {
-            let _ = std::fs::remove_file(&e.path);
+        if !self.persist {
+            for e in &self.entries {
+                let _ = std::fs::remove_file(&e.path);
+            }
         }
     }
 }
@@ -4421,7 +4628,9 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     if std::env::var_os("SMALLTIDE_PRIORS_UPDATE").is_none() {
         ecfg.pager.priors_update = true;
     }
+    let ecfg_for_fp = ecfg.clone();
     let mut engine = Qwen4Engine::load(backend, ecfg).expect("load Qwen4Engine");
+    let model_fingerprint = compute_model_fingerprint(&model_dir, &ecfg_for_fp, &engine);
     let periodic_rebalance_swaps: usize = std::env::var("SMALLTIDE_PERIODIC_REBALANCE_SWAPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -4473,7 +4682,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     let max_checkpoints: usize = std::env::var("SMALLTIDE_PREFIX_CHECKPOINTS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(6);
+        .unwrap_or(8);
 
     let spill_dir: Option<PathBuf> = std::env::var("SMALLTIDE_PREFIX_SPILL_DIR")
         .ok()
@@ -4488,6 +4697,9 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
+    let spill_persist = std::env::var("SMALLTIDE_PREFIX_PERSIST")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let mut parked: ParkedConvPool<Qwen4PrefixCheckpoint, Qwen4KvSnapshot> =
         ParkedConvPool::new(cache_mib * 1024 * 1024, cache_convs, park_min_tok);
@@ -4496,6 +4708,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         spill_mib * 1024 * 1024,
         spill_convs,
         park_min_tok,
+        model_fingerprint,
+        spill_persist,
     );
     let mut pstats = PrefixStats::default();
     let stats_json = Arc::new(Mutex::new(format_tide_stats(
@@ -4510,7 +4724,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         "[qwen4-server] Listening on http://{host}:{port} (lanes={n_lanes}, max_seq={max_seq}, kv_pool={}, vision={vision_enabled}, prefix_cache={prefix_cache_on} [{cache_mib} MiB / {cache_convs} convs, ssd_spill={}])",
         engine.kv_pool_tokens(),
         if disk_spill.enabled() {
-            format!("{spill_mib} MiB / {spill_convs} convs @ {}", disk_spill.dir.as_ref().unwrap().display())
+            format!(
+                "{spill_mib} MiB / {spill_convs} convs @ {} (persist={spill_persist}, fp={model_fingerprint:016x})",
+                disk_spill.dir.as_ref().unwrap().display()
+            )
         } else {
             "off".to_string()
         },
@@ -4546,6 +4763,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         (0..n_lanes).map(|_| LanePrefixState::default()).collect();
     let mut tick: u64 = 0;
     let mut rebalanced_since_work = true;
+    let mut persisted_since_work = true;
     let mut use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
     let mut prefix_cache_enabled = prefix_cache_on;
     let mut last_map_poll: Option<Instant> = None;
@@ -4651,6 +4869,82 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     }
                 }
                 rebalanced_since_work = true;
+            }
+            // In persistent SSD cache mode, snapshot live lane(s) to NVMe while idle (0 ms user
+            // latency!) whenever a new static system prefix or >=4096 new tokens aren't yet on SSD.
+            if !persisted_since_work && prefix_cache_enabled && disk_spill.is_persistent() {
+                for l in 0..n_lanes {
+                    let lm = &mut lane_meta[l];
+                    let pos = engine.lane_pos(l);
+                    if !lm.cacheable || pos < 1024 || pos != lm.cached_tokens.len() {
+                        continue;
+                    }
+                    let already = disk_spill.best_reusable(&lm.cached_tokens);
+                    let sys_target = lm
+                        .checkpoints
+                        .iter()
+                        .map(|c| c.pos)
+                        .filter(|&p| p < pos)
+                        .max()
+                        .unwrap_or(0);
+                    let needs_sync = already < sys_target
+                        || pos.saturating_sub(already) >= 4096;
+                    if !needs_sync {
+                        continue;
+                    }
+                    if lm.checkpoints.last().map_or(0, |c| c.pos) < pos {
+                        if let Ok(cp) =
+                            engine.capture_checkpoint_lane(l, lm.cached_tokens.clone(), None)
+                        {
+                            lm.store_checkpoint(cp, max_checkpoints);
+                        }
+                    }
+                    if lm.checkpoints.is_empty() {
+                        continue;
+                    }
+                    if let Ok(kv) = engine.capture_kv_snapshot_lane(l) {
+                        // Clone only lightweight checkpoints metadata/bytes so the live lane stays warm!
+                        let mut cps = Vec::with_capacity(lm.checkpoints.len());
+                        for c in &lm.checkpoints {
+                            cps.push(Qwen4PrefixCheckpoint {
+                                pos: c.pos,
+                                rope_delta: c.rope_delta,
+                                tokens: c.tokens.clone(),
+                                gdn_ssm: c.gdn_ssm.clone(),
+                                gdn_conv: c.gdn_conv.clone(),
+                                ple_conv: c.ple_conv.clone(),
+                                ple_prev: c.ple_prev,
+                                qsa_ik_tail: c.qsa_ik_tail.clone(),
+                                dflash_kv: c.dflash_kv.as_ref().map(|d| DFlash2KvSnapshot {
+                                    data: d.data.clone(),
+                                }),
+                                logits: c.logits.clone(),
+                            });
+                        }
+                        let cp_bytes: usize = cps.iter().map(|c| c.host_bytes()).sum();
+                        let bytes = kv.host_bytes() + cp_bytes + lm.cached_tokens.len() * 4;
+                        let conv = ParkedConv {
+                            tokens: lm.cached_tokens.clone(),
+                            checkpoints: cps,
+                            kv,
+                            prompt_end: lm.live_prompt_end,
+                            resumes: lm.live_resumes,
+                            tick: 0,
+                            bytes,
+                        };
+                        if let Some((spilled_bytes, ms)) = disk_spill.spill(conv) {
+                            pstats.disk_spills += 1;
+                            eprintln!(
+                                "[qwen4-prefix-disk] Persisted live lane {l} ({pos} tok, {:.1} MiB) to SSD while idle in {ms:.0} ms (disk={}/{} convs, {:.1} MiB)",
+                                spilled_bytes as f64 / (1024.0 * 1024.0),
+                                disk_spill.entries.len(),
+                                disk_spill.max_convs,
+                                disk_spill.total_bytes() as f64 / (1024.0 * 1024.0),
+                            );
+                        }
+                    }
+                }
+                persisted_since_work = true;
             }
             match engine.maybe_adapt_vram_pressure(true) {
                 Ok(_) => {
@@ -4864,6 +5158,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             }
             tick += 1;
             rebalanced_since_work = false;
+            persisted_since_work = false;
             let use_pc = prefix_cache_enabled && job.cache_prompt;
 
             let Some((lane, live_reuse)) =
@@ -6041,7 +6336,14 @@ mod thermal_kick_tests {
     fn disk_spill_pool_roundtrip_and_lru_eviction() {
         let dir = std::env::temp_dir().join(format!("smalltide-spill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut pool = super::Qwen4DiskSpillPool::new(Some(dir.clone()), 16 * 1024 * 1024, 2, 4);
+        let mut pool = super::Qwen4DiskSpillPool::new(
+            Some(dir.clone()),
+            16 * 1024 * 1024,
+            2,
+            4,
+            0xABCD_1234,
+            false,
+        );
         assert!(pool.enabled());
 
         let make_conv = |tokens: Vec<u32>, seed: u8| -> super::ParkedConv<
@@ -6114,9 +6416,53 @@ mod thermal_kick_tests {
         assert_eq!(pool.entries.len(), 1);
 
         drop(pool);
-        // Drop should unlink remaining spill files cleanly.
+        // Ephemeral Drop should unlink remaining spill files cleanly.
         let leftover = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftover, 0);
+
+        // Persistent mode: survives Drop & reload on matching fingerprint, auto-purges on mismatch!
+        {
+            let mut p1 = super::Qwen4DiskSpillPool::new(
+                Some(dir.clone()),
+                16 * 1024 * 1024,
+                2,
+                4,
+                0xCAFE_BEEF,
+                true,
+            );
+            assert!(p1.spill(make_conv(vec![10, 20, 30, 40, 50], 3)).is_some());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        {
+            let mut p2 = super::Qwen4DiskSpillPool::new(
+                Some(dir.clone()),
+                16 * 1024 * 1024,
+                2,
+                4,
+                0xCAFE_BEEF,
+                true,
+            );
+            assert_eq!(p2.entries.len(), 1);
+            let (idx, reuse) = p2.find_best(&[10, 20, 30, 40, 50, 60], 0).unwrap();
+            assert_eq!(reuse, 5);
+            let (restored, _) = p2.take(idx).unwrap();
+            assert_eq!(restored.tokens, vec![10, 20, 30, 40, 50]);
+            // Persistent take keeps entry on disk!
+            assert_eq!(p2.entries.len(), 1);
+        }
+        // Mismatched fingerprint (e.g. different LoRA/model) purges stale file on startup.
+        {
+            let p3 = super::Qwen4DiskSpillPool::new(
+                Some(dir.clone()),
+                16 * 1024 * 1024,
+                2,
+                4,
+                0xDEAD_0001,
+                true,
+            );
+            assert_eq!(p3.entries.len(), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

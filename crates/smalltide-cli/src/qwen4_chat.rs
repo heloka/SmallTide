@@ -103,6 +103,10 @@ pub struct Qwen4EncodedPrompt {
     /// When a forced tool call prefilled `<tool_call>\n<function=NAME>\n`, holds the inner prefix
     /// so `Qwen4ResponseParser` starts directly inside that tool call.
     pub prefilled_tool_prefix: Option<String>,
+    /// Exact token indices inside long `system` turns immediately before per-thread dynamic
+    /// sections (e.g. `<cwd>`, `Current working directory`, `Current date`) so cross-thread
+    /// prefix caching reuses 99% of static system instructions across different working dirs.
+    pub extra_checkpoint_cuts: Vec<usize>,
 }
 
 /// Loads `tokenizer.json` from `<model_dir>` or `<model_dir>/tokenizer-compat/tokenizer.json`.
@@ -343,6 +347,7 @@ pub fn encode_qwen4_chat_full(
     let nl = tok.encode_ordinary("\n");
 
     let mut ids: Vec<u32> = Vec::with_capacity(512);
+    let mut extra_checkpoint_cuts: Vec<usize> = Vec::new();
 
     // 1. Leading system turn: `Reasoning effort is set to {effort}.` + optional `<tools>` block.
     ids.push(QWEN4_IM_START);
@@ -385,7 +390,55 @@ pub fn encode_qwen4_chat_full(
             "system" | "user" => {
                 ids.push(QWEN4_IM_START);
                 ids.extend_from_slice(&tok.encode_ordinary(&format!("{role}\n")));
+                let content_start = ids.len();
                 push_content_tokens(tok, &mut ids, msg, false);
+                let content_end = ids.len();
+                if role == "system" && msg.parts.is_empty() && content_end > content_start + 128 {
+                    // Place an exact prefix-cache checkpoint immediately before dynamic tail
+                    // sections (`<cwd>`, timestamps, runtime metadata) without altering BPE ids!
+                    const DYNAMIC_ANCHORS: &[&str] = &[
+                        "\n<cwd>",
+                        "<cwd>",
+                        "\nCurrent working directory",
+                        "\nCurrent date",
+                        "\n<t3_code_instructions>",
+                        "\n<runtime_info>",
+                        "\n<ADDITIONAL_METADATA>",
+                    ];
+                    let mut anchor_byte: Option<usize> = None;
+                    for &marker in DYNAMIC_ANCHORS {
+                        if let Some(pos) = msg.content.find(marker) {
+                            if pos >= 256 {
+                                anchor_byte = Some(anchor_byte.map_or(pos, |cur| cur.min(pos)));
+                            }
+                        }
+                    }
+                    let mut cut_limit = content_end;
+                    if let Some(off) = anchor_byte {
+                        let pfx = tok.encode_ordinary(&msg.content[..off]);
+                        let lcp = ids[content_start..content_end]
+                            .iter()
+                            .zip(pfx.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        if lcp >= 64 && content_start + lcp < content_end {
+                            let cut = content_start + lcp;
+                            extra_checkpoint_cuts.push(cut);
+                            cut_limit = cut;
+                        }
+                    }
+                    // Fallback periodic cuts inside huge (>8K) static system prompts.
+                    let span = cut_limit.saturating_sub(content_start);
+                    if span >= 8192 {
+                        let mut p = content_start + 4096;
+                        let mut added = 0usize;
+                        while p + 1024 < cut_limit && added < 3 {
+                            extra_checkpoint_cuts.push(p);
+                            p += 4096;
+                            added += 1;
+                        }
+                    }
+                }
                 ids.push(QWEN4_IM_END);
                 ids.extend_from_slice(&nl);
             }
@@ -449,6 +502,7 @@ pub fn encode_qwen4_chat_full(
         token_ids: ids,
         started_in_think,
         prefilled_tool_prefix,
+        extra_checkpoint_cuts,
     }
 }
 
