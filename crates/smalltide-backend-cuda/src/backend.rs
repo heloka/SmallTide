@@ -5100,6 +5100,11 @@ impl ComputeBackend for CudaBackend {
         if rows == 0 {
             return Ok(());
         }
+        if rows > 16 {
+            return Err(SmallTideError::Unsupported(
+                "qwen4_hc_up_mix_reduce_fp8: rows > 16".into(),
+            ));
+        }
         let (mut pxm, mut phd, mut pw, mut psc, mut phn) = (
             self.dev_ptr(x_mixed)?,
             self.dev_ptr(hc_down)?,

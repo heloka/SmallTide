@@ -2044,6 +2044,303 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_x16_m64(
     const float* __restrict__ row_scale, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
 ) { gemm_fp8_rows_wmma_x16_mid<4u>(y, x, w_fp8, row_scale, m_rows, n_rows, k_cols); }
 
+// Bank-conflict-free 4-vector (uint4 = 8 halfs = 16 B = 4 LDS banks) swizzle for 32-half K-tiles.
+// Maps any 8 consecutive rows with fixed `col_v` across all 32 LDS banks with zero conflicts.
+__device__ __forceinline__ uint32_t st_swz4(uint32_t row, uint32_t col_v) {
+    return col_v ^ ((row >> 1) & 3u);
+}
+
+// =================================================================================================
+// RDNA 4 High-Throughput LDS-Tiled Double-Buffered FP8 WMMA GEMM (`BM=128, BN=128, BK=32`)
+//   - 256 threads = 8 Wave32 warps (`2 M-warps x 4 N-warps`), each warp computes `64M x 32N` (`4x2` tiles)
+//   - Decodes FP8 weights ONCE per workgroup into shared memory (4x less global BW & FP8 decode)
+//   - Double-buffered software pipeline overlaps global loads for `k + 32` with WMMA compute on `k`
+//   - GROUP_M=8 L2/Infinity-Cache grid swizzle keeps weights hot across 1024 rows
+//   - Identical FP16xFP16->FP32 WMMA arithmetic to `smalltide_gemm_fp8_rows_wmma_x16` (zero accuracy loss)
+//   Grid: (ceil(N / 128), ceil(M / 128), 1), Block: 256
+// =================================================================================================
+extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_x16_lds128(
+    float* __restrict__ y, const _Float16* __restrict__ x, const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    // Bijective GROUP_M=8 L2 swizzle: traverse 8 consecutive M-blocks before advancing N.
+    const uint32_t linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t GROUP_M = 8u;
+    const uint32_t tiles_per_group = GROUP_M * gridDim.x;
+    const uint32_t group_id = linear / tiles_per_group;
+    const uint32_t first_m = group_id * GROUP_M;
+    const uint32_t group_size_m = min(gridDim.y - first_m, GROUP_M);
+    const uint32_t rem = linear - group_id * tiles_per_group;
+    const uint32_t bm = first_m + (rem % group_size_m);
+    const uint32_t bn = rem / group_size_m;
+
+    const uint32_t m0 = bm * 128u;
+    const uint32_t n0 = bn * 128u;
+    if (m0 >= m_rows || n0 >= n_rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t l = tid & 31u;
+    const uint32_t lane16 = l & 15u;
+    const uint32_t h16 = l >> 4;
+    const uint32_t wm = warp >> 2;  // 0..1 (64 rows/warp)
+    const uint32_t wn = warp & 3u;  // 0..3 (32 cols/warp)
+
+    // 32 KiB total double-buffered LDS (fits 2 full 256-thread blocks / CU on gfx1201).
+    __shared__ __align__(16) uint4 sA[2][128][4];
+    __shared__ __align__(16) uint4 sB[2][128][4];
+
+    // Cooperative global loader indices (100% coalesced along K).
+    const uint32_t a_col_v = tid & 3u;       // 0..3 (8 halfs = 16 B each)
+    const uint32_t a_row0 = tid >> 2;        // 0..63
+    const uint32_t a_row1 = a_row0 + 64u;    // 64..127
+    const bool a_ok0 = (m0 + a_row0) < m_rows;
+    const bool a_ok1 = (m0 + a_row1) < m_rows;
+    const _Float16* xa0 = x + static_cast<size_t>(a_ok0 ? (m0 + a_row0) : 0u) * k_cols + a_col_v * 8u;
+    const _Float16* xa1 = x + static_cast<size_t>(a_ok1 ? (m0 + a_row1) : 0u) * k_cols + a_col_v * 8u;
+    const uint32_t a_swz0 = st_swz4(a_row0, a_col_v);
+    const uint32_t a_swz1 = st_swz4(a_row1, a_col_v);
+
+    const uint32_t b_half = tid & 1u;        // 0 (k+0..15) or 1 (k+16..31)
+    const uint32_t b_row = tid >> 1;         // 0..127
+    const bool b_ok = (n0 + b_row) < n_rows;
+    const uint8_t* wb = w_fp8 + static_cast<size_t>(b_ok ? (n0 + b_row) : 0u) * k_cols + b_half * 16u;
+    const uint32_t b_swz0 = st_swz4(b_row, b_half * 2u);
+    const uint32_t b_swz1 = st_swz4(b_row, b_half * 2u + 1u);
+
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+
+    // Prologue: load k = 0 into stage 0.
+    {
+        uint4 ra0 = a_ok0 ? *reinterpret_cast<const uint4*>(xa0) : zero;
+        uint4 ra1 = a_ok1 ? *reinterpret_cast<const uint4*>(xa1) : zero;
+        uint4 rw = b_ok ? *reinterpret_cast<const uint4*>(wb) : zero;
+        st_half8 bh0 = fp8x8_to_half8(make_uint2(rw.x, rw.y));
+        st_half8 bh1 = fp8x8_to_half8(make_uint2(rw.z, rw.w));
+        uint4 bq0, bq1;
+        __builtin_memcpy(&bq0, &bh0, sizeof(bq0));
+        __builtin_memcpy(&bq1, &bh1, sizeof(bq1));
+        sA[0][a_row0][a_swz0] = ra0;
+        sA[0][a_row1][a_swz1] = ra1;
+        sB[0][b_row][b_swz0] = bq0;
+        sB[0][b_row][b_swz1] = bq1;
+    }
+    __syncthreads();
+
+    st_float8 c[4][2];
+    #pragma unroll
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        c[g][0] = (st_float8){};
+        c[g][1] = (st_float8){};
+    }
+
+    const uint32_t col_v0 = h16 * 2u;
+    const uint32_t col_v1 = col_v0 + 1u;
+
+    for (uint32_t k = 0u; k < k_cols; k += 32u) {
+        const uint32_t cur = (k >> 5) & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const uint32_t k_next = k + 32u;
+        const bool has_next = k_next < k_cols;
+
+        // Prefetch next K-tile from global memory into registers before issuing WMMA.
+        uint4 ra0 = zero, ra1 = zero, rw = zero;
+        if (has_next) {
+            ra0 = a_ok0 ? *reinterpret_cast<const uint4*>(xa0 + k_next) : zero;
+            ra1 = a_ok1 ? *reinterpret_cast<const uint4*>(xa1 + k_next) : zero;
+            rw = b_ok ? *reinterpret_cast<const uint4*>(wb + k_next) : zero;
+        }
+
+        // Compute 4x2 WMMA tiles x 2 K-halves = 16 WMMA ops from `cur` LDS stage.
+        st_half8 b0[2], b1[2];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 2u; ++j) {
+            const uint32_t br = wn * 32u + j * 16u + lane16;
+            b0[j] = as_half8(sB[cur][br][st_swz4(br, col_v0)]);
+            b1[j] = as_half8(sB[cur][br][st_swz4(br, col_v1)]);
+        }
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            const uint32_t ar = wm * 64u + g * 16u + lane16;
+            const st_half8 a0 = as_half8(sA[cur][ar][st_swz4(ar, col_v0)]);
+            const st_half8 a1 = as_half8(sA[cur][ar][st_swz4(ar, col_v1)]);
+            #pragma unroll
+            for (uint32_t j = 0u; j < 2u; ++j) {
+                c[g][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0[j], c[g][j]);
+                c[g][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1[j], c[g][j]);
+            }
+        }
+
+        if (has_next) {
+            st_half8 bh0 = fp8x8_to_half8(make_uint2(rw.x, rw.y));
+            st_half8 bh1 = fp8x8_to_half8(make_uint2(rw.z, rw.w));
+            uint4 bq0, bq1;
+            __builtin_memcpy(&bq0, &bh0, sizeof(bq0));
+            __builtin_memcpy(&bq1, &bh1, sizeof(bq1));
+            sA[nxt][a_row0][a_swz0] = ra0;
+            sA[nxt][a_row1][a_swz1] = ra1;
+            sB[nxt][b_row][b_swz0] = bq0;
+            sB[nxt][b_row][b_swz1] = bq1;
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t j = 0u; j < 2u; ++j) {
+        const uint32_t n = n0 + wn * 32u + j * 16u + lane16;
+        if (n >= n_rows) continue;
+        const float sc = (row_scale != nullptr) ? row_scale[n] : 1.0f;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t mm = m0 + wm * 64u + g * 16u + h16 * 8u + i;
+                if (mm < m_rows) y[static_cast<size_t>(mm) * n_rows + n] = c[g][j][i] * sc;
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// RDNA 4 Medium-Tile LDS-Tiled Double-Buffered FP8 WMMA GEMM (`BM=64, BN=64, BK=32`)
+//   - 128 threads = 4 Wave32 warps (`2 M-warps x 2 N-warps`), 16 KiB LDS (up to 4 blocks/CU!)
+//   - Saturates all 64 CUs on narrow-N (`N = 256..512`, e.g. `hc.down`, `router_w`, `k/v_proj`, `shared_gate/up`)
+//     or medium-M (`M = 128..1024`) projections where 128x128 would under-fill the GPU!
+//   Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 128
+// =================================================================================================
+extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_x16_lds64(
+    float* __restrict__ y, const _Float16* __restrict__ x, const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    const uint32_t linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t GROUP_M = 8u;
+    const uint32_t tiles_per_group = GROUP_M * gridDim.x;
+    const uint32_t group_id = linear / tiles_per_group;
+    const uint32_t first_m = group_id * GROUP_M;
+    const uint32_t group_size_m = min(gridDim.y - first_m, GROUP_M);
+    const uint32_t rem = linear - group_id * tiles_per_group;
+    const uint32_t bm = first_m + (rem % group_size_m);
+    const uint32_t bn = rem / group_size_m;
+
+    const uint32_t m0 = bm * 64u;
+    const uint32_t n0 = bn * 64u;
+    if (m0 >= m_rows || n0 >= n_rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t l = tid & 31u;
+    const uint32_t lane16 = l & 15u;
+    const uint32_t h16 = l >> 4;
+    const uint32_t wm = warp >> 1;  // 0..1 (32 rows/warp)
+    const uint32_t wn = warp & 1u;  // 0..1 (32 cols/warp)
+
+    __shared__ __align__(16) uint4 sA[2][64][4];
+    __shared__ __align__(16) uint4 sB[2][64][4];
+
+    const uint32_t a_col_v = tid & 3u;       // 0..3
+    const uint32_t a_row0 = tid >> 2;        // 0..31
+    const uint32_t a_row1 = a_row0 + 32u;    // 32..63
+    const bool a_ok0 = (m0 + a_row0) < m_rows;
+    const bool a_ok1 = (m0 + a_row1) < m_rows;
+    const _Float16* xa0 = x + static_cast<size_t>(a_ok0 ? (m0 + a_row0) : 0u) * k_cols + a_col_v * 8u;
+    const _Float16* xa1 = x + static_cast<size_t>(a_ok1 ? (m0 + a_row1) : 0u) * k_cols + a_col_v * 8u;
+    const uint32_t a_swz0 = st_swz4(a_row0, a_col_v);
+    const uint32_t a_swz1 = st_swz4(a_row1, a_col_v);
+
+    const uint32_t b_half = tid & 1u;        // 0 or 1
+    const uint32_t b_row = tid >> 1;         // 0..63
+    const bool b_ok = (n0 + b_row) < n_rows;
+    const uint8_t* wb = w_fp8 + static_cast<size_t>(b_ok ? (n0 + b_row) : 0u) * k_cols + b_half * 16u;
+    const uint32_t b_swz0 = st_swz4(b_row, b_half * 2u);
+    const uint32_t b_swz1 = st_swz4(b_row, b_half * 2u + 1u);
+
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+
+    {
+        uint4 ra0 = a_ok0 ? *reinterpret_cast<const uint4*>(xa0) : zero;
+        uint4 ra1 = a_ok1 ? *reinterpret_cast<const uint4*>(xa1) : zero;
+        uint4 rw = b_ok ? *reinterpret_cast<const uint4*>(wb) : zero;
+        st_half8 bh0 = fp8x8_to_half8(make_uint2(rw.x, rw.y));
+        st_half8 bh1 = fp8x8_to_half8(make_uint2(rw.z, rw.w));
+        uint4 bq0, bq1;
+        __builtin_memcpy(&bq0, &bh0, sizeof(bq0));
+        __builtin_memcpy(&bq1, &bh1, sizeof(bq1));
+        sA[0][a_row0][a_swz0] = ra0;
+        sA[0][a_row1][a_swz1] = ra1;
+        sB[0][b_row][b_swz0] = bq0;
+        sB[0][b_row][b_swz1] = bq1;
+    }
+    __syncthreads();
+
+    st_float8 c[2][2];
+    c[0][0] = (st_float8){}; c[0][1] = (st_float8){};
+    c[1][0] = (st_float8){}; c[1][1] = (st_float8){};
+
+    const uint32_t col_v0 = h16 * 2u;
+    const uint32_t col_v1 = col_v0 + 1u;
+
+    for (uint32_t k = 0u; k < k_cols; k += 32u) {
+        const uint32_t cur = (k >> 5) & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const uint32_t k_next = k + 32u;
+        const bool has_next = k_next < k_cols;
+
+        uint4 ra0 = zero, ra1 = zero, rw = zero;
+        if (has_next) {
+            ra0 = a_ok0 ? *reinterpret_cast<const uint4*>(xa0 + k_next) : zero;
+            ra1 = a_ok1 ? *reinterpret_cast<const uint4*>(xa1 + k_next) : zero;
+            rw = b_ok ? *reinterpret_cast<const uint4*>(wb + k_next) : zero;
+        }
+
+        st_half8 b0[2], b1[2];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 2u; ++j) {
+            const uint32_t br = wn * 32u + j * 16u + lane16;
+            b0[j] = as_half8(sB[cur][br][st_swz4(br, col_v0)]);
+            b1[j] = as_half8(sB[cur][br][st_swz4(br, col_v1)]);
+        }
+        #pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            const uint32_t ar = wm * 32u + g * 16u + lane16;
+            const st_half8 a0 = as_half8(sA[cur][ar][st_swz4(ar, col_v0)]);
+            const st_half8 a1 = as_half8(sA[cur][ar][st_swz4(ar, col_v1)]);
+            #pragma unroll
+            for (uint32_t j = 0u; j < 2u; ++j) {
+                c[g][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0[j], c[g][j]);
+                c[g][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1[j], c[g][j]);
+            }
+        }
+
+        if (has_next) {
+            st_half8 bh0 = fp8x8_to_half8(make_uint2(rw.x, rw.y));
+            st_half8 bh1 = fp8x8_to_half8(make_uint2(rw.z, rw.w));
+            uint4 bq0, bq1;
+            __builtin_memcpy(&bq0, &bh0, sizeof(bq0));
+            __builtin_memcpy(&bq1, &bh1, sizeof(bq1));
+            sA[nxt][a_row0][a_swz0] = ra0;
+            sA[nxt][a_row1][a_swz1] = ra1;
+            sB[nxt][b_row][b_swz0] = bq0;
+            sB[nxt][b_row][b_swz1] = bq1;
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t j = 0u; j < 2u; ++j) {
+        const uint32_t n = n0 + wn * 32u + j * 16u + lane16;
+        if (n >= n_rows) continue;
+        const float sc = (row_scale != nullptr) ? row_scale[n] : 1.0f;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t mm = m0 + wm * 32u + g * 16u + h16 * 8u + i;
+                if (mm < m_rows) y[static_cast<size_t>(mm) * n_rows + n] = c[g][j][i] * sc;
+            }
+        }
+    }
+}
+
 // Same arithmetic per output element as smalltide_gemm_fp8_rows_wmma (k order and WMMA steps
 // identical), for m_rows <= 16: one warp per 32-column tile (2 N-tiles reuse A fragment, 2x K-unroll).
 //   Grid: (ceil(N / 256)), Block: 256
